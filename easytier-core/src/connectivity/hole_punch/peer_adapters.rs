@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use quanta::Instant;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{DEFAULT_CONNECTION_PRIORITY, P2pPolicyFlags, PeerId},
     foundation::task::ExternalTaskSignal,
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::{
@@ -39,7 +39,6 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let now = Instant::now();
-        let peer_map = self.get_peer_map();
         self.list_route_snapshots()
             .await
             .into_iter()
@@ -56,7 +55,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                     peer_id: route.peer_id,
                     udp_nat_type,
                     feature_flag: route.feature_flag,
-                    has_direct_connection: peer_map.has_peer(route.peer_id),
+                    has_direct_connection: self
+                        .has_conn_with_priority_at_most(route.peer_id, DEFAULT_CONNECTION_PRIORITY),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
@@ -140,7 +140,6 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
         let now = Instant::now();
-        let peer_map = self.get_peer_map();
         self.list_route_snapshots()
             .await
             .into_iter()
@@ -153,7 +152,8 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
                 feature_flag: route.feature_flag,
-                has_direct_connection: peer_map.has_peer(route.peer_id),
+                has_direct_connection: self
+                    .has_conn_with_priority_at_most(route.peer_id, DEFAULT_CONNECTION_PRIORITY),
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()

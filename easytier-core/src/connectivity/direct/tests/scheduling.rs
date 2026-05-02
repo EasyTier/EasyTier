@@ -256,6 +256,7 @@ fn connector_with_interfaces(
         options: DirectConnectorOptions::default(),
         listener_blacklist: ExpiringSet::default(),
         peer_blacklist: ExpiringSet::default(),
+        low_priority_direct_retry_backoff: ExpiringSet::default(),
     });
     (data, protocol, receiver)
 }
@@ -311,7 +312,7 @@ async fn quic_direct_uses_the_first_interface_to_complete_the_handshake() {
         Arc::get_mut(&mut data).unwrap().options.bind_device = true;
         let peer_id = protocol.remote.my_peer_id();
         let started = tokio::time::Instant::now();
-        data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"))
+        data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"), 0)
             .await
             .unwrap();
 
@@ -337,7 +338,7 @@ async fn quic_upgrades_the_only_interface_or_the_wildcard_bind() {
             connector_with_interfaces(&interfaces, UdpInterfaceSelection::Session);
         Arc::get_mut(&mut data).unwrap().options.bind_device = true;
         let peer_id = protocol.remote.my_peer_id();
-        data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"))
+        data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"), 0)
             .await
             .unwrap();
 
@@ -364,7 +365,7 @@ async fn wireguard_follows_the_upgraders_interface_selection() {
         let peer_id = protocol.remote.my_peer_id();
         let started = tokio::time::Instant::now();
         let result = data
-            .connect_to_url_once(peer_id, &format!("wg://{FALLBACK_IP}:11011"))
+            .connect_to_url_once(peer_id, &format!("wg://{FALLBACK_IP}:11011"), 0)
             .await;
 
         assert_eq!(
@@ -397,7 +398,7 @@ async fn quic_direct_starts_all_interfaces_even_when_the_first_eight_stall() {
     Arc::get_mut(&mut data).unwrap().options.bind_device = true;
     let peer_id = protocol.remote.my_peer_id();
     let started = tokio::time::Instant::now();
-    data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"))
+    data.connect_to_url_once(peer_id, &format!("quic://{FALLBACK_IP}:11012"), 0)
         .await
         .unwrap();
 

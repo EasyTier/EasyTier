@@ -15,8 +15,8 @@ use optionize::{Optionizable, Optionized};
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, PortForwardRule,
-        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
+        ConfigLoader, DEFAULT_CONNECTION_PRIORITY, NetworkIdentity, PeerConfig, PortForwardConfig,
+        PortForwardRule, TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
     },
 };
 
@@ -217,6 +217,7 @@ fn parse_peer(peer: &manage::NetworkPeerConfig) -> Result<Option<PeerConfig>, an
             .parse()
             .with_context(|| format!("failed to parse peer uri: {}", uri))?,
         peer_public_key: peer.peer_public_key.clone(),
+        priority: DEFAULT_CONNECTION_PRIORITY,
     }))
 }
 
@@ -242,6 +243,7 @@ fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Erro
                 .parse()
                 .with_context(|| format!("failed to parse peer uri: {}", peer_url))?,
             peer_public_key: None,
+            priority: DEFAULT_CONNECTION_PRIORITY,
         });
     }
     Ok(peers)
@@ -350,6 +352,7 @@ impl NetworkConfigExt for NetworkConfig {
                             format!("failed to parse public server uri: {}", public_server_url)
                         })?,
                         peer_public_key: None,
+                        priority: DEFAULT_CONNECTION_PRIORITY,
                     }]);
                 } else {
                     cfg.set_peers(peers);

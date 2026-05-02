@@ -41,7 +41,7 @@ use crate::peers::{
     traffic_metrics::data_packet_payload_len,
 };
 use crate::{
-    config::PeerId,
+    config::{DEFAULT_CONNECTION_PRIORITY, PeerId},
     foundation::stats::CounterHandle,
     packet::{PacketType, ZCPacket},
     peers::conn::peer_session::{PeerSessionStore, PendingSession, SessionKey},
@@ -388,6 +388,7 @@ pub struct PeerConn {
 
     info: Option<HandshakeRequest>,
     is_client: Option<bool>,
+    priority: u32,
 
     close_event_notifier: Arc<PeerConnCloseNotify>,
 
@@ -502,6 +503,7 @@ impl PeerConn {
 
             info: None,
             is_client: None,
+            priority: DEFAULT_CONNECTION_PRIORITY,
 
             close_event_notifier: Arc::new(PeerConnCloseNotify::new(conn_id)),
 
@@ -563,6 +565,14 @@ impl PeerConn {
             self.origin,
             PeerConnectionOrigin::TcpHolePunch | PeerConnectionOrigin::UdpHolePunch
         )
+    }
+
+    pub fn set_priority(&mut self, priority: u32) {
+        self.priority = priority;
+    }
+
+    pub fn priority(&self) -> u32 {
+        self.priority
     }
 
     fn max_ping_interval(&self) -> Duration {
@@ -674,6 +684,7 @@ impl PeerConn {
             version: VERSION,
             features: self.local_features(),
             network_name: network_name_override.unwrap_or_else(|| network.network_name.clone()),
+            connection_priority: self.priority,
             ..Default::default()
         };
 
@@ -956,6 +967,7 @@ impl PeerConn {
             client_encryption_algorithm: self.my_encrypt_algo.clone(),
             features,
             client_static_pubkey: Some(local_static_pubkey.clone()),
+            connection_priority: self.priority,
         };
 
         let mut hs = builder
@@ -1212,6 +1224,7 @@ impl PeerConn {
             Some(&mut hs),
             first_msg1,
         )?;
+        self.priority = msg1_pb.connection_priority;
         let remote_network_name = msg1_pb.a_network_name.clone();
         let declared = declared_key(&msg1_pb)?;
         self.record_control_rx(&remote_network_name, first_msg1_len);
@@ -1539,6 +1552,7 @@ impl PeerConn {
 
             features: noise.remote_features.clone(),
             network_secret_digest: noise.secret_digest.to_vec(),
+            connection_priority: self.priority,
         }
     }
 
@@ -1576,6 +1590,7 @@ impl PeerConn {
             && self.context.feature_flags().overlay_owner_peer_id.is_none()
         {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
+            self.priority = rsp.connection_priority;
             self.peer_session_store
                 .reject_downgrade(&SessionKey::new(rsp.network_name.clone(), rsp.my_peer_id))?;
             handshake_recved(self, &rsp.network_name)?;
@@ -1961,6 +1976,7 @@ impl PeerConn {
                 .as_ref()
                 .map(|x| x.peer_identity_type as i32)
                 .unwrap_or(PeerIdentityType::Admin as i32),
+            priority: self.priority,
         }
     }
 

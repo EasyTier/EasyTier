@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
+    config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig},
     connectivity::{
         protocol::{ProtocolTransport, ServerProtocolUpgrader, protocol_transport},
         transport::UdpSessionMode,
@@ -43,6 +44,7 @@ pub(crate) struct PlannedListener {
     pub kind: ListenerKind,
     pub must_succeed: bool,
     pub source: ListenerPlanSource,
+    pub priority: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,29 +92,44 @@ impl ListenerSchemeRegistry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListenerPlanRequest {
     pub self_id: uuid::Uuid,
-    pub listeners: Vec<Url>,
+    pub listeners: Vec<ListenerConfig>,
     pub enable_ipv6: bool,
 }
 
 /// Normalized listener inputs owned and planned by one core instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerRuntimeConfig {
-    pub urls: Vec<Url>,
+    #[serde(rename = "urls")]
+    pub listeners: Vec<ListenerConfig>,
     pub enable_ipv6: bool,
     pub socket_context: SocketContext,
 }
 
 impl ListenerRuntimeConfig {
     pub fn new(urls: Vec<Url>, enable_ipv6: bool, socket_context: SocketContext) -> Self {
+        Self::new_with_configs(
+            urls.into_iter()
+                .map(ListenerConfig::with_default_priority)
+                .collect(),
+            enable_ipv6,
+            socket_context,
+        )
+    }
+
+    pub fn new_with_configs(
+        listeners: Vec<ListenerConfig>,
+        enable_ipv6: bool,
+        socket_context: SocketContext,
+    ) -> Self {
         Self {
-            urls,
+            listeners,
             enable_ipv6,
             socket_context,
         }
     }
 
     pub(crate) fn request(&self, self_id: uuid::Uuid) -> ListenerPlanRequest {
-        ListenerPlanRequest::new(self_id, self.urls.clone(), self.enable_ipv6)
+        ListenerPlanRequest::new_with_configs(self_id, self.listeners.clone(), self.enable_ipv6)
     }
 }
 
@@ -173,10 +190,12 @@ where
     let mut external = Vec::new();
     for listener in plan.listeners {
         let must_succeed = listener.must_succeed;
+        let priority = listener.priority;
         match listener.kind {
             ListenerKind::Ring => transports.push(TransportListenerConfig::Ring {
                 url: listener.url,
                 must_succeed,
+                priority,
             }),
             ListenerKind::TcpStream => {
                 let max_pending_upgrades = server_protocol
@@ -186,6 +205,7 @@ where
                     options: unresolved_tcp_listener_options(config.socket_context.clone()),
                     max_pending_upgrades,
                     must_succeed,
+                    priority,
                 });
             }
             ListenerKind::UdpSession => {
@@ -210,6 +230,7 @@ where
                     request,
                     accept_kind,
                     must_succeed,
+                    priority,
                 });
             }
             ListenerKind::External => external.push((listener, config.socket_context.clone())),
@@ -244,7 +265,23 @@ fn validate_listener_protocols(
 }
 
 impl ListenerPlanRequest {
+    #[cfg(test)]
     pub(crate) fn new(self_id: uuid::Uuid, listeners: Vec<Url>, enable_ipv6: bool) -> Self {
+        Self::new_with_configs(
+            self_id,
+            listeners
+                .into_iter()
+                .map(ListenerConfig::with_default_priority)
+                .collect(),
+            enable_ipv6,
+        )
+    }
+
+    pub(crate) fn new_with_configs(
+        self_id: uuid::Uuid,
+        listeners: Vec<ListenerConfig>,
+        enable_ipv6: bool,
+    ) -> Self {
         Self {
             self_id,
             listeners,
@@ -263,10 +300,17 @@ pub(crate) fn plan_listeners(
         kind: ListenerKind::Ring,
         must_succeed: true,
         source: ListenerPlanSource::Ring,
+        priority: DEFAULT_CONNECTION_PRIORITY,
     });
 
-    let explicit_listeners = request.listeners.clone();
-    for url in request.listeners {
+    let explicit_listeners = request
+        .listeners
+        .iter()
+        .map(|listener| listener.url.clone())
+        .collect::<Vec<_>>();
+    for listener in request.listeners {
+        let url = listener.url;
+        let priority = listener.priority;
         let Some(kind) = registry.classify(&url) else {
             plan.failures.push(unsupported_listener(&url));
             continue;
@@ -277,6 +321,7 @@ pub(crate) fn plan_listeners(
             kind,
             must_succeed: true,
             source: ListenerPlanSource::Configured,
+            priority,
         });
 
         if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry, &explicit_listeners)
@@ -287,6 +332,7 @@ pub(crate) fn plan_listeners(
                     kind,
                     must_succeed: false,
                     source: ListenerPlanSource::Ipv6Shadow { original: url },
+                    priority,
                 }),
                 Err(message) => plan.failures.push(ListenerPlanFailure { url, message }),
             }
@@ -436,6 +482,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn listener_plan_preserves_priority_for_configured_and_ipv6_shadow_listeners() {
+        let original: Url = "tcp://0.0.0.0:11010".parse().unwrap();
+        let plan = plan_listeners(
+            ListenerPlanRequest::new_with_configs(
+                uuid::Uuid::new_v4(),
+                vec![ListenerConfig::new(original, 80)],
+                true,
+            ),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 3);
+        assert_eq!(plan.listeners[0].priority, DEFAULT_CONNECTION_PRIORITY);
+        assert_eq!(plan.listeners[1].priority, 80);
+        assert_eq!(plan.listeners[2].priority, 80);
     }
 
     #[test]

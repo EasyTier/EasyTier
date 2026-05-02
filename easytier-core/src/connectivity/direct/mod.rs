@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::{
-    config::PeerId,
+    config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig, PeerId},
     connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
@@ -39,7 +39,7 @@ use crate::{
         peer_rpc::{
             DirectConnectorRpc, DirectConnectorRpcClientFactory,
             DirectConnectorRpcServer as GeneratedDirectConnectorRpcServer, GetIpListRequest,
-            GetIpListResponse, SendUdpHolePunchPacketRequest,
+            GetIpListResponse, ListenerInfo, SendUdpHolePunchPacketRequest,
         },
         rpc_types::{self, controller::BaseController},
     },
@@ -62,6 +62,7 @@ use super::manual::{
 mod udp;
 
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
+const DIRECT_CONNECTOR_LOW_PRIORITY_RETRY_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
@@ -78,6 +79,16 @@ pub trait DirectConnectorHost: ManualConnectorHost {
     }
 
     fn mapped_listeners(&self) -> Vec<Url>;
+
+    fn mapped_listener_configs(&self) -> Vec<ListenerConfig> {
+        self.mapped_listeners()
+            .into_iter()
+            .map(|url| ListenerConfig {
+                url,
+                priority: DEFAULT_CONNECTION_PRIORITY,
+            })
+            .collect()
+    }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
 
@@ -162,6 +173,49 @@ impl DirectConnectorOptions {
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
 struct ListenerBlacklistKey(PeerId, String);
 
+fn available_listeners_from_ip_list(
+    ip_list: &GetIpListResponse,
+    enable_ipv6: bool,
+) -> Vec<ListenerConfig> {
+    let candidate = |url: &crate::proto::common::Url, priority| {
+        let url = Url::try_from(url).ok()?;
+        if url.scheme() == "ring" || mapped_listener_port(&url).is_none() {
+            return None;
+        }
+        if matches!(url.host()?, Host::Ipv6(_)) && !enable_ipv6 {
+            return None;
+        }
+        Some(ListenerConfig::new(url, priority))
+    };
+    if ip_list.listener_infos.is_empty() {
+        ip_list
+            .listeners
+            .iter()
+            .filter_map(|url| candidate(url, DEFAULT_CONNECTION_PRIORITY))
+            .collect()
+    } else {
+        ip_list
+            .listener_infos
+            .iter()
+            .filter_map(|info| candidate(info.url.as_ref()?, info.priority))
+            .collect()
+    }
+}
+
+fn sort_available_listeners(available_listeners: &mut [ListenerConfig], default_protocol: &str) {
+    available_listeners.sort_by_key(|listener| {
+        let scheme = listener.url.scheme();
+        let protocol_priority = if scheme == default_protocol {
+            3
+        } else if scheme == "udp" {
+            2
+        } else {
+            1
+        };
+        (std::cmp::Reverse(listener.priority), protocol_priority)
+    });
+}
+
 struct DirectConnectorData<H>
 where
     H: DirectConnectorHost,
@@ -177,6 +231,7 @@ where
     options: DirectConnectorOptions,
     listener_blacklist: ExpiringSet<ListenerBlacklistKey>,
     peer_blacklist: ExpiringSet<PeerId>,
+    low_priority_direct_retry_backoff: ExpiringSet<PeerId>,
 }
 
 impl<H> std::fmt::Debug for DirectConnectorData<H>
@@ -227,6 +282,7 @@ where
             options,
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            low_priority_direct_retry_backoff: ExpiringSet::default(),
         });
         let client = PeerTaskManager::new_with_external_signal(
             DirectConnectorLauncher(data.clone()),
@@ -324,6 +380,7 @@ where
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
         let data = &self.0;
         data.peer_blacklist.cleanup();
+        data.low_priority_direct_retry_backoff.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
         let now = Instant::now();
@@ -348,7 +405,15 @@ where
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
+                    && !data
+                        .peer_manager
+                        .has_directly_connected_conn_with_priority_at_most(
+                            route.peer_id,
+                            DEFAULT_CONNECTION_PRIORITY,
+                        )
+                    && !data
+                        .low_priority_direct_retry_backoff
+                        .contains(&route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
@@ -412,7 +477,23 @@ where
                 .try_direct_connect_with_ip_list(dst_peer_id, ip_list)
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
+            if self
+                .peer_manager
+                .has_directly_connected_conn_with_priority_at_most(
+                    dst_peer_id,
+                    DEFAULT_CONNECTION_PRIORITY,
+                )
+            {
+                return Ok(());
+            }
+
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                self.low_priority_direct_retry_backoff
+                    .insert(dst_peer_id, DIRECT_CONNECTOR_LOW_PRIORITY_RETRY_TIMEOUT);
+                tracing::info!(
+                    "direct connect to peer {} skipped temporarily, only low-priority direct conn exists",
+                    dst_peer_id
+                );
                 return Ok(());
             }
         }
@@ -423,38 +504,24 @@ where
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
-        let mut available_listeners = ip_list
-            .listeners
-            .clone()
-            .into_iter()
-            .map(Into::<Url>::into)
-            .filter(|listener| listener.scheme() != "ring")
-            .filter(|listener| {
-                mapped_listener_port(listener).is_some() && listener.host().is_some()
-            })
-            .filter(|listener| {
-                self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
-            })
-            // Do not spend retries on a transport this host cannot dial.
-            .filter(|listener| match DirectTransport::from_url(listener) {
-                Ok(DirectTransport::Tcp(purpose)) => self.host.supports_tcp_purpose(purpose),
-                _ => true,
-            })
-            .collect::<Vec<_>>();
+        let mut available_listeners =
+            available_listeners_from_ip_list(&ip_list, self.options.enable_ipv6);
+
+        // Do not spend retries on a transport this host cannot dial.
+        available_listeners.retain(|listener| match DirectTransport::from_url(&listener.url) {
+            Ok(DirectTransport::Tcp(purpose)) => self.host.supports_tcp_purpose(purpose),
+            _ => true,
+        });
 
         if available_listeners.is_empty() {
             anyhow::bail!("peer {dst_peer_id} has no valid listener");
         }
 
-        available_listeners.sort_by_key(|listener| {
-            if listener.scheme() == self.options.default_protocol {
-                3
-            } else if listener.scheme() == "udp" {
-                2
-            } else {
-                1
-            }
-        });
+        // Sort by configured priority first (lower is better), then prefer the
+        // default protocol and UDP. The best candidate group is in the last slot.
+        sort_available_listeners(&mut available_listeners, &self.options.default_protocol);
+
+        tracing::debug!(?available_listeners, "got available listeners");
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
             .interface_ipv4s
@@ -464,26 +531,32 @@ where
             .collect();
 
         while !available_listeners.is_empty() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self
+                .peer_manager
+                .has_directly_connected_conn_with_priority_at_most(
+                    dst_peer_id,
+                    DEFAULT_CONNECTION_PRIORITY,
+                )
+            {
                 return Ok(());
             }
 
-            let listener = available_listeners.last().expect("non-empty listener list");
-            let current_scheme = listener.scheme().to_owned();
+            let current_listener = available_listeners.last().expect("non-empty listener list");
+            let current_priority = current_listener.priority;
+            let current_scheme = current_listener.url.scheme().to_owned();
             let mut candidates = Vec::new();
             let mut tasks = JoinSet::new();
             let mut domain_listeners = Vec::new();
-            while available_listeners
-                .last()
-                .is_some_and(|listener| listener.scheme() == current_scheme)
-            {
+            while available_listeners.last().is_some_and(|listener| {
+                listener.priority == current_priority && listener.url.scheme() == current_scheme
+            }) {
                 let listener = available_listeners.pop().expect("listener should exist");
-                if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
+                if matches!(listener.url.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
                 {
                     domain_listeners.push(listener);
                     continue;
                 }
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                self.collect_direct_connect_candidates(&ip_list, &listener.url, &mut candidates)
                     .await;
             }
             self.listener_blacklist.cleanup();
@@ -500,28 +573,45 @@ where
                 candidates,
                 &interface_ipv4s,
                 fallback_at,
+                current_priority,
                 &mut tasks,
             );
             // Slow DNS must not hold numeric candidates outside the window.
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                if self
+                    .peer_manager
+                    .has_directly_connected_conn_with_priority_at_most(
+                        dst_peer_id,
+                        current_priority,
+                    )
+                {
                     break;
                 }
                 let mut candidates = Vec::new();
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                self.collect_direct_connect_candidates(&ip_list, &listener.url, &mut candidates)
                     .await;
                 self.spawn_direct_connect_tasks(
                     dst_peer_id,
                     candidates,
                     &interface_ipv4s,
                     fallback_at,
+                    current_priority,
                     &mut tasks,
                 );
             }
             let _ = tasks.join_all().await;
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self
+                .peer_manager
+                .has_directly_connected_conn_with_priority_at_most(dst_peer_id, current_priority)
+            {
+                tracing::info!(
+                    ?dst_peer_id,
+                    ?current_priority,
+                    ?current_scheme,
+                    "direct connect to peer success, has direct conn"
+                );
                 return Ok(());
             }
         }
@@ -534,6 +624,7 @@ where
         candidates: Vec<Url>,
         interface_ipv4s: &HashSet<Ipv4Addr>,
         fallback_at: Option<crate::foundation::time::Instant>,
+        priority: u32,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
         for url in candidates {
@@ -546,7 +637,8 @@ where
                 }
                 // The existing URL guard skips dialing if another candidate
                 // authenticated during the interface candidate's head start.
-                data.try_connect_to_url(dst_peer_id, url.to_string()).await
+                data.try_connect_to_url(dst_peer_id, url.to_string(), priority)
+                    .await
             });
         }
     }
@@ -649,6 +741,7 @@ where
         self: Arc<Self>,
         dst_peer_id: PeerId,
         url: String,
+        priority: u32,
     ) -> anyhow::Result<()> {
         self.listener_blacklist.cleanup();
         let key = ListenerBlacklistKey(dst_peer_id, url.clone());
@@ -658,11 +751,18 @@ where
 
         let backoffs_ms = [1000i64, 2000, 4000];
         for attempt in 0..=backoffs_ms.len() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self
+                .peer_manager
+                .has_directly_connected_conn_with_priority_at_most(dst_peer_id, priority)
+            {
                 return Ok(());
             }
-            let result = self.connect_to_url_once(dst_peer_id, &url).await;
-            if result.is_ok() || self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            let result = self.connect_to_url_once(dst_peer_id, &url, priority).await;
+            if result.is_ok()
+                || self
+                    .peer_manager
+                    .has_directly_connected_conn_with_priority_at_most(dst_peer_id, priority)
+            {
                 return Ok(());
             }
             if attempt == backoffs_ms.len() {
@@ -682,24 +782,37 @@ where
         unreachable!("direct URL retry loop must return")
     }
 
-    async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
+    async fn connect_to_url_once(
+        &self,
+        dst_peer_id: PeerId,
+        raw_url: &str,
+        priority: u32,
+    ) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
         let (peer_id, conn_id) = if url.scheme() == "udp" {
             match url.host() {
-                Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
+                Some(Host::Ipv6(_)) => {
+                    self.connect_public_ipv6(dst_peer_id, &url, priority)
+                        .await?
+                }
                 Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
-                    match self.connect_public_ipv4(dst_peer_id, &url).await {
+                    match self.connect_public_ipv4(dst_peer_id, &url, priority).await {
                         Ok(result) => result,
                         Err(error) => {
                             tracing::debug!(?error, %url, "public IPv4 UDP punch failed; fallback");
-                            self.connect_ordinary(dst_peer_id, url.clone()).await?
+                            self.connect_ordinary(dst_peer_id, url.clone(), priority)
+                                .await?
                         }
                     }
                 }
-                _ => self.connect_ordinary(dst_peer_id, url.clone()).await?,
+                _ => {
+                    self.connect_ordinary(dst_peer_id, url.clone(), priority)
+                        .await?
+                }
             }
         } else {
-            self.connect_ordinary(dst_peer_id, url.clone()).await?
+            self.connect_ordinary(dst_peer_id, url.clone(), priority)
+                .await?
         };
 
         if peer_id != dst_peer_id && !self.options.testing {
@@ -713,6 +826,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
+        priority: u32,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
@@ -749,7 +863,7 @@ where
             let tunnel = ClientDial::new(self.host.clone(), self.protocol.as_ref())
                 .connect(transport, remote_addr, bind_addrs, url)
                 .await?;
-            self.admit(tunnel, dst_peer_id).await
+            self.admit(tunnel, dst_peer_id, priority).await
         })
         .await?
     }
@@ -758,6 +872,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
+        priority: u32,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         let socket = self
             .host
@@ -786,13 +901,14 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id).await
+        self.admit(tunnel, dst_peer_id, priority).await
     }
 
     async fn connect_public_ipv6(
         &self,
         dst_peer_id: PeerId,
         url: &Url,
+        priority: u32,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         let default_port = mapped_listener_port(url)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
@@ -843,7 +959,7 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id).await
+        self.admit(tunnel, dst_peer_id, priority).await
     }
 
     async fn collect_ipv6_hole_punch_candidates(&self) -> anyhow::Result<Vec<Ipv6Addr>> {
@@ -929,12 +1045,14 @@ where
         &self,
         tunnel: Box<dyn Tunnel>,
         dst_peer_id: PeerId,
+        priority: u32,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         self.peer_manager
-            .add_client_tunnel_with_peer_id_hint(
+            .add_client_tunnel_with_peer_id_hint_and_priority(
                 tunnel,
                 PeerConnectionOrigin::Direct,
                 Some(dst_peer_id),
+                priority,
             )
             .await
             .map_err(Into::into)
@@ -1125,13 +1243,23 @@ where
                 .as_ref(),
         )
         .await;
-        response.listeners = self
+        let listener_configs = self
             .host
-            .mapped_listeners()
+            .mapped_listener_configs()
             .into_iter()
-            .chain(self.running_listeners.local_listener_urls())
-            .map(Into::into)
-            .collect();
+            .chain(self.running_listeners.local_listener_configs());
+        let mut listeners = Vec::new();
+        let mut listener_infos = Vec::new();
+        for listener in listener_configs {
+            let url: crate::proto::common::Url = listener.url.into();
+            listeners.push(url.clone());
+            listener_infos.push(ListenerInfo {
+                url: Some(url),
+                priority: listener.priority,
+            });
+        }
+        response.listeners = listeners;
+        response.listener_infos = listener_infos;
         Ok(response)
     }
 
@@ -1291,6 +1419,7 @@ mod tests {
         },
         peers::peer_manager::PortablePeerManagerConfig,
         proto::common::StunInfo,
+        proto::peer_rpc::ListenerInfo,
     };
 
     struct UnusedStunAndProtocol;
@@ -1359,6 +1488,68 @@ mod tests {
     }
 
     #[test]
+    fn available_listener_order_uses_priority_before_protocol() {
+        let ip_list = GetIpListResponse {
+            listener_infos: vec![
+                ListenerInfo {
+                    url: Some("tcp://127.0.0.1:11010".parse().unwrap()),
+                    priority: 100,
+                },
+                ListenerInfo {
+                    url: Some("udp://127.0.0.1:11011".parse().unwrap()),
+                    priority: 0,
+                },
+                ListenerInfo {
+                    url: Some("tcp://127.0.0.1:11012".parse().unwrap()),
+                    priority: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut listeners = available_listeners_from_ip_list(&ip_list, true);
+        sort_available_listeners(&mut listeners, "tcp");
+
+        let ordered_urls = listeners
+            .iter()
+            .rev()
+            .map(|listener| listener.url.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered_urls,
+            vec![
+                "tcp://127.0.0.1:11012",
+                "udp://127.0.0.1:11011",
+                "tcp://127.0.0.1:11010",
+            ]
+        );
+    }
+
+    #[test]
+    fn available_listener_order_keeps_legacy_listeners_at_default_priority() {
+        let mut ip_list = GetIpListResponse::default();
+        ip_list
+            .listeners
+            .push("udp://127.0.0.1:11010".parse().unwrap());
+        ip_list
+            .listeners
+            .push("tcp://127.0.0.1:11011".parse().unwrap());
+
+        let mut listeners = available_listeners_from_ip_list(&ip_list, true);
+        sort_available_listeners(&mut listeners, "tcp");
+
+        assert!(
+            listeners
+                .iter()
+                .all(|listener| listener.priority == DEFAULT_CONNECTION_PRIORITY)
+        );
+        assert_eq!(
+            listeners.last().unwrap().url.to_string(),
+            "tcp://127.0.0.1:11011"
+        );
+    }
+
+    #[test]
     fn faketcp_uses_specialized_tcp_socket_without_interface_binding() {
         let transport =
             DirectTransport::from_url(&"faketcp://127.0.0.1:11013".parse().unwrap()).unwrap();
@@ -1414,10 +1605,11 @@ mod tests {
             options: DirectConnectorOptions::default(),
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            low_priority_direct_retry_backoff: ExpiringSet::default(),
         };
 
         let error = data
-            .connect_public_ipv6(2, &"udp://[2001:db8::2]:11010".parse().unwrap())
+            .connect_public_ipv6(2, &"udp://[2001:db8::2]:11010".parse().unwrap(), 0)
             .await
             .unwrap_err();
 

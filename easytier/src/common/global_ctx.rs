@@ -344,14 +344,18 @@ impl GlobalCtx {
     }
 
     pub fn runtime_mapped_listeners(&self) -> Vec<url::Url> {
-        let listeners = self.config.get_mapped_listeners();
-        let Some(protocols) = &self.runtime_endpoint_protocols else {
-            return listeners;
-        };
-        listeners
+        self.runtime_mapped_listener_configs()
             .into_iter()
-            .filter(|listener| protocols.contains(&listener.scheme().to_ascii_lowercase()))
+            .map(|listener| listener.url)
             .collect()
+    }
+
+    pub fn runtime_mapped_listener_configs(&self) -> Vec<easytier_core::config::ListenerConfig> {
+        let mut listeners = self.config.get_mapped_listener_configs();
+        if let Some(protocols) = &self.runtime_endpoint_protocols {
+            listeners.retain(|listener| protocols.contains(listener.url.scheme()));
+        }
+        listeners
     }
 }
 

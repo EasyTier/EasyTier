@@ -21,6 +21,7 @@ pub mod toml;
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
+pub use toml::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig};
 
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
     "txt:stun.easytier.cn",

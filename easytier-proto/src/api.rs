@@ -131,6 +131,7 @@ pub mod instance {
                 noise_remote_static_pubkey: value.noise_remote_static_pubkey,
                 secure_auth_level: value.secure_auth_level,
                 peer_identity_type: value.peer_identity_type,
+                priority: value.priority,
             }
         }
     }
@@ -221,6 +222,21 @@ pub mod instance {
             } else {
                 Some(f64::from(ret as u32) / 1000.0)
             }
+        }
+
+        pub fn get_conn_priority(&self) -> Option<u32> {
+            let p = self.peer.as_ref()?;
+            let default_conn_id = p.default_conn_id.map(|id| id.to_string());
+            let mut ret = None;
+            for conn in p.conns.iter() {
+                if default_conn_id == Some(conn.conn_id.to_string()) {
+                    return Some(conn.priority);
+                }
+
+                ret.get_or_insert(conn.priority);
+            }
+
+            ret
         }
 
         pub fn get_rx_bytes(&self) -> Option<u64> {
@@ -559,6 +575,59 @@ mod tests {
             pair.get_loss_rate()
                 .is_some_and(|loss_rate| (loss_rate - 0.4).abs() < 1e-6)
         );
+    }
+
+    #[test]
+    fn peer_conn_info_conversion_preserves_priority() {
+        let core_conn = crate::core_peer::peer::PeerConnInfo {
+            priority: 42,
+            ..Default::default()
+        };
+        let api_conn: PeerConnInfo = core_conn.into();
+        assert_eq!(api_conn.priority, 42);
+    }
+
+    #[test]
+    fn peer_route_pair_priority_uses_default_or_first_conn() {
+        let default_conn_id = uuid::Uuid::new_v4();
+        let with_default = PeerRoutePair {
+            peer: Some(PeerInfo {
+                default_conn_id: Some(default_conn_id.into()),
+                conns: vec![
+                    PeerConnInfo {
+                        conn_id: uuid::Uuid::new_v4().to_string(),
+                        priority: 9,
+                        ..Default::default()
+                    },
+                    PeerConnInfo {
+                        conn_id: default_conn_id.to_string(),
+                        priority: 7,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with_default.get_conn_priority(), Some(7));
+
+        let without_default = PeerRoutePair {
+            peer: Some(PeerInfo {
+                conns: vec![
+                    PeerConnInfo {
+                        priority: 9,
+                        ..Default::default()
+                    },
+                    PeerConnInfo {
+                        priority: 7,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(without_default.get_conn_priority(), Some(9));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use url::Url;
 
 use crate::{
+    config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig},
     connectivity::{
         direct::DirectConnectorHost,
         manual::{ManualConnectorHost, ManualInterfaceAddrs},
@@ -161,6 +162,17 @@ pub trait ConnectorEnvironment: Send + Sync + 'static {
     fn socket_context(&self) -> SocketContext;
 
     fn mapped_listeners(&self) -> Vec<Url>;
+
+    fn mapped_listener_configs(&self) -> Vec<ListenerConfig> {
+        self.mapped_listeners()
+            .into_iter()
+            .map(|url| ListenerConfig {
+                url,
+                priority: DEFAULT_CONNECTION_PRIORITY,
+            })
+            .collect()
+    }
+
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
 }
 
@@ -307,6 +319,10 @@ where
 
     fn mapped_listeners(&self) -> Vec<Url> {
         self.environment.mapped_listeners()
+    }
+
+    fn mapped_listener_configs(&self) -> Vec<ListenerConfig> {
+        self.environment.mapped_listener_configs()
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {

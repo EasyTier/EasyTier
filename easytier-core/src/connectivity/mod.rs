@@ -4,6 +4,8 @@ use std::fmt::Debug;
 
 use url::Url;
 
+use crate::config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig};
+
 pub mod composite;
 #[cfg(feature = "derp")]
 pub mod derp;
@@ -27,6 +29,18 @@ pub mod transport;
 /// query rather than on the listener module's concrete registry type.
 pub trait LocalListenerUrls: Debug + Send + Sync + 'static {
     fn local_listener_urls(&self) -> Vec<Url>;
+
+    /// Returns the currently running listeners together with their configured
+    /// connection priorities.
+    fn local_listener_configs(&self) -> Vec<ListenerConfig> {
+        self.local_listener_urls()
+            .into_iter()
+            .map(|url| ListenerConfig {
+                url,
+                priority: DEFAULT_CONNECTION_PRIORITY,
+            })
+            .collect()
+    }
 }
 
 /// Empty [`LocalListenerUrls`] for connectors that track no listeners.

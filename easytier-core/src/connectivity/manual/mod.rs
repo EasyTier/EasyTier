@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
 use rand::{Rng, seq::SliceRandom};
@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
+    config::DEFAULT_CONNECTION_PRIORITY,
     connectivity::{
         dial::{ClientDial, IpTransport},
         protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
@@ -283,6 +284,7 @@ pub enum ManualConnectorStatus {
 pub struct ManualConnectorSnapshot {
     pub url: Url,
     pub status: ManualConnectorStatus,
+    pub priority: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,8 +377,8 @@ impl RetryBackoff {
 
 #[derive(Default)]
 struct ManualConnectorState {
-    connectors: DashSet<Url>,
-    reconnecting: DashSet<Url>,
+    connectors: DashMap<Url, u32>,
+    reconnecting: DashMap<Url, u32>,
     removed: DashSet<Url>,
     // The same lock guards the retry schedule and transitions between the sets.
     state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
@@ -514,12 +516,19 @@ where
         restore_interrupted_connectors(&self.data.state);
     }
 
+    #[cfg(test)]
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
+        self.add_connector_with_priority(url, DEFAULT_CONNECTION_PRIORITY)
+    }
+
+    pub fn add_connector_with_priority(&self, url: Url, priority: u32) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
-        if !self.data.state.reconnecting.contains(&url) {
-            self.data.state.connectors.insert(url);
+        if let Some(mut reconnecting) = self.data.state.reconnecting.get_mut(&url) {
+            *reconnecting = priority;
+        } else {
+            self.data.state.connectors.insert(url, priority);
         }
         Ok(())
     }
@@ -531,7 +540,7 @@ where
             tracing::warn!(%url, "manual connector removed");
             return true;
         }
-        if self.data.state.reconnecting.contains(url) {
+        if self.data.state.reconnecting.contains_key(url) {
             self.data.state.removed.insert(url.clone());
             return true;
         }
@@ -557,6 +566,7 @@ where
             .iter()
             .map(|entry| {
                 let url = entry.key().clone();
+                let priority = *entry.value();
                 let connected = peer_manager
                     .as_ref()
                     .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
@@ -567,6 +577,7 @@ where
                     } else {
                         ManualConnectorStatus::Disconnected
                     },
+                    priority,
                 }
             })
             .collect::<Vec<_>>();
@@ -574,6 +585,7 @@ where
             ManualConnectorSnapshot {
                 url: entry.key().clone(),
                 status: ManualConnectorStatus::Connecting,
+                priority: *entry.value(),
             }
         }));
         snapshots
@@ -591,12 +603,21 @@ where
                         break;
                     };
                     for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
+                        let priority = data
+                            .state
+                            .reconnecting
+                            .get(&url)
+                            .map(|entry| *entry.value())
+                            .unwrap_or(DEFAULT_CONNECTION_PRIORITY);
                         let task_data = data.clone();
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
                         reconnect_tasks.spawn(async move {
                             let interval = task_data.options.reconnect_interval;
-                            reservation.record_result(reconnect(task_data, url).await, interval);
+                            reservation.record_result(
+                                reconnect(task_data, url, priority).await,
+                                interval,
+                            );
                         });
                     }
                 }
@@ -617,13 +638,13 @@ where
 }
 
 fn finish_reconnect_attempt(state: &ManualConnectorState, url: &Url) -> bool {
-    if state.reconnecting.remove(url).is_none() {
+    let Some((_, priority)) = state.reconnecting.remove(url) else {
         return false;
-    }
+    };
     if state.removed.remove(url).is_some() {
         return true;
     }
-    state.connectors.insert(url.clone());
+    state.connectors.insert(url.clone(), priority);
     false
 }
 
@@ -661,10 +682,12 @@ fn take_dead_connectors_for_reconnect(
         })
         .collect::<BTreeSet<_>>();
     for url in &dead_connectors {
-        let removed = state.connectors.remove(url);
-        debug_assert!(removed.is_some());
-        let inserted = state.reconnecting.insert(url.clone());
-        debug_assert!(inserted);
+        let (_, priority) = state
+            .connectors
+            .remove(url)
+            .expect("connector reserved under state lock");
+        let inserted = state.reconnecting.insert(url.clone(), priority);
+        debug_assert!(inserted.is_none());
     }
     dead_connectors
 }
@@ -786,7 +809,11 @@ async fn resolve_reconnect_ip_versions(
     Ok(ip_versions)
 }
 
-async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Result<()>
+async fn reconnect<H>(
+    data: Arc<ManualConnectorData<H>>,
+    url: Url,
+    priority: u32,
+) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
@@ -830,6 +857,7 @@ where
             ip_version,
             started_at,
             connect_timeout,
+            priority,
         )
         .await
         {
@@ -849,6 +877,7 @@ async fn reconnect_with_ip_version<H>(
     ip_version: IpVersion,
     started_at: Instant,
     connect_timeout: Duration,
+    priority: u32,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
@@ -962,7 +991,12 @@ where
     let (peer_id, conn_id) =
         with_timeout_budget("handshake", started_at, connect_timeout, async move {
             peer_manager
-                .add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
+                .add_client_tunnel_with_peer_id_hint_and_priority(
+                    tunnel,
+                    PeerConnectionOrigin::Manual,
+                    None,
+                    priority,
+                )
                 .await
                 .map_err(anyhow::Error::from)
         })
@@ -1154,14 +1188,36 @@ mod tests {
         url: &Url,
     ) -> ReconnectReservation {
         let _state_guard = state.state_lock.lock().unwrap();
-        assert!(state.connectors.remove(url).is_some());
-        assert!(state.reconnecting.insert(url.clone()));
+        let removed = state.connectors.remove(url);
+        assert!(removed.is_some());
+        let priority = removed.unwrap().1;
+        assert!(state.reconnecting.insert(url.clone(), priority).is_none());
         ReconnectReservation::new(state.clone(), url.clone())
     }
 
+    #[test]
+    fn pending_reconnect_preserves_priority_across_restore() {
+        let state = ManualConnectorState::default();
+        let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
+        state.connectors.insert(url.clone(), 42);
+
+        let due = take_dead_connectors_for_reconnect(&state, |_| false);
+        assert_eq!(due, BTreeSet::from([url.clone()]));
+        assert_eq!(
+            state.reconnecting.get(&url).map(|entry| *entry.value()),
+            Some(42)
+        );
+
+        restore_interrupted_connectors(&state);
+        assert_eq!(
+            state.connectors.get(&url).map(|entry| *entry.value()),
+            Some(42)
+        );
+    }
+
     fn assert_connector_is_pending(state: &ManualConnectorState, url: &Url) {
-        assert!(state.connectors.contains(url));
-        assert!(!state.reconnecting.contains(url));
+        assert!(state.connectors.contains_key(url));
+        assert!(!state.reconnecting.contains_key(url));
         assert!(!state.removed.contains(url));
     }
 
@@ -1175,7 +1231,9 @@ mod tests {
         let finish = |url: &Url, result| {
             ReconnectReservation::new(state.clone(), url.clone()).record_result(result, tick);
         };
-        state.connectors.insert(peer.clone());
+        state
+            .connectors
+            .insert(peer.clone(), DEFAULT_CONNECTION_PRIORITY);
         assert_eq!(due(), BTreeSet::from([peer.clone()]));
         for (base, min, max) in [
             (1, 1, 2),
@@ -1196,7 +1254,9 @@ mod tests {
             };
             assert!((tick * min..=tick * max).contains(&delay));
             if base == 8 {
-                state.connectors.insert(other.clone());
+                state
+                    .connectors
+                    .insert(other.clone(), DEFAULT_CONNECTION_PRIORITY);
                 assert_eq!(due(), BTreeSet::from([other.clone()]));
                 finish(&other, Ok(()));
             }
@@ -1586,15 +1646,19 @@ mod tests {
         let state = ManualConnectorState::default();
         let retained: Url = "tcp://127.0.0.1:11010".parse().unwrap();
         let deleted: Url = "udp://127.0.0.1:11010".parse().unwrap();
-        state.reconnecting.insert(retained.clone());
-        state.reconnecting.insert(deleted.clone());
+        state
+            .reconnecting
+            .insert(retained.clone(), DEFAULT_CONNECTION_PRIORITY);
+        state
+            .reconnecting
+            .insert(deleted.clone(), DEFAULT_CONNECTION_PRIORITY);
         state.removed.insert(deleted.clone());
 
         restore_interrupted_connectors(&state);
         restore_interrupted_connectors(&state);
 
-        assert!(state.connectors.contains(&retained));
-        assert!(!state.connectors.contains(&deleted));
+        assert!(state.connectors.contains_key(&retained));
+        assert!(!state.connectors.contains_key(&deleted));
         assert!(state.reconnecting.is_empty());
         assert!(state.removed.is_empty());
     }
@@ -1603,11 +1667,13 @@ mod tests {
     fn reconnect_reservation_restores_connector_on_normal_drop() {
         let state = Arc::new(ManualConnectorState::default());
         let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-        state.connectors.insert(url.clone());
+        state
+            .connectors
+            .insert(url.clone(), DEFAULT_CONNECTION_PRIORITY);
 
         let reservation = reserve_pending_connector(&state, &url);
-        assert!(!state.connectors.contains(&url));
-        assert!(state.reconnecting.contains(&url));
+        assert!(!state.connectors.contains_key(&url));
+        assert!(state.reconnecting.contains_key(&url));
 
         drop(reservation);
 
@@ -1618,7 +1684,9 @@ mod tests {
     async fn reconnect_reservation_restores_connector_after_attempt_panic() {
         let state = Arc::new(ManualConnectorState::default());
         let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-        state.connectors.insert(url.clone());
+        state
+            .connectors
+            .insert(url.clone(), DEFAULT_CONNECTION_PRIORITY);
         let reservation = reserve_pending_connector(&state, &url);
 
         let task = tokio::spawn(async move {
@@ -1637,7 +1705,9 @@ mod tests {
     async fn reconnect_reservation_restores_connector_after_attempt_abort() {
         let state = Arc::new(ManualConnectorState::default());
         let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-        state.connectors.insert(url.clone());
+        state
+            .connectors
+            .insert(url.clone(), DEFAULT_CONNECTION_PRIORITY);
         let reservation = reserve_pending_connector(&state, &url);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
@@ -1661,14 +1731,16 @@ mod tests {
     fn reconnect_reservation_does_not_restore_removed_connector() {
         let state = Arc::new(ManualConnectorState::default());
         let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-        state.connectors.insert(url.clone());
+        state
+            .connectors
+            .insert(url.clone(), DEFAULT_CONNECTION_PRIORITY);
         let reservation = reserve_pending_connector(&state, &url);
         state.removed.insert(url.clone());
 
         drop(reservation);
 
-        assert!(!state.connectors.contains(&url));
-        assert!(!state.reconnecting.contains(&url));
+        assert!(!state.connectors.contains_key(&url));
+        assert!(!state.reconnecting.contains_key(&url));
         assert!(!state.removed.contains(&url));
     }
 }

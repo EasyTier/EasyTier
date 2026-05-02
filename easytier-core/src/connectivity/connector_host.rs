@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
+    config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig},
     connectivity::{
         composite::{ConnectorEnvironment, ConnectorHostAdapter, ConnectorRuntime},
         manual::ExternalTunnelConnector,
@@ -57,6 +58,8 @@ pub struct HostConnectorEnvironmentSnapshot {
     pub public_ipv6: Option<Ipv6Addr>,
     pub interface_ipv6s: Vec<Ipv6Addr>,
     pub mapped_listeners: Vec<Url>,
+    #[serde(default)]
+    pub mapped_listener_configs: Vec<ListenerConfig>,
     pub local_ips: Vec<IpAddr>,
     pub protected_tcp_ports: Vec<u16>,
     pub preferred_ipv6_sources: Vec<PreferredIpv6Source>,
@@ -80,6 +83,7 @@ impl HostConnectorEnvironmentSnapshot {
                 .map(Into::into)
                 .collect(),
             listeners: Default::default(),
+            listener_infos: Default::default(),
         }
     }
 
@@ -271,7 +275,33 @@ where
     }
 
     fn mapped_listeners(&self) -> Vec<Url> {
-        self.environment.load().mapped_listeners.clone()
+        let environment = self.environment.load();
+        if !environment.mapped_listener_configs.is_empty() {
+            environment
+                .mapped_listener_configs
+                .iter()
+                .map(|listener| listener.url.clone())
+                .collect()
+        } else {
+            environment.mapped_listeners.clone()
+        }
+    }
+
+    fn mapped_listener_configs(&self) -> Vec<ListenerConfig> {
+        let environment = self.environment.load();
+        if !environment.mapped_listener_configs.is_empty() {
+            environment.mapped_listener_configs.clone()
+        } else {
+            environment
+                .mapped_listeners
+                .iter()
+                .cloned()
+                .map(|url| ListenerConfig {
+                    url,
+                    priority: DEFAULT_CONNECTION_PRIORITY,
+                })
+                .collect()
+        }
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
@@ -849,6 +879,7 @@ mod tests {
             public_ipv6: Some("2001:db8::1".parse().unwrap()),
             interface_ipv6s: vec!["2001:db8::2".parse().unwrap()],
             mapped_listeners: vec!["tcp://198.51.100.1:11010".parse().unwrap()],
+            mapped_listener_configs: Vec::new(),
             local_ips: vec!["192.0.2.1".parse().unwrap()],
             protected_tcp_ports: vec![11010],
             preferred_ipv6_sources: vec![

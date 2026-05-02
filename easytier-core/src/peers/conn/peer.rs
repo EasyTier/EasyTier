@@ -36,9 +36,10 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
-fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
+fn conn_selection_key(conn: &PeerConn) -> (u32, u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
+        conn.priority(),
         if latency > 0 {
             0
         } else if conn.is_hole_punched() {
@@ -230,7 +231,9 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        let conn = Arc::new(conn);
+        self.conns.insert(conn.get_conn_id(), conn.clone());
+        self.promote_default_conn_if_better(conn);
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -246,6 +249,19 @@ impl Peer {
         self.context
             .issue_event(PeerEvent::PeerConnAdded(conn_info));
         Ok(())
+    }
+
+    fn promote_default_conn_if_better(&self, conn: ArcPeerConn) {
+        let _update_guard = self.default_conn_update_lock.lock();
+        let replace = match self.default_conn.load_full() {
+            Some(current) => {
+                current.is_closed() || conn_selection_key(&conn) < conn_selection_key(&current)
+            }
+            None => false,
+        };
+        if replace {
+            self.default_conn.store(Some(conn));
+        }
     }
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
@@ -387,6 +403,19 @@ impl Peer {
             .any(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
     }
 
+    pub fn has_conn_with_priority_at_most(&self, priority: u32) -> bool {
+        self.conns
+            .iter()
+            .any(|entry| !entry.value().is_closed() && entry.value().priority() <= priority)
+    }
+
+    pub fn has_directly_connected_conn_with_priority_at_most(&self, priority: u32) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && !conn.is_hole_punched() && conn.priority() <= priority
+        })
+    }
+
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
         self.conns.iter().any(|entry| {
             let conn = entry.value();
@@ -436,6 +465,7 @@ impl Drop for Peer {
 mod tests {
     use super::*;
     use crate::{
+        config::DEFAULT_CONNECTION_PRIORITY,
         packet::PacketType,
         peers::{
             PeerConnectionOrigin, conn::peer_session::PeerSessionStore, create_packet_recv_chan,
@@ -453,22 +483,26 @@ mod tests {
         .into()
     }
 
-    async fn add_connection(
+    async fn add_connection_with_priority(
         peer: &Peer,
         recv: PacketRecvChan,
         rtt: Option<u32>,
+        priority: u32,
     ) -> (PeerConnId, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
         let context = Arc::new(NoopPeerContext::default());
         let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
         let mut server = PeerConn::new(2, context, right, sessions);
+        client.set_priority(priority);
         let (left, right) = tokio::join!(
             client.do_handshake_as_client(),
             server.do_handshake_as_server_ext(|_, _| Ok(())),
         );
         left.unwrap();
         right.unwrap();
+        assert_eq!(client.priority(), priority);
+        assert_eq!(server.priority(), priority);
         server.start_recv_loop(recv).await;
         if let Some(rtt) = rtt {
             client.record_latency_for_test(rtt);
@@ -478,9 +512,76 @@ mod tests {
         (id, server)
     }
 
+    async fn add_connection(
+        peer: &Peer,
+        recv: PacketRecvChan,
+        rtt: Option<u32>,
+    ) -> (PeerConnId, PeerConn) {
+        add_connection_with_priority(peer, recv, rtt, DEFAULT_CONNECTION_PRIORITY).await
+    }
+
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[tokio::test]
+    async fn select_conn_prefers_priority_then_latency() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+
+        let (low_conn_id, _low_server) =
+            add_connection_with_priority(&peer, sender.clone(), Some(1_000), 100).await;
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), low_conn_id);
+
+        let (same_priority_conn_id, _same_priority_server) =
+            add_connection_with_priority(&peer, sender.clone(), Some(10), 100).await;
+        assert_eq!(
+            peer.select_conn().unwrap().get_conn_id(),
+            same_priority_conn_id
+        );
+
+        let (_unknown_latency_conn_id, _unknown_latency_server) =
+            add_connection_with_priority(&peer, sender.clone(), None, 100).await;
+        assert_eq!(
+            peer.select_conn().unwrap().get_conn_id(),
+            same_priority_conn_id
+        );
+
+        let (high_priority_conn_id, _high_priority_server) =
+            add_connection_with_priority(&peer, sender, None, DEFAULT_CONNECTION_PRIORITY).await;
+        assert_eq!(
+            peer.select_conn().unwrap().get_conn_id(),
+            high_priority_conn_id
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_selection_prefers_priority_before_unknown_latency() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (low_conn_id, _low_server) =
+            add_connection_with_priority(&peer, sender.clone(), Some(1_000), 50).await;
+        let (_unknown_latency_conn_id, _unknown_latency_server) =
+            add_connection_with_priority(&peer, sender.clone(), None, 50).await;
+
+        let bound_flow = flow(2024);
+        assert_eq!(
+            peer.select_flow_conn(bound_flow).unwrap().get_conn_id(),
+            low_conn_id
+        );
+
+        let new_flow = distinct_flow(&peer, bound_flow);
+        let (high_priority_unknown_conn_id, _high_priority_unknown_server) =
+            add_connection_with_priority(&peer, sender, None, 0).await;
+        assert_eq!(
+            peer.select_flow_conn(bound_flow).unwrap().get_conn_id(),
+            low_conn_id
+        );
+        assert_eq!(
+            peer.select_flow_conn(new_flow).unwrap().get_conn_id(),
+            high_priority_unknown_conn_id
+        );
     }
 
     #[tokio::test]

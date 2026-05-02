@@ -1573,6 +1573,7 @@ type GetIpListResponse struct {
 	PublicIpv6     *common.Ipv6Addr       `protobuf:"bytes,3,opt,name=public_ipv6,json=publicIpv6,proto3" json:"public_ipv6,omitempty"`
 	InterfaceIpv6S []*common.Ipv6Addr     `protobuf:"bytes,4,rep,name=interface_ipv6s,json=interfaceIpv6s,proto3" json:"interface_ipv6s,omitempty"`
 	Listeners      []*common.Url          `protobuf:"bytes,5,rep,name=listeners,proto3" json:"listeners,omitempty"`
+	ListenerInfos  []*ListenerInfo        `protobuf:"bytes,6,rep,name=listener_infos,json=listenerInfos,proto3" json:"listener_infos,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1638,6 +1639,13 @@ func (x *GetIpListResponse) GetInterfaceIpv6S() []*common.Ipv6Addr {
 func (x *GetIpListResponse) GetListeners() []*common.Url {
 	if x != nil {
 		return x.Listeners
+	}
+	return nil
+}
+
+func (x *GetIpListResponse) GetListenerInfos() []*ListenerInfo {
+	if x != nil {
+		return x.ListenerInfos
 	}
 	return nil
 }
@@ -2656,6 +2664,7 @@ type HandshakeRequest struct {
 	Features            []string               `protobuf:"bytes,4,rep,name=features,proto3" json:"features,omitempty"`
 	NetworkName         string                 `protobuf:"bytes,5,opt,name=network_name,json=networkName,proto3" json:"network_name,omitempty"`
 	NetworkSecretDigest []byte                 `protobuf:"bytes,6,opt,name=network_secret_digest,json=networkSecretDigest,proto3" json:"network_secret_digest,omitempty"`
+	ConnectionPriority  uint32                 `protobuf:"varint,7,opt,name=connection_priority,json=connectionPriority,proto3" json:"connection_priority,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -2732,6 +2741,13 @@ func (x *HandshakeRequest) GetNetworkSecretDigest() []byte {
 	return nil
 }
 
+func (x *HandshakeRequest) GetConnectionPriority() uint32 {
+	if x != nil {
+		return x.ConnectionPriority
+	}
+	return 0
+}
+
 type KcpConnData struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Src           *common.SocketAddr     `protobuf:"bytes,1,opt,name=src,proto3" json:"src,omitempty"`
@@ -2792,6 +2808,8 @@ type PeerConnNoiseMsg1Pb struct {
 	AConnId                   *common.UUID           `protobuf:"bytes,4,opt,name=a_conn_id,json=aConnId,proto3" json:"a_conn_id,omitempty"`
 	ClientEncryptionAlgorithm string                 `protobuf:"bytes,5,opt,name=client_encryption_algorithm,json=clientEncryptionAlgorithm,proto3" json:"client_encryption_algorithm,omitempty"`
 	Features                  []string               `protobuf:"bytes,6,rep,name=features,proto3" json:"features,omitempty"`
+	ClientStaticPubkey        []byte                 `protobuf:"bytes,7,opt,name=client_static_pubkey,json=clientStaticPubkey,proto3,oneof" json:"client_static_pubkey,omitempty"`
+	ConnectionPriority        uint32                 `protobuf:"varint,8,opt,name=connection_priority,json=connectionPriority,proto3" json:"connection_priority,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -2868,6 +2886,20 @@ func (x *PeerConnNoiseMsg1Pb) GetFeatures() []string {
 	return nil
 }
 
+func (x *PeerConnNoiseMsg1Pb) GetClientStaticPubkey() []byte {
+	if x != nil {
+		return x.ClientStaticPubkey
+	}
+	return nil
+}
+
+func (x *PeerConnNoiseMsg1Pb) GetConnectionPriority() uint32 {
+	if x != nil {
+		return x.ConnectionPriority
+	}
+	return 0
+}
+
 type PeerConnNoiseMsg2Pb struct {
 	state                     protoimpl.MessageState  `protogen:"open.v1"`
 	BNetworkName              string                  `protobuf:"bytes,1,opt,name=b_network_name,json=bNetworkName,proto3" json:"b_network_name,omitempty"`
@@ -2881,6 +2913,7 @@ type PeerConnNoiseMsg2Pb struct {
 	SecretProof_32            []byte                  `protobuf:"bytes,9,opt,name=secret_proof_32,json=secretProof32,proto3,oneof" json:"secret_proof_32,omitempty"`
 	ServerEncryptionAlgorithm string                  `protobuf:"bytes,10,opt,name=server_encryption_algorithm,json=serverEncryptionAlgorithm,proto3" json:"server_encryption_algorithm,omitempty"`
 	Features                  []string                `protobuf:"bytes,11,rep,name=features,proto3" json:"features,omitempty"`
+	EncryptedRootKey          []byte                  `protobuf:"bytes,12,opt,name=encrypted_root_key,json=encryptedRootKey,proto3,oneof" json:"encrypted_root_key,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -2992,12 +3025,20 @@ func (x *PeerConnNoiseMsg2Pb) GetFeatures() []string {
 	return nil
 }
 
+func (x *PeerConnNoiseMsg2Pb) GetEncryptedRootKey() []byte {
+	if x != nil {
+		return x.EncryptedRootKey
+	}
+	return nil
+}
+
 type RelayNoiseMsg1Pb struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
 	Version                   uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	ASessionGeneration        *uint32                `protobuf:"varint,3,opt,name=a_session_generation,json=aSessionGeneration,proto3,oneof" json:"a_session_generation,omitempty"`
 	AConnId                   *common.UUID           `protobuf:"bytes,4,opt,name=a_conn_id,json=aConnId,proto3" json:"a_conn_id,omitempty"`
 	ClientEncryptionAlgorithm string                 `protobuf:"bytes,5,opt,name=client_encryption_algorithm,json=clientEncryptionAlgorithm,proto3" json:"client_encryption_algorithm,omitempty"`
+	ProtectedSession          bool                   `protobuf:"varint,6,opt,name=protected_session,json=protectedSession,proto3" json:"protected_session,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3060,6 +3101,13 @@ func (x *RelayNoiseMsg1Pb) GetClientEncryptionAlgorithm() string {
 	return ""
 }
 
+func (x *RelayNoiseMsg1Pb) GetProtectedSession() bool {
+	if x != nil {
+		return x.ProtectedSession
+	}
+	return false
+}
+
 type RelayNoiseMsg2Pb struct {
 	state                     protoimpl.MessageState  `protogen:"open.v1"`
 	Action                    PeerConnSessionActionPb `protobuf:"varint,3,opt,name=action,proto3,enum=peer_rpc.PeerConnSessionActionPb" json:"action,omitempty"`
@@ -3069,6 +3117,7 @@ type RelayNoiseMsg2Pb struct {
 	BConnId                   *common.UUID            `protobuf:"bytes,7,opt,name=b_conn_id,json=bConnId,proto3" json:"b_conn_id,omitempty"`
 	AConnIdEcho               *common.UUID            `protobuf:"bytes,8,opt,name=a_conn_id_echo,json=aConnIdEcho,proto3" json:"a_conn_id_echo,omitempty"`
 	ServerEncryptionAlgorithm string                  `protobuf:"bytes,10,opt,name=server_encryption_algorithm,json=serverEncryptionAlgorithm,proto3" json:"server_encryption_algorithm,omitempty"`
+	ProtectedSession          bool                    `protobuf:"varint,11,opt,name=protected_session,json=protectedSession,proto3" json:"protected_session,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3152,6 +3201,13 @@ func (x *RelayNoiseMsg2Pb) GetServerEncryptionAlgorithm() string {
 	return ""
 }
 
+func (x *RelayNoiseMsg2Pb) GetProtectedSession() bool {
+	if x != nil {
+		return x.ProtectedSession
+	}
+	return false
+}
+
 type PeerConnNoiseMsg3Pb struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	AConnIdEcho    *common.UUID           `protobuf:"bytes,1,opt,name=a_conn_id_echo,json=aConnIdEcho,proto3" json:"a_conn_id_echo,omitempty"`
@@ -3220,6 +3276,58 @@ func (x *PeerConnNoiseMsg3Pb) GetSecretDigest() []byte {
 	return nil
 }
 
+type ListenerInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Url           *common.Url            `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	Priority      uint32                 `protobuf:"varint,2,opt,name=priority,proto3" json:"priority,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListenerInfo) Reset() {
+	*x = ListenerInfo{}
+	mi := &file_peer_rpc_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListenerInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListenerInfo) ProtoMessage() {}
+
+func (x *ListenerInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_peer_rpc_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListenerInfo.ProtoReflect.Descriptor instead.
+func (*ListenerInfo) Descriptor() ([]byte, []int) {
+	return file_peer_rpc_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *ListenerInfo) GetUrl() *common.Url {
+	if x != nil {
+		return x.Url
+	}
+	return nil
+}
+
+func (x *ListenerInfo) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
+}
+
 type RouteConnPeerList_PeerConnInfo struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	PeerId           *PeerIdVersion         `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
@@ -3230,7 +3338,7 @@ type RouteConnPeerList_PeerConnInfo struct {
 
 func (x *RouteConnPeerList_PeerConnInfo) Reset() {
 	*x = RouteConnPeerList_PeerConnInfo{}
-	mi := &file_peer_rpc_proto_msgTypes[46]
+	mi := &file_peer_rpc_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3242,7 +3350,7 @@ func (x *RouteConnPeerList_PeerConnInfo) String() string {
 func (*RouteConnPeerList_PeerConnInfo) ProtoMessage() {}
 
 func (x *RouteConnPeerList_PeerConnInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_peer_rpc_proto_msgTypes[46]
+	mi := &file_peer_rpc_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3282,7 +3390,7 @@ type RouteForeignNetworkInfos_Info struct {
 
 func (x *RouteForeignNetworkInfos_Info) Reset() {
 	*x = RouteForeignNetworkInfos_Info{}
-	mi := &file_peer_rpc_proto_msgTypes[47]
+	mi := &file_peer_rpc_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3294,7 +3402,7 @@ func (x *RouteForeignNetworkInfos_Info) String() string {
 func (*RouteForeignNetworkInfos_Info) ProtoMessage() {}
 
 func (x *RouteForeignNetworkInfos_Info) ProtoReflect() protoreflect.Message {
-	mi := &file_peer_rpc_proto_msgTypes[47]
+	mi := &file_peer_rpc_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3335,7 +3443,7 @@ type RouteForeignNetworkSummary_Info struct {
 
 func (x *RouteForeignNetworkSummary_Info) Reset() {
 	*x = RouteForeignNetworkSummary_Info{}
-	mi := &file_peer_rpc_proto_msgTypes[48]
+	mi := &file_peer_rpc_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3347,7 +3455,7 @@ func (x *RouteForeignNetworkSummary_Info) String() string {
 func (*RouteForeignNetworkSummary_Info) ProtoMessage() {}
 
 func (x *RouteForeignNetworkSummary_Info) ProtoReflect() protoreflect.Message {
-	mi := &file_peer_rpc_proto_msgTypes[48]
+	mi := &file_peer_rpc_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3529,7 +3637,7 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\terror_msg\x18\a \x01(\tH\x00R\berrorMsg\x88\x01\x01B\f\n" +
 	"\n" +
 	"_error_msg\"\x12\n" +
-	"\x10GetIpListRequest\"\x9a\x02\n" +
+	"\x10GetIpListRequest\"\xd9\x02\n" +
 	"\x11GetIpListResponse\x121\n" +
 	"\vpublic_ipv4\x18\x01 \x01(\v2\x10.common.Ipv4AddrR\n" +
 	"publicIpv4\x129\n" +
@@ -3537,7 +3645,8 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\vpublic_ipv6\x18\x03 \x01(\v2\x10.common.Ipv6AddrR\n" +
 	"publicIpv6\x129\n" +
 	"\x0finterface_ipv6s\x18\x04 \x03(\v2\x10.common.Ipv6AddrR\x0einterfaceIpv6s\x12)\n" +
-	"\tlisteners\x18\x05 \x03(\v2\v.common.UrlR\tlisteners\"\xfc\x01\n" +
+	"\tlisteners\x18\x05 \x03(\v2\v.common.UrlR\tlisteners\x12=\n" +
+	"\x0elistener_infos\x18\x06 \x03(\v2\x16.peer_rpc.ListenerInfoR\rlistenerInfos\"\xfc\x01\n" +
 	"\x1dSendUdpHolePunchPacketRequest\x129\n" +
 	"\x0econnector_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\rconnectorAddr\x12#\n" +
 	"\rlistener_port\x18\x02 \x01(\rR\flistenerPort\x12>\n" +
@@ -3620,7 +3729,7 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x12GlobalPeerMapEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x124\n" +
 	"\x05value\x18\x02 \x01(\v2\x1e.peer_rpc.PeerInfoForGlobalMapR\x05value:\x028\x01B\t\n" +
-	"\a_digest\"\xd3\x01\n" +
+	"\a_digest\"\x84\x02\n" +
 	"\x10HandshakeRequest\x12\x14\n" +
 	"\x05magic\x18\x01 \x01(\rR\x05magic\x12\x1c\n" +
 	"\n" +
@@ -3628,18 +3737,22 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\aversion\x18\x03 \x01(\rR\aversion\x12\x1a\n" +
 	"\bfeatures\x18\x04 \x03(\tR\bfeatures\x12!\n" +
 	"\fnetwork_name\x18\x05 \x01(\tR\vnetworkName\x122\n" +
-	"\x15network_secret_digest\x18\x06 \x01(\fR\x13networkSecretDigest\"Y\n" +
+	"\x15network_secret_digest\x18\x06 \x01(\fR\x13networkSecretDigest\x12/\n" +
+	"\x13connection_priority\x18\a \x01(\rR\x12connectionPriority\"Y\n" +
 	"\vKcpConnData\x12$\n" +
 	"\x03src\x18\x01 \x01(\v2\x12.common.SocketAddrR\x03src\x12$\n" +
-	"\x03dst\x18\x04 \x01(\v2\x12.common.SocketAddrR\x03dst\"\xab\x02\n" +
+	"\x03dst\x18\x04 \x01(\v2\x12.common.SocketAddrR\x03dst\"\xac\x03\n" +
 	"\x13PeerConnNoiseMsg1Pb\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12$\n" +
 	"\x0ea_network_name\x18\x02 \x01(\tR\faNetworkName\x125\n" +
 	"\x14a_session_generation\x18\x03 \x01(\rH\x00R\x12aSessionGeneration\x88\x01\x01\x12(\n" +
 	"\ta_conn_id\x18\x04 \x01(\v2\f.common.UUIDR\aaConnId\x12>\n" +
 	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithm\x12\x1a\n" +
-	"\bfeatures\x18\x06 \x03(\tR\bfeaturesB\x17\n" +
-	"\x15_a_session_generation\"\x99\x04\n" +
+	"\bfeatures\x18\x06 \x03(\tR\bfeatures\x125\n" +
+	"\x14client_static_pubkey\x18\a \x01(\fH\x01R\x12clientStaticPubkey\x88\x01\x01\x12/\n" +
+	"\x13connection_priority\x18\b \x01(\rR\x12connectionPriorityB\x17\n" +
+	"\x15_a_session_generationB\x17\n" +
+	"\x15_client_static_pubkey\"\xe3\x04\n" +
 	"\x13PeerConnNoiseMsg2Pb\x12$\n" +
 	"\x0eb_network_name\x18\x01 \x01(\tR\fbNetworkName\x12\x1b\n" +
 	"\trole_hint\x18\x02 \x01(\rR\broleHint\x129\n" +
@@ -3652,15 +3765,18 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x0fsecret_proof_32\x18\t \x01(\fH\x01R\rsecretProof32\x88\x01\x01\x12>\n" +
 	"\x1bserver_encryption_algorithm\x18\n" +
 	" \x01(\tR\x19serverEncryptionAlgorithm\x12\x1a\n" +
-	"\bfeatures\x18\v \x03(\tR\bfeaturesB\x0e\n" +
+	"\bfeatures\x18\v \x03(\tR\bfeatures\x121\n" +
+	"\x12encrypted_root_key\x18\f \x01(\fH\x02R\x10encryptedRootKey\x88\x01\x01B\x0e\n" +
 	"\f_root_key_32B\x12\n" +
-	"\x10_secret_proof_32\"\xe6\x01\n" +
+	"\x10_secret_proof_32B\x15\n" +
+	"\x13_encrypted_root_key\"\x93\x02\n" +
 	"\x10RelayNoiseMsg1Pb\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x125\n" +
 	"\x14a_session_generation\x18\x03 \x01(\rH\x00R\x12aSessionGeneration\x88\x01\x01\x12(\n" +
 	"\ta_conn_id\x18\x04 \x01(\v2\f.common.UUIDR\aaConnId\x12>\n" +
-	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithmB\x17\n" +
-	"\x15_a_session_generation\"\xf6\x02\n" +
+	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithm\x12+\n" +
+	"\x11protected_session\x18\x06 \x01(\bR\x10protectedSessionB\x17\n" +
+	"\x15_a_session_generation\"\xa3\x03\n" +
 	"\x10RelayNoiseMsg2Pb\x129\n" +
 	"\x06action\x18\x03 \x01(\x0e2!.peer_rpc.PeerConnSessionActionPbR\x06action\x120\n" +
 	"\x14b_session_generation\x18\x04 \x01(\rR\x12bSessionGeneration\x12#\n" +
@@ -3669,14 +3785,18 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\tb_conn_id\x18\a \x01(\v2\f.common.UUIDR\abConnId\x121\n" +
 	"\x0ea_conn_id_echo\x18\b \x01(\v2\f.common.UUIDR\vaConnIdEcho\x12>\n" +
 	"\x1bserver_encryption_algorithm\x18\n" +
-	" \x01(\tR\x19serverEncryptionAlgorithmB\x0e\n" +
+	" \x01(\tR\x19serverEncryptionAlgorithm\x12+\n" +
+	"\x11protected_session\x18\v \x01(\bR\x10protectedSessionB\x0e\n" +
 	"\f_root_key_32\"\xe1\x01\n" +
 	"\x13PeerConnNoiseMsg3Pb\x121\n" +
 	"\x0ea_conn_id_echo\x18\x01 \x01(\v2\f.common.UUIDR\vaConnIdEcho\x121\n" +
 	"\x0eb_conn_id_echo\x18\x02 \x01(\v2\f.common.UUIDR\vbConnIdEcho\x12+\n" +
 	"\x0fsecret_proof_32\x18\x03 \x01(\fH\x00R\rsecretProof32\x88\x01\x01\x12#\n" +
 	"\rsecret_digest\x18\x04 \x01(\fR\fsecretDigestB\x12\n" +
-	"\x10_secret_proof_32*6\n" +
+	"\x10_secret_proof_32\"I\n" +
+	"\fListenerInfo\x12\x1d\n" +
+	"\x03url\x18\x01 \x01(\v2\v.common.UrlR\x03url\x12\x1a\n" +
+	"\bpriority\x18\x02 \x01(\rR\bpriority*6\n" +
 	"\x12SyncRouteInfoError\x12\x13\n" +
 	"\x0fDuplicatePeerId\x10\x00\x12\v\n" +
 	"\aStopped\x10\x01*g\n" +
@@ -3732,7 +3852,7 @@ func file_peer_rpc_proto_rawDescGZIP() []byte {
 }
 
 var file_peer_rpc_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_peer_rpc_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
+var file_peer_rpc_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
 var file_peer_rpc_proto_goTypes = []any{
 	(SyncRouteInfoError)(0),                    // 0: peer_rpc.SyncRouteInfoError
 	(SecureAuthLevel)(0),                       // 1: peer_rpc.SecureAuthLevel
@@ -3784,134 +3904,137 @@ var file_peer_rpc_proto_goTypes = []any{
 	(*RelayNoiseMsg1Pb)(nil),                   // 47: peer_rpc.RelayNoiseMsg1Pb
 	(*RelayNoiseMsg2Pb)(nil),                   // 48: peer_rpc.RelayNoiseMsg2Pb
 	(*PeerConnNoiseMsg3Pb)(nil),                // 49: peer_rpc.PeerConnNoiseMsg3Pb
-	(*RouteConnPeerList_PeerConnInfo)(nil),     // 50: peer_rpc.RouteConnPeerList.PeerConnInfo
-	(*RouteForeignNetworkInfos_Info)(nil),      // 51: peer_rpc.RouteForeignNetworkInfos.Info
-	(*RouteForeignNetworkSummary_Info)(nil),    // 52: peer_rpc.RouteForeignNetworkSummary.Info
-	nil,                                        // 53: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry
-	nil,                                        // 54: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
-	nil,                                        // 55: peer_rpc.GlobalPeerMap.MapEntry
-	nil,                                        // 56: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
-	(*common.UUID)(nil),                        // 57: common.UUID
-	(*common.Ipv4Addr)(nil),                    // 58: common.Ipv4Addr
-	(common.NatType)(0),                        // 59: common.NatType
-	(*timestamppb.Timestamp)(nil),              // 60: google.protobuf.Timestamp
-	(*common.PeerFeatureFlag)(nil),             // 61: common.PeerFeatureFlag
-	(*common.Ipv6Inet)(nil),                    // 62: common.Ipv6Inet
-	(*common.Ipv6Addr)(nil),                    // 63: common.Ipv6Addr
-	(*common.Url)(nil),                         // 64: common.Url
-	(*common.SocketAddr)(nil),                  // 65: common.SocketAddr
-	(*common.Void)(nil),                        // 66: common.Void
+	(*ListenerInfo)(nil),                       // 50: peer_rpc.ListenerInfo
+	(*RouteConnPeerList_PeerConnInfo)(nil),     // 51: peer_rpc.RouteConnPeerList.PeerConnInfo
+	(*RouteForeignNetworkInfos_Info)(nil),      // 52: peer_rpc.RouteForeignNetworkInfos.Info
+	(*RouteForeignNetworkSummary_Info)(nil),    // 53: peer_rpc.RouteForeignNetworkSummary.Info
+	nil,                                        // 54: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry
+	nil,                                        // 55: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
+	nil,                                        // 56: peer_rpc.GlobalPeerMap.MapEntry
+	nil,                                        // 57: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
+	(*common.UUID)(nil),                        // 58: common.UUID
+	(*common.Ipv4Addr)(nil),                    // 59: common.Ipv4Addr
+	(common.NatType)(0),                        // 60: common.NatType
+	(*timestamppb.Timestamp)(nil),              // 61: google.protobuf.Timestamp
+	(*common.PeerFeatureFlag)(nil),             // 62: common.PeerFeatureFlag
+	(*common.Ipv6Inet)(nil),                    // 63: common.Ipv6Inet
+	(*common.Ipv6Addr)(nil),                    // 64: common.Ipv6Addr
+	(*common.Url)(nil),                         // 65: common.Url
+	(*common.SocketAddr)(nil),                  // 66: common.SocketAddr
+	(*common.Void)(nil),                        // 67: common.Void
 }
 var file_peer_rpc_proto_depIdxs = []int32{
 	4,  // 0: peer_rpc.TrustedCredentialPubkeyProof.credential:type_name -> peer_rpc.TrustedCredentialPubkey
-	57, // 1: peer_rpc.RoutePeerInfo.inst_id:type_name -> common.UUID
-	58, // 2: peer_rpc.RoutePeerInfo.ipv4_addr:type_name -> common.Ipv4Addr
-	59, // 3: peer_rpc.RoutePeerInfo.udp_nat_type:type_name -> common.NatType
-	60, // 4: peer_rpc.RoutePeerInfo.last_update:type_name -> google.protobuf.Timestamp
-	61, // 5: peer_rpc.RoutePeerInfo.feature_flag:type_name -> common.PeerFeatureFlag
-	62, // 6: peer_rpc.RoutePeerInfo.ipv6_addr:type_name -> common.Ipv6Inet
+	58, // 1: peer_rpc.RoutePeerInfo.inst_id:type_name -> common.UUID
+	59, // 2: peer_rpc.RoutePeerInfo.ipv4_addr:type_name -> common.Ipv4Addr
+	60, // 3: peer_rpc.RoutePeerInfo.udp_nat_type:type_name -> common.NatType
+	61, // 4: peer_rpc.RoutePeerInfo.last_update:type_name -> google.protobuf.Timestamp
+	62, // 5: peer_rpc.RoutePeerInfo.feature_flag:type_name -> common.PeerFeatureFlag
+	63, // 6: peer_rpc.RoutePeerInfo.ipv6_addr:type_name -> common.Ipv6Inet
 	15, // 7: peer_rpc.RoutePeerInfo.groups:type_name -> peer_rpc.PeerGroupInfo
-	59, // 8: peer_rpc.RoutePeerInfo.tcp_nat_type:type_name -> common.NatType
+	60, // 8: peer_rpc.RoutePeerInfo.tcp_nat_type:type_name -> common.NatType
 	5,  // 9: peer_rpc.RoutePeerInfo.trusted_credential_pubkeys:type_name -> peer_rpc.TrustedCredentialPubkeyProof
-	62, // 10: peer_rpc.RoutePeerInfo.ipv6_public_addr_prefix:type_name -> common.Ipv6Inet
-	62, // 11: peer_rpc.RoutePeerInfo.ipv6_public_addr_lease:type_name -> common.Ipv6Inet
+	63, // 10: peer_rpc.RoutePeerInfo.ipv6_public_addr_prefix:type_name -> common.Ipv6Inet
+	63, // 11: peer_rpc.RoutePeerInfo.ipv6_public_addr_lease:type_name -> common.Ipv6Inet
 	7,  // 12: peer_rpc.RouteConnBitmap.peer_ids:type_name -> peer_rpc.PeerIdVersion
-	50, // 13: peer_rpc.RouteConnPeerList.peer_conn_infos:type_name -> peer_rpc.RouteConnPeerList.PeerConnInfo
+	51, // 13: peer_rpc.RouteConnPeerList.peer_conn_infos:type_name -> peer_rpc.RouteConnPeerList.PeerConnInfo
 	6,  // 14: peer_rpc.RoutePeerInfos.items:type_name -> peer_rpc.RoutePeerInfo
-	60, // 15: peer_rpc.ForeignNetworkRouteInfoEntry.last_update:type_name -> google.protobuf.Timestamp
-	51, // 16: peer_rpc.RouteForeignNetworkInfos.infos:type_name -> peer_rpc.RouteForeignNetworkInfos.Info
-	53, // 17: peer_rpc.RouteForeignNetworkSummary.info_map:type_name -> peer_rpc.RouteForeignNetworkSummary.InfoMapEntry
+	61, // 15: peer_rpc.ForeignNetworkRouteInfoEntry.last_update:type_name -> google.protobuf.Timestamp
+	52, // 16: peer_rpc.RouteForeignNetworkInfos.infos:type_name -> peer_rpc.RouteForeignNetworkInfos.Info
+	54, // 17: peer_rpc.RouteForeignNetworkSummary.info_map:type_name -> peer_rpc.RouteForeignNetworkSummary.InfoMapEntry
 	10, // 18: peer_rpc.SyncRouteInfoRequest.peer_infos:type_name -> peer_rpc.RoutePeerInfos
 	8,  // 19: peer_rpc.SyncRouteInfoRequest.conn_bitmap:type_name -> peer_rpc.RouteConnBitmap
 	9,  // 20: peer_rpc.SyncRouteInfoRequest.conn_peer_list:type_name -> peer_rpc.RouteConnPeerList
 	13, // 21: peer_rpc.SyncRouteInfoRequest.foreign_network_infos:type_name -> peer_rpc.RouteForeignNetworkInfos
 	0,  // 22: peer_rpc.SyncRouteInfoResponse.error:type_name -> peer_rpc.SyncRouteInfoError
-	57, // 23: peer_rpc.AcquireIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
-	57, // 24: peer_rpc.RenewIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
-	62, // 25: peer_rpc.RenewIpv6PublicAddrLeaseRequest.leased_addr:type_name -> common.Ipv6Inet
-	57, // 26: peer_rpc.ReleaseIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
-	57, // 27: peer_rpc.GetIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
-	57, // 28: peer_rpc.Ipv6PublicAddrLeaseReply.provider_inst_id:type_name -> common.UUID
-	62, // 29: peer_rpc.Ipv6PublicAddrLeaseReply.provider_prefix:type_name -> common.Ipv6Inet
-	62, // 30: peer_rpc.Ipv6PublicAddrLeaseReply.leased_addr:type_name -> common.Ipv6Inet
-	60, // 31: peer_rpc.Ipv6PublicAddrLeaseReply.valid_until:type_name -> google.protobuf.Timestamp
-	58, // 32: peer_rpc.GetIpListResponse.public_ipv4:type_name -> common.Ipv4Addr
-	58, // 33: peer_rpc.GetIpListResponse.interface_ipv4s:type_name -> common.Ipv4Addr
-	63, // 34: peer_rpc.GetIpListResponse.public_ipv6:type_name -> common.Ipv6Addr
-	63, // 35: peer_rpc.GetIpListResponse.interface_ipv6s:type_name -> common.Ipv6Addr
-	64, // 36: peer_rpc.GetIpListResponse.listeners:type_name -> common.Url
-	65, // 37: peer_rpc.SendUdpHolePunchPacketRequest.connector_addr:type_name -> common.SocketAddr
-	63, // 38: peer_rpc.SendUdpHolePunchPacketRequest.preferred_src_ipv6:type_name -> common.Ipv6Addr
-	65, // 39: peer_rpc.SendUdpHolePunchPacketRequest.connector_addrs:type_name -> common.SocketAddr
-	65, // 40: peer_rpc.SelectPunchListenerResponse.listener_mapped_addr:type_name -> common.SocketAddr
-	65, // 41: peer_rpc.SendPunchPacketConeRequest.listener_mapped_addr:type_name -> common.SocketAddr
-	65, // 42: peer_rpc.SendPunchPacketConeRequest.dest_addr:type_name -> common.SocketAddr
-	65, // 43: peer_rpc.SendPunchPacketHardSymRequest.listener_mapped_addr:type_name -> common.SocketAddr
-	58, // 44: peer_rpc.SendPunchPacketHardSymRequest.public_ips:type_name -> common.Ipv4Addr
-	65, // 45: peer_rpc.SendPunchPacketEasySymRequest.listener_mapped_addr:type_name -> common.SocketAddr
-	58, // 46: peer_rpc.SendPunchPacketEasySymRequest.public_ips:type_name -> common.Ipv4Addr
-	58, // 47: peer_rpc.SendPunchPacketBothEasySymRequest.public_ip:type_name -> common.Ipv4Addr
-	65, // 48: peer_rpc.SendPunchPacketBothEasySymResponse.base_mapped_addr:type_name -> common.SocketAddr
-	65, // 49: peer_rpc.TcpHolePunchRequest.connector_mapped_addr:type_name -> common.SocketAddr
-	65, // 50: peer_rpc.TcpHolePunchResponse.listener_mapped_addr:type_name -> common.SocketAddr
-	54, // 51: peer_rpc.PeerInfoForGlobalMap.direct_peers:type_name -> peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
-	37, // 52: peer_rpc.ReportPeersRequest.peer_infos:type_name -> peer_rpc.PeerInfoForGlobalMap
-	55, // 53: peer_rpc.GlobalPeerMap.map:type_name -> peer_rpc.GlobalPeerMap.MapEntry
-	56, // 54: peer_rpc.GetGlobalPeerMapResponse.global_peer_map:type_name -> peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
-	65, // 55: peer_rpc.KcpConnData.src:type_name -> common.SocketAddr
-	65, // 56: peer_rpc.KcpConnData.dst:type_name -> common.SocketAddr
-	57, // 57: peer_rpc.PeerConnNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
-	3,  // 58: peer_rpc.PeerConnNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
-	57, // 59: peer_rpc.PeerConnNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
-	57, // 60: peer_rpc.PeerConnNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 61: peer_rpc.RelayNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
-	3,  // 62: peer_rpc.RelayNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
-	57, // 63: peer_rpc.RelayNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
-	57, // 64: peer_rpc.RelayNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 65: peer_rpc.PeerConnNoiseMsg3Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 66: peer_rpc.PeerConnNoiseMsg3Pb.b_conn_id_echo:type_name -> common.UUID
-	7,  // 67: peer_rpc.RouteConnPeerList.PeerConnInfo.peer_id:type_name -> peer_rpc.PeerIdVersion
-	11, // 68: peer_rpc.RouteForeignNetworkInfos.Info.key:type_name -> peer_rpc.ForeignNetworkRouteInfoKey
-	12, // 69: peer_rpc.RouteForeignNetworkInfos.Info.value:type_name -> peer_rpc.ForeignNetworkRouteInfoEntry
-	52, // 70: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry.value:type_name -> peer_rpc.RouteForeignNetworkSummary.Info
-	36, // 71: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry.value:type_name -> peer_rpc.DirectConnectedPeerInfo
-	37, // 72: peer_rpc.GlobalPeerMap.MapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
-	37, // 73: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
-	16, // 74: peer_rpc.OspfRouteRpc.SyncRouteInfo:input_type -> peer_rpc.SyncRouteInfoRequest
-	18, // 75: peer_rpc.PublicIpv6AddrRpc.AcquireLease:input_type -> peer_rpc.AcquireIpv6PublicAddrLeaseRequest
-	19, // 76: peer_rpc.PublicIpv6AddrRpc.RenewLease:input_type -> peer_rpc.RenewIpv6PublicAddrLeaseRequest
-	20, // 77: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:input_type -> peer_rpc.ReleaseIpv6PublicAddrLeaseRequest
-	21, // 78: peer_rpc.PublicIpv6AddrRpc.GetLease:input_type -> peer_rpc.GetIpv6PublicAddrLeaseRequest
-	23, // 79: peer_rpc.DirectConnectorRpc.GetIpList:input_type -> peer_rpc.GetIpListRequest
-	25, // 80: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:input_type -> peer_rpc.SendUdpHolePunchPacketRequest
-	26, // 81: peer_rpc.UdpHolePunchRpc.SelectPunchListener:input_type -> peer_rpc.SelectPunchListenerRequest
-	28, // 82: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:input_type -> peer_rpc.SendPunchPacketConeRequest
-	29, // 83: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:input_type -> peer_rpc.SendPunchPacketHardSymRequest
-	31, // 84: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:input_type -> peer_rpc.SendPunchPacketEasySymRequest
-	32, // 85: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:input_type -> peer_rpc.SendPunchPacketBothEasySymRequest
-	34, // 86: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:input_type -> peer_rpc.TcpHolePunchRequest
-	38, // 87: peer_rpc.PeerCenterRpc.ReportPeers:input_type -> peer_rpc.ReportPeersRequest
-	41, // 88: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:input_type -> peer_rpc.GetGlobalPeerMapRequest
-	17, // 89: peer_rpc.OspfRouteRpc.SyncRouteInfo:output_type -> peer_rpc.SyncRouteInfoResponse
-	22, // 90: peer_rpc.PublicIpv6AddrRpc.AcquireLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	22, // 91: peer_rpc.PublicIpv6AddrRpc.RenewLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	66, // 92: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:output_type -> common.Void
-	22, // 93: peer_rpc.PublicIpv6AddrRpc.GetLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	24, // 94: peer_rpc.DirectConnectorRpc.GetIpList:output_type -> peer_rpc.GetIpListResponse
-	66, // 95: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:output_type -> common.Void
-	27, // 96: peer_rpc.UdpHolePunchRpc.SelectPunchListener:output_type -> peer_rpc.SelectPunchListenerResponse
-	66, // 97: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:output_type -> common.Void
-	30, // 98: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:output_type -> peer_rpc.SendPunchPacketHardSymResponse
-	66, // 99: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:output_type -> common.Void
-	33, // 100: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:output_type -> peer_rpc.SendPunchPacketBothEasySymResponse
-	35, // 101: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:output_type -> peer_rpc.TcpHolePunchResponse
-	39, // 102: peer_rpc.PeerCenterRpc.ReportPeers:output_type -> peer_rpc.ReportPeersResponse
-	42, // 103: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:output_type -> peer_rpc.GetGlobalPeerMapResponse
-	89, // [89:104] is the sub-list for method output_type
-	74, // [74:89] is the sub-list for method input_type
-	74, // [74:74] is the sub-list for extension type_name
-	74, // [74:74] is the sub-list for extension extendee
-	0,  // [0:74] is the sub-list for field type_name
+	58, // 23: peer_rpc.AcquireIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
+	58, // 24: peer_rpc.RenewIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
+	63, // 25: peer_rpc.RenewIpv6PublicAddrLeaseRequest.leased_addr:type_name -> common.Ipv6Inet
+	58, // 26: peer_rpc.ReleaseIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
+	58, // 27: peer_rpc.GetIpv6PublicAddrLeaseRequest.inst_id:type_name -> common.UUID
+	58, // 28: peer_rpc.Ipv6PublicAddrLeaseReply.provider_inst_id:type_name -> common.UUID
+	63, // 29: peer_rpc.Ipv6PublicAddrLeaseReply.provider_prefix:type_name -> common.Ipv6Inet
+	63, // 30: peer_rpc.Ipv6PublicAddrLeaseReply.leased_addr:type_name -> common.Ipv6Inet
+	61, // 31: peer_rpc.Ipv6PublicAddrLeaseReply.valid_until:type_name -> google.protobuf.Timestamp
+	59, // 32: peer_rpc.GetIpListResponse.public_ipv4:type_name -> common.Ipv4Addr
+	59, // 33: peer_rpc.GetIpListResponse.interface_ipv4s:type_name -> common.Ipv4Addr
+	64, // 34: peer_rpc.GetIpListResponse.public_ipv6:type_name -> common.Ipv6Addr
+	64, // 35: peer_rpc.GetIpListResponse.interface_ipv6s:type_name -> common.Ipv6Addr
+	65, // 36: peer_rpc.GetIpListResponse.listeners:type_name -> common.Url
+	50, // 37: peer_rpc.GetIpListResponse.listener_infos:type_name -> peer_rpc.ListenerInfo
+	66, // 38: peer_rpc.SendUdpHolePunchPacketRequest.connector_addr:type_name -> common.SocketAddr
+	64, // 39: peer_rpc.SendUdpHolePunchPacketRequest.preferred_src_ipv6:type_name -> common.Ipv6Addr
+	66, // 40: peer_rpc.SendUdpHolePunchPacketRequest.connector_addrs:type_name -> common.SocketAddr
+	66, // 41: peer_rpc.SelectPunchListenerResponse.listener_mapped_addr:type_name -> common.SocketAddr
+	66, // 42: peer_rpc.SendPunchPacketConeRequest.listener_mapped_addr:type_name -> common.SocketAddr
+	66, // 43: peer_rpc.SendPunchPacketConeRequest.dest_addr:type_name -> common.SocketAddr
+	66, // 44: peer_rpc.SendPunchPacketHardSymRequest.listener_mapped_addr:type_name -> common.SocketAddr
+	59, // 45: peer_rpc.SendPunchPacketHardSymRequest.public_ips:type_name -> common.Ipv4Addr
+	66, // 46: peer_rpc.SendPunchPacketEasySymRequest.listener_mapped_addr:type_name -> common.SocketAddr
+	59, // 47: peer_rpc.SendPunchPacketEasySymRequest.public_ips:type_name -> common.Ipv4Addr
+	59, // 48: peer_rpc.SendPunchPacketBothEasySymRequest.public_ip:type_name -> common.Ipv4Addr
+	66, // 49: peer_rpc.SendPunchPacketBothEasySymResponse.base_mapped_addr:type_name -> common.SocketAddr
+	66, // 50: peer_rpc.TcpHolePunchRequest.connector_mapped_addr:type_name -> common.SocketAddr
+	66, // 51: peer_rpc.TcpHolePunchResponse.listener_mapped_addr:type_name -> common.SocketAddr
+	55, // 52: peer_rpc.PeerInfoForGlobalMap.direct_peers:type_name -> peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
+	37, // 53: peer_rpc.ReportPeersRequest.peer_infos:type_name -> peer_rpc.PeerInfoForGlobalMap
+	56, // 54: peer_rpc.GlobalPeerMap.map:type_name -> peer_rpc.GlobalPeerMap.MapEntry
+	57, // 55: peer_rpc.GetGlobalPeerMapResponse.global_peer_map:type_name -> peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
+	66, // 56: peer_rpc.KcpConnData.src:type_name -> common.SocketAddr
+	66, // 57: peer_rpc.KcpConnData.dst:type_name -> common.SocketAddr
+	58, // 58: peer_rpc.PeerConnNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
+	3,  // 59: peer_rpc.PeerConnNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
+	58, // 60: peer_rpc.PeerConnNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
+	58, // 61: peer_rpc.PeerConnNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
+	58, // 62: peer_rpc.RelayNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
+	3,  // 63: peer_rpc.RelayNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
+	58, // 64: peer_rpc.RelayNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
+	58, // 65: peer_rpc.RelayNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
+	58, // 66: peer_rpc.PeerConnNoiseMsg3Pb.a_conn_id_echo:type_name -> common.UUID
+	58, // 67: peer_rpc.PeerConnNoiseMsg3Pb.b_conn_id_echo:type_name -> common.UUID
+	65, // 68: peer_rpc.ListenerInfo.url:type_name -> common.Url
+	7,  // 69: peer_rpc.RouteConnPeerList.PeerConnInfo.peer_id:type_name -> peer_rpc.PeerIdVersion
+	11, // 70: peer_rpc.RouteForeignNetworkInfos.Info.key:type_name -> peer_rpc.ForeignNetworkRouteInfoKey
+	12, // 71: peer_rpc.RouteForeignNetworkInfos.Info.value:type_name -> peer_rpc.ForeignNetworkRouteInfoEntry
+	53, // 72: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry.value:type_name -> peer_rpc.RouteForeignNetworkSummary.Info
+	36, // 73: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry.value:type_name -> peer_rpc.DirectConnectedPeerInfo
+	37, // 74: peer_rpc.GlobalPeerMap.MapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
+	37, // 75: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
+	16, // 76: peer_rpc.OspfRouteRpc.SyncRouteInfo:input_type -> peer_rpc.SyncRouteInfoRequest
+	18, // 77: peer_rpc.PublicIpv6AddrRpc.AcquireLease:input_type -> peer_rpc.AcquireIpv6PublicAddrLeaseRequest
+	19, // 78: peer_rpc.PublicIpv6AddrRpc.RenewLease:input_type -> peer_rpc.RenewIpv6PublicAddrLeaseRequest
+	20, // 79: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:input_type -> peer_rpc.ReleaseIpv6PublicAddrLeaseRequest
+	21, // 80: peer_rpc.PublicIpv6AddrRpc.GetLease:input_type -> peer_rpc.GetIpv6PublicAddrLeaseRequest
+	23, // 81: peer_rpc.DirectConnectorRpc.GetIpList:input_type -> peer_rpc.GetIpListRequest
+	25, // 82: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:input_type -> peer_rpc.SendUdpHolePunchPacketRequest
+	26, // 83: peer_rpc.UdpHolePunchRpc.SelectPunchListener:input_type -> peer_rpc.SelectPunchListenerRequest
+	28, // 84: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:input_type -> peer_rpc.SendPunchPacketConeRequest
+	29, // 85: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:input_type -> peer_rpc.SendPunchPacketHardSymRequest
+	31, // 86: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:input_type -> peer_rpc.SendPunchPacketEasySymRequest
+	32, // 87: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:input_type -> peer_rpc.SendPunchPacketBothEasySymRequest
+	34, // 88: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:input_type -> peer_rpc.TcpHolePunchRequest
+	38, // 89: peer_rpc.PeerCenterRpc.ReportPeers:input_type -> peer_rpc.ReportPeersRequest
+	41, // 90: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:input_type -> peer_rpc.GetGlobalPeerMapRequest
+	17, // 91: peer_rpc.OspfRouteRpc.SyncRouteInfo:output_type -> peer_rpc.SyncRouteInfoResponse
+	22, // 92: peer_rpc.PublicIpv6AddrRpc.AcquireLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	22, // 93: peer_rpc.PublicIpv6AddrRpc.RenewLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	67, // 94: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:output_type -> common.Void
+	22, // 95: peer_rpc.PublicIpv6AddrRpc.GetLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	24, // 96: peer_rpc.DirectConnectorRpc.GetIpList:output_type -> peer_rpc.GetIpListResponse
+	67, // 97: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:output_type -> common.Void
+	27, // 98: peer_rpc.UdpHolePunchRpc.SelectPunchListener:output_type -> peer_rpc.SelectPunchListenerResponse
+	67, // 99: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:output_type -> common.Void
+	30, // 100: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:output_type -> peer_rpc.SendPunchPacketHardSymResponse
+	67, // 101: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:output_type -> common.Void
+	33, // 102: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:output_type -> peer_rpc.SendPunchPacketBothEasySymResponse
+	35, // 103: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:output_type -> peer_rpc.TcpHolePunchResponse
+	39, // 104: peer_rpc.PeerCenterRpc.ReportPeers:output_type -> peer_rpc.ReportPeersResponse
+	42, // 105: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:output_type -> peer_rpc.GetGlobalPeerMapResponse
+	91, // [91:106] is the sub-list for method output_type
+	76, // [76:91] is the sub-list for method input_type
+	76, // [76:76] is the sub-list for extension type_name
+	76, // [76:76] is the sub-list for extension extendee
+	0,  // [0:76] is the sub-list for field type_name
 }
 
 func init() { file_peer_rpc_proto_init() }
@@ -3941,7 +4064,7 @@ func file_peer_rpc_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_peer_rpc_proto_rawDesc), len(file_peer_rpc_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   53,
+			NumMessages:   54,
 			NumExtensions: 0,
 			NumServices:   6,
 		},

@@ -52,6 +52,10 @@ impl ConnectorEnvironment for NativeInstanceEnvironment {
         self.global_ctx.runtime_mapped_listeners()
     }
 
+    fn mapped_listener_configs(&self) -> Vec<easytier_core::config::ListenerConfig> {
+        self.global_ctx.runtime_mapped_listener_configs()
+    }
+
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
         self.global_ctx.is_ip_local_virtual_ip(ip)
             || self.runtime.is_local_ip(ip, &self.socket_context)
