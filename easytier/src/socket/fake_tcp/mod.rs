@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use easytier_core::{
-    socket::tcp::VirtualTcpSocket,
+    socket::tcp::{TcpBindOptions, VirtualTcpSocket},
     tunnel::{IpVersion, TunnelError},
 };
 
@@ -434,22 +434,19 @@ fn get_local_ip_for_destination(destination: IpAddr) -> Option<IpAddr> {
 
 async fn connect_socket_with_cache(
     remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
+    bind: &TcpBindOptions,
     ip_to_if_name: &IpToIfNameCache,
-    net_ns: NetNS,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    let (local_addr, interface_name, mac, os_socket) = net_ns.run(|| {
+    // SO_MARK applies only to the kernel-visible "decoy" socket below.
+    // The actual FakeTCP payload travels via crafted segments written
+    // straight to the TUN device, which the kernel doesn't tag with
+    // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
+    // TUN device's traffic with a separate nftables/iptables rule.
+    let os_socket = crate::socket::tcp::bind_tcp_socket(remote_addr, bind).await?;
+    let net_ns = NetNS::from_socket_context(&bind.context);
+    let (local_addr, interface_name, mac) = net_ns.run(|| {
         let local_ip = get_local_ip_for_destination(remote_addr.ip())
             .ok_or(TunnelError::InternalError("Failed to get local ip".into()))?;
-
-        let os_socket = tokio::net::TcpSocket::new_v4()?;
-        // SO_MARK applies only to the kernel-visible "decoy" socket below.
-        // The actual FakeTCP payload travels via crafted segments written
-        // straight to the TUN device, which the kernel doesn't tag with
-        // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
-        // TUN device's traffic with a separate nftables/iptables rule.
-        crate::tunnel::common::apply_socket_mark(&socket2::SockRef::from(&os_socket), socket_mark)?;
-        os_socket.bind("0.0.0.0:0".parse().unwrap())?;
         let local_addr = SocketAddr::new(local_ip, os_socket.local_addr()?.port());
 
         let (interface_name, mac) =
@@ -458,7 +455,7 @@ async fn connect_socket_with_cache(
                 .ok_or(TunnelError::InternalError(
                     "Failed to get interface name".into(),
                 ))?;
-        Ok::<_, TunnelError>((local_addr, interface_name, mac, os_socket))
+        Ok::<_, TunnelError>((local_addr, interface_name, mac))
     })?;
 
     let tun = create_tun_off_runtime(interface_name, Some(remote_addr), local_addr, net_ns).await?;
@@ -494,10 +491,9 @@ async fn connect_socket_with_cache(
 
 pub(crate) async fn connect_socket(
     remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
-    net_ns: NetNS,
+    bind: &TcpBindOptions,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    connect_socket_with_cache(remote_addr, socket_mark, &IpToIfNameCache::new(), net_ns).await
+    connect_socket_with_cache(remote_addr, bind, &IpToIfNameCache::new()).await
 }
 
 #[cfg(test)]
@@ -531,10 +527,12 @@ mod tests {
                 socket.write_all(b"pong").await.unwrap();
             });
 
-            let mut socket =
-                connect_socket("127.0.0.1:31011".parse().unwrap(), None, NetNS::new(None))
-                    .await
-                    .unwrap();
+            let mut socket = connect_socket(
+                "127.0.0.1:31011".parse().unwrap(),
+                &TcpBindOptions::default(),
+            )
+            .await
+            .unwrap();
             server_ready_rx.await.unwrap();
             socket.write_all(b"ping").await.unwrap();
             let mut response = [0; 4];
