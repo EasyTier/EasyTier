@@ -62,6 +62,11 @@ const TCP_OPTION_END: u8 = 0;
 const TCP_OPTION_NOP: u8 = 1;
 const TCP_OPTION_SACK: u8 = 5;
 
+/// TCP sequence order modulo 2^32 (RFC 1982): whether `a` comes before `b`.
+fn seq_lt(a: u32, b: u32) -> bool {
+    (b.wrapping_sub(a) as i32) > 0
+}
+
 struct TcpOptionIter<'a> {
     remaining: &'a [u8],
 }
@@ -370,7 +375,7 @@ impl Socket {
                                 let len = right.wrapping_sub(left);
 
                                 let sack_end = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
-                                if len == 0 || sack_end <= left {
+                                if !seq_lt(left, right) || !seq_lt(right, sack_end) {
                                     continue;
                                 }
 
@@ -884,7 +889,13 @@ mod tests {
     #[tokio::test]
     async fn sack_gap_is_zero_filled() {
         // Peer ACK and SACK block, then the zero filler (seq, len) we send.
-        for (ack, left, right, filler) in [(5000_u32, 5120_u32, 5300_u32, Some((5000, 120)))] {
+        for (ack, left, right, filler) in [
+            (5000_u32, 5120_u32, 5300_u32, Some((5000, 120))),
+            (u32::MAX - 15, 16, 32, Some((u32::MAX - 15, 32))),
+            (5000, 4900, 5100, None),
+            (5000, 5000, 5100, None),
+            (5000, 5000 + (1 << 31), 5100 + (1 << 31), None),
+        ] {
             let (stack, socket, tun) = accept(&[(TCP_FLAG_SYN, 10, 0, 0)]);
             let block = [left.to_be_bytes(), right.to_be_bytes()].concat();
             let payload = [
