@@ -1,4 +1,9 @@
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use cidr::Ipv4Inet;
+#[cfg(target_os = "linux")]
+use hickory_proto::op::{Header, ResponseCode};
+use hickory_proto::op::{MessageType, OpCode};
 use hickory_proto::rr;
 use hickory_proto::rr::{LowerName, RecordType};
 use hickory_resolver::config::ResolverOpts;
@@ -13,7 +18,7 @@ use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandl
 use hickory_server::store::forwarder::ForwardConfig;
 use hickory_server::store::{forwarder::ForwardAuthority, in_memory::InMemoryAuthority};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +29,16 @@ use tokio::sync::RwLockReadGuard;
 
 use crate::common::dns::get_default_resolver_config;
 
-use super::config::{GeneralConfig, Record, RunConfig};
+use super::{
+    config::{GeneralConfig, Record, RunConfig},
+    records::default_soa,
+};
 
 #[cfg(target_os = "linux")]
 struct ResolvConfForwarder {
     upstreams: Vec<ForwardAuthority<TokioConnectionProvider>>,
     rotation: Option<std::sync::atomic::AtomicUsize>,
+    lookup_budget: Option<Duration>,
 }
 
 #[cfg(target_os = "linux")]
@@ -73,7 +82,20 @@ impl Authority for ResolvConfForwarder {
             .skip(start)
             .take(self.upstreams.len())
         {
-            let result = upstream.lookup(name, record_type, options).await;
+            let lookup = upstream.lookup(name, record_type, options);
+            let result = if let Some(budget) = self.lookup_budget {
+                match tokio::time::timeout(budget, lookup).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        last = LookupControlFlow::Continue(Err(LookupError::ResolveError(
+                            hickory_proto::ProtoError::from(ProtoErrorKind::Timeout).into(),
+                        )));
+                        continue;
+                    }
+                }
+            } else {
+                lookup.await
+            };
             if let LookupControlFlow::Continue(Err(LookupError::ResolveError(error))) = &result
                 && !matches!(
                     error.proto().map(hickory_proto::ProtoError::kind),
@@ -246,20 +268,14 @@ impl Authority for LocalAuthority {
 
 struct CatalogRequestHandler {
     catalog: Arc<RwLock<Catalog>>,
+    #[cfg(target_os = "linux")]
+    loopback: Option<LoopbackPolicy>,
 }
 
-impl CatalogRequestHandler {
-    fn new(catalog: Arc<RwLock<Catalog>>) -> CatalogRequestHandler {
-        // let system_conf = read_system_conf();
-        // let recursor = match system_conf {
-        //     Ok((conf, _)) => RecursorBuilder::default().build(conf),
-        //     Err(_) => RecursorBuilder::default().build(get_default_resolver_config()),
-        // }
-        // // policy is security unware, this will never return an error
-        // .unwrap();
-
-        Self { catalog }
-    }
+#[cfg(target_os = "linux")]
+struct LoopbackPolicy {
+    local_ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+    forwards: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait::async_trait]
@@ -269,7 +285,34 @@ impl RequestHandler for CatalogRequestHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        select_authority(&self.catalog, request)
+        #[cfg(target_os = "linux")]
+        if let Some(policy) = &self.loopback {
+            let selected =
+                select_authority(&self.catalog, request, Some(&policy.local_ipv4_addresses)).await;
+            let _permit = if selected.forwarding {
+                match policy.forwards.try_acquire() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let mut response_handle = response_handle;
+                        return response_handle
+                            .send_response(super::server_instance::servfail_message(request))
+                            .await
+                            .unwrap_or_else(|_| {
+                                let mut header = Header::response_from_request(request.header());
+                                header.set_response_code(ResponseCode::ServFail);
+                                header.into()
+                            });
+                    }
+                }
+            } else {
+                None
+            };
+            return selected
+                .catalog
+                .handle_request(request, response_handle)
+                .await;
+        }
+        select_authority(&self.catalog, request, None)
             .await
             .catalog
             .handle_request(request, response_handle)
@@ -282,7 +325,11 @@ pub(super) struct SelectedAuthority {
     pub forwarding: bool,
 }
 
-async fn select_authority(catalog: &RwLock<Catalog>, request: &Request) -> SelectedAuthority {
+async fn select_authority(
+    catalog: &RwLock<Catalog>,
+    request: &Request,
+    local_ipv4_addresses: Option<&ArcSwap<BTreeSet<Ipv4Inet>>>,
+) -> SelectedAuthority {
     let mut selected = Catalog::new();
     let mut forwarding = false;
     if let Ok(info) = request.request_info() {
@@ -294,12 +341,46 @@ async fn select_authority(catalog: &RwLock<Catalog>, request: &Request) -> Selec
             selected.upsert(name.clone(), authorities);
         }
     }
+    if forwarding
+        && let Some(prefixes) = local_ipv4_addresses
+        && let Some(name) = local_reverse_query(request, prefixes)
+    {
+        // Keep configured authorities ahead of this fallback. The SOA at
+        // the queried name makes the negative answer specific to PTR.
+        let soa = default_soa(&name).expect("IPv4 reverse name fits the SOA names");
+        let mut authority = InMemoryAuthority::empty((&name).into(), ZoneType::Primary, false);
+        authority.upsert_mut(soa, 0);
+        selected.upsert(name, vec![Arc::new(authority)]);
+        forwarding = false;
+    }
     // Only authority selection needs the shared index. Upstream I/O must not
     // hold its lock or delay publication of a new batch.
     SelectedAuthority {
         catalog: selected,
         forwarding,
     }
+}
+
+fn local_reverse_query(
+    request: &Request,
+    prefixes: &ArcSwap<BTreeSet<Ipv4Inet>>,
+) -> Option<LowerName> {
+    if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+        return None;
+    }
+    let info = request.request_info().ok()?;
+    if info.query.query_type() != RecordType::PTR {
+        return None;
+    }
+    let name = info.query.name().to_string();
+    let labels = name.strip_suffix(".in-addr.arpa.")?;
+    let [fourth, third, second, first] = labels.parse::<Ipv4Addr>().ok()?.octets();
+    let address = Ipv4Addr::new(first, second, third, fourth);
+    prefixes
+        .load()
+        .iter()
+        .any(|prefix| prefix.contains(&address))
+        .then(|| info.query.name().clone())
 }
 
 pub fn build_authority(origin: &rr::LowerName, records: &[Record]) -> Result<InMemoryAuthority> {
@@ -369,7 +450,11 @@ impl Server {
         }
 
         let catalog = Arc::new(RwLock::new(catalog));
-        let handler = CatalogRequestHandler::new(catalog.clone());
+        let handler = CatalogRequestHandler {
+            catalog: catalog.clone(),
+            #[cfg(target_os = "linux")]
+            loopback: None,
+        };
         let server = ServerFuture::new(handler);
 
         Ok(Self {
@@ -449,7 +534,12 @@ impl Server {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn listen_on_loopback(&self, address: SocketAddr) -> Result<()> {
+    pub(super) async fn listen_on_loopback(
+        &self,
+        address: SocketAddr,
+        local_ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+        forwards: Arc<tokio::sync::Semaphore>,
+    ) -> Result<()> {
         anyhow::ensure!(address.ip().is_loopback(), "DNS listener requires loopback");
         self.loopback_server
             .get_or_try_init(|| async {
@@ -460,8 +550,13 @@ impl Server {
                     .await
                     .with_context(|| format!("Failed to bind system DNS UDP at {address}"))?;
 
-                let mut server =
-                    ServerFuture::new(CatalogRequestHandler::new(self.catalog.clone()));
+                let mut server = ServerFuture::new(CatalogRequestHandler {
+                    catalog: self.catalog.clone(),
+                    loopback: Some(LoopbackPolicy {
+                        local_ipv4_addresses,
+                        forwards,
+                    }),
+                });
                 server.register_listener(tcp, Duration::from_secs(5));
                 server.register_socket(udp);
                 Ok::<_, anyhow::Error>(server)
@@ -517,6 +612,9 @@ impl Server {
             "No original DNS upstream remains after excluding Magic DNS"
         );
         let authority = ResolvConfForwarder {
+            lookup_budget: (upstreams.len() > 1).then(|| {
+                (options.timeout * 9 / 10) / u32::try_from(upstreams.len()).unwrap_or(u32::MAX)
+            }),
             upstreams,
             rotation: original
                 .rotate
@@ -554,8 +652,12 @@ impl Server {
         }
     }
 
-    pub(super) async fn select_authority(&self, request: &Request) -> SelectedAuthority {
-        select_authority(&self.catalog, request).await
+    pub(super) async fn select_authority(
+        &self,
+        request: &Request,
+        local_ipv4_addresses: &ArcSwap<BTreeSet<Ipv4Inet>>,
+    ) -> SelectedAuthority {
+        select_authority(&self.catalog, request, Some(local_ipv4_addresses)).await
     }
 
     #[cfg(test)]

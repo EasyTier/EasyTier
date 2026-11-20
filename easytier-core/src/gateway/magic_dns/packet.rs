@@ -47,7 +47,7 @@ pub enum MagicDnsQueryResult {
 pub(crate) struct MagicDnsResolverState {
     // None closes both admission and reply delivery under the same lock.
     tasks: Mutex<Option<JoinSet<()>>>,
-    forwards: Semaphore,
+    forwards: Arc<Semaphore>,
     replies: PacketRecvChan,
     my_peer_id: PeerId,
 }
@@ -56,7 +56,7 @@ impl MagicDnsResolverState {
     pub(crate) fn new(replies: PacketRecvChan, my_peer_id: PeerId) -> Arc<Self> {
         Arc::new(Self {
             tasks: Mutex::new(Some(JoinSet::new())),
-            forwards: Semaphore::new(MAX_CONCURRENT_FORWARDS),
+            forwards: Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS)),
             replies,
             my_peer_id,
         })
@@ -130,6 +130,10 @@ impl MagicDnsResolverRegistration {
         state: Arc<MagicDnsResolverState>,
     ) -> Self {
         Self { pipeline, state }
+    }
+
+    pub fn forwarding_limiter(&self) -> Arc<Semaphore> {
+        self.state.forwards.clone()
     }
 
     pub async fn close(self) {

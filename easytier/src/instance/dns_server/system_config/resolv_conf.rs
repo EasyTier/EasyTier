@@ -19,6 +19,10 @@ const OWNER_PREFIX: &str = "# EasyTier DNS ownership: ";
 pub(in crate::instance::dns_server) const SYSTEM_DNS_ADDRESS: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 101), 53));
 
+#[derive(Debug, thiserror::Error)]
+#[error("resolv.conf was replaced outside EasyTier")]
+pub(in crate::instance::dns_server) struct ResolverReplaced;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ResolverFile {
@@ -276,6 +280,7 @@ struct ResolverState {
     original: Option<ResolverFile>,
     applied: Option<ResolverFile>,
     recovery: Option<RecoveryStore>,
+    relinquished: bool,
 }
 
 /// A plain resolv.conf cannot route domains. Route all DNS through the local
@@ -536,6 +541,9 @@ impl SystemConfig for ResolvConfConfigurator {
 
     fn original_resolv_conf(&self) -> io::Result<Option<String>> {
         let mut state = self.state.lock().unwrap();
+        if state.relinquished {
+            return Err(io::Error::other(ResolverReplaced));
+        }
         if state.applied.is_none() && state.recovery.is_none() {
             let current = ResolverFile::read(&self.path)?;
             if !current.is_managed() {
@@ -567,6 +575,26 @@ impl SystemConfig for ResolvConfConfigurator {
                 ));
             }
             if *applied != current {
+                if !current.is_managed()
+                    && let Ok(config) = resolv_conf::Config::parse(current.content.as_bytes())
+                    && !config
+                        .nameservers
+                        .iter()
+                        .any(|address| IpAddr::from(address) == SYSTEM_DNS_ADDRESS.ip())
+                {
+                    if let Err(error) = state.recovery.as_ref().unwrap().remove(&record) {
+                        crate::common::log::warn!(
+                            category: "DNS",
+                            ?error,
+                            "Could not remove obsolete DNS recovery metadata"
+                        );
+                    }
+                    *state = ResolverState {
+                        relinquished: true,
+                        ..Default::default()
+                    };
+                    return Err(io::Error::other(ResolverReplaced));
+                }
                 // A rename may have succeeded while a later directory fsync
                 // failed. The durable record, rather than a guessed PID or
                 // header alone, proves whether this is still our version.
