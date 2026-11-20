@@ -104,7 +104,14 @@ pub(super) fn listen(app: AppHandle) -> anyhow::Result<()> {
             }
         }
         // The user-session owner exited or the pipe closed.
-        app.exit(0);
+        let code = match tauri::async_runtime::block_on(super::stop_local_instances()) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("Failed to stop EasyTier networks: {error:#}");
+                1
+            }
+        };
+        app.exit(code);
     });
     Ok(())
 }

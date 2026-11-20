@@ -1269,10 +1269,8 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
-    #[cfg(all(target_os = "linux", feature = "magic-dns", feature = "tun"))]
-    if let Err(error) = crate::instance::dns_server::system_config::resolv_conf::ResolvConfConfigurator::recover_at_startup(
-        "/etc/resolv.conf".into(),
-    ) {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
         log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
     }
 
