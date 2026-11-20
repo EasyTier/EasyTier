@@ -34,103 +34,6 @@ use super::{
     records::default_soa,
 };
 
-#[cfg(target_os = "linux")]
-struct ResolvConfForwarder {
-    upstreams: Vec<ForwardAuthority<TokioConnectionProvider>>,
-    rotation: Option<std::sync::atomic::AtomicUsize>,
-    lookup_budget: Option<Duration>,
-}
-
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl Authority for ResolvConfForwarder {
-    type Lookup = hickory_server::store::forwarder::ForwardLookup;
-
-    fn zone_type(&self) -> ZoneType {
-        ZoneType::External
-    }
-
-    fn is_axfr_allowed(&self) -> bool {
-        false
-    }
-
-    async fn update(&self, request: &MessageRequest) -> UpdateResult<bool> {
-        self.upstreams[0].update(request).await
-    }
-
-    fn origin(&self) -> &LowerName {
-        self.upstreams[0].origin()
-    }
-
-    async fn lookup(
-        &self,
-        name: &LowerName,
-        record_type: RecordType,
-        options: LookupOptions,
-    ) -> LookupControlFlow<Self::Lookup> {
-        use hickory_proto::{ProtoErrorKind, op::ResponseCode};
-        use hickory_server::authority::LookupError;
-
-        let start = self.rotation.as_ref().map_or(0, |rotation| {
-            rotation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.upstreams.len()
-        });
-        let mut last = LookupControlFlow::Skip;
-        for upstream in self
-            .upstreams
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(self.upstreams.len())
-        {
-            let lookup = upstream.lookup(name, record_type, options);
-            let result = if let Some(budget) = self.lookup_budget {
-                match tokio::time::timeout(budget, lookup).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        last = LookupControlFlow::Continue(Err(LookupError::ResolveError(
-                            hickory_proto::ProtoError::from(ProtoErrorKind::Timeout).into(),
-                        )));
-                        continue;
-                    }
-                }
-            } else {
-                lookup.await
-            };
-            if let LookupControlFlow::Continue(Err(LookupError::ResolveError(error))) = &result
-                && !matches!(
-                    error.proto().map(hickory_proto::ProtoError::kind),
-                    Some(ProtoErrorKind::NoRecordsFound {
-                        response_code: ResponseCode::NoError | ResponseCode::NXDomain,
-                        ..
-                    })
-                )
-            {
-                last = result;
-            } else {
-                return result;
-            }
-        }
-        last
-    }
-
-    async fn search(
-        &self,
-        request: RequestInfo<'_>,
-        options: LookupOptions,
-    ) -> LookupControlFlow<Self::Lookup> {
-        self.lookup(request.query.name(), request.query.query_type(), options)
-            .await
-    }
-
-    async fn get_nsec_records(
-        &self,
-        name: &LowerName,
-        options: LookupOptions,
-    ) -> LookupControlFlow<Self::Lookup> {
-        self.upstreams[0].get_nsec_records(name, options).await
-    }
-}
-
 pub struct Server {
     server: ServerFuture<CatalogRequestHandler>,
     catalog: Arc<RwLock<Catalog>>,
@@ -576,50 +479,26 @@ impl Server {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn set_forwarder_from_resolv_conf(
-        &self,
-        text: &str,
-        excluded: std::net::IpAddr,
-    ) -> Result<()> {
+    pub async fn set_forwarder_from_resolv_conf(&self, text: &str) -> Result<()> {
         use hickory_proto::xfer::Protocol;
         use hickory_resolver::config::NameServerConfigGroup;
 
+        let upstream = super::system_config::resolv_conf::takeover_upstream(text)?;
         let original = resolv_conf::Config::parse(text.as_bytes())?;
         let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(text)?;
-        let upstreams = original
-            .nameservers
-            .iter()
-            .map(std::net::IpAddr::from)
-            .filter(|address| *address != excluded)
-            .map(|address| {
-                let mut name_servers = NameServerConfigGroup::from_ips_clear(&[address], 53, true);
-                if original.use_vc {
-                    name_servers.retain(|server| server.protocol == Protocol::Tcp);
-                }
-                ForwardAuthority::builder_with_config(
-                    ForwardConfig {
-                        name_servers,
-                        options: Some(options.clone()),
-                    },
-                    TokioConnectionProvider::default(),
-                )
-                .build()
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            !upstreams.is_empty(),
-            "No original DNS upstream remains after excluding Magic DNS"
-        );
-        let authority = ResolvConfForwarder {
-            lookup_budget: (upstreams.len() > 1).then(|| {
-                (options.timeout * 9 / 10) / u32::try_from(upstreams.len()).unwrap_or(u32::MAX)
-            }),
-            upstreams,
-            rotation: original
-                .rotate
-                .then(std::sync::atomic::AtomicUsize::default),
-        };
+        let mut name_servers = NameServerConfigGroup::from_ips_clear(&[upstream], 53, true);
+        if original.use_vc {
+            name_servers.retain(|server| server.protocol == Protocol::Tcp);
+        }
+        let authority = ForwardAuthority::builder_with_config(
+            ForwardConfig {
+                name_servers,
+                options: Some(options),
+            },
+            TokioConnectionProvider::default(),
+        )
+        .build()
+        .map_err(anyhow::Error::msg)?;
         self.catalog
             .write()
             .await

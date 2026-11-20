@@ -81,17 +81,20 @@ enum SystemDnsState {
     Pending,
     Ready,
     #[cfg(target_os = "linux")]
-    Relinquished,
+    Relinquished {
+        may_use_local_dns: bool,
+    },
 }
 
 impl MagicDnsServerInstanceData {
     fn resolver_replaced(&self, error: &io::Error) -> bool {
         #[cfg(target_os = "linux")]
-        if error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<super::system_config::resolv_conf::ResolverReplaced>())
-        {
-            *self.system_dns_state.lock().unwrap() = SystemDnsState::Relinquished;
+        if let Some(replacement) = error.get_ref().and_then(|cause| {
+            cause.downcast_ref::<super::system_config::resolv_conf::ResolverReplaced>()
+        }) {
+            *self.system_dns_state.lock().unwrap() = SystemDnsState::Relinquished {
+                may_use_local_dns: replacement.may_use_local_dns,
+            };
             self.system_dns_domains.lock().unwrap().clear();
             log::warn!(
                 category: "DNS",
@@ -117,7 +120,13 @@ impl MagicDnsServerInstanceData {
             (apply, original)
         })
         .await?;
-        self.refresh_forwarder(original?).await
+        match original {
+            Ok(original) => self.refresh_forwarder(original).await,
+            Err(error) => {
+                self.resolver_replaced(&error);
+                Err(error.into())
+            }
+        }
     }
 
     async fn refresh_forwarder(&self, original: Option<String>) -> anyhow::Result<()> {
@@ -126,7 +135,7 @@ impl MagicDnsServerInstanceData {
             && self.forwarder_resolv_conf.lock().unwrap().as_ref() != Some(&text)
         {
             self.dns_server
-                .set_forwarder_from_resolv_conf(&text, self.fake_ip.into())
+                .set_forwarder_from_resolv_conf(&text)
                 .await?;
             *self.forwarder_resolv_conf.lock().unwrap() = Some(text);
         }
@@ -266,7 +275,16 @@ impl MagicDnsServerInstanceData {
         } else {
             apply
         };
-        if system_result.is_err() {
+        let keep_guards = system_result.is_err();
+        #[cfg(target_os = "linux")]
+        let keep_guards = keep_guards
+            || matches!(
+                *self.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished {
+                    may_use_local_dns: true
+                }
+            );
+        if keep_guards {
             // Disconnected publishers must still lose their records. If the OS
             // may retain a withdrawn domain, leave an empty authority unless a
             // remaining zone (or guard) already covers it.
@@ -293,7 +311,7 @@ impl MagicDnsServerInstanceData {
             removals.extend(self.system_dns_guards.lock().unwrap().iter().cloned());
         }
         self.dns_server.replace_zones(authorities, removals).await;
-        if system_result.is_ok() {
+        if !keep_guards {
             self.system_dns_guards.lock().unwrap().clear();
         }
         self.route_store.commit(snapshot);
@@ -861,6 +879,13 @@ impl MagicDnsServerInstance {
             // strict OS application mode after confirming that partial settings
             // have been removed; otherwise its domain guards must stay active.
             let apply = self.data.record_apply.clone().lock_owned().await;
+            #[cfg(target_os = "linux")]
+            if matches!(
+                *self.data.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished { .. }
+            ) {
+                return;
+            }
             let configer = configer.clone();
             let cleanup = tokio::task::spawn_blocking(move || (apply, configer.close())).await;
             match cleanup {
@@ -903,7 +928,7 @@ impl MagicDnsServerInstance {
                 return;
             }
             #[cfg(target_os = "linux")]
-            SystemDnsState::Relinquished => return,
+            SystemDnsState::Relinquished { .. } => return,
         }
         let apply = self.data.record_apply.clone().lock_owned().await;
         let configer = configer.clone();
@@ -1562,7 +1587,9 @@ mod tests {
                 ResolvConfConfigurator, SYSTEM_DNS_ADDRESS,
             };
 
-            for poll_first in [true, false] {
+            for (poll_first, symlink) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("resolv.conf");
                 std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
@@ -1592,9 +1619,34 @@ mod tests {
                 *data.system_dns_state.lock().unwrap() = SystemDnsState::Ready;
                 *data.system_dns_domains.lock().unwrap() = vec!["et.net.".to_owned()];
 
-                let external = "nameserver 192.0.2.54\nsearch external.test\n";
+                let saved = std::fs::read(&path).unwrap();
+                std::fs::write(&path, b"\xff").unwrap();
+                server.refresh_system_dns().await;
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap(),
+                    SystemDnsState::Ready
+                );
+                assert!(
+                    directory
+                        .path()
+                        .join(".easytier-dns/recovery.json")
+                        .is_file()
+                );
+                std::fs::write(&path, saved).unwrap();
+
+                let external = if symlink {
+                    "nameserver 127.0.0.53\nsearch external.test\n"
+                } else {
+                    "nameserver 192.0.2.54\nsearch external.test\n"
+                };
                 let replacement = directory.path().join("replacement");
-                std::fs::write(&replacement, external).unwrap();
+                let target = directory.path().join("stub-resolv.conf");
+                if symlink {
+                    std::fs::write(&target, external).unwrap();
+                    std::os::unix::fs::symlink(&target, &replacement).unwrap();
+                } else {
+                    std::fs::write(&replacement, external).unwrap();
+                }
                 std::fs::rename(replacement, &path).unwrap();
                 if poll_first {
                     server.refresh_system_dns().await;
@@ -1616,7 +1668,9 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     *data.system_dns_state.lock().unwrap(),
-                    SystemDnsState::Relinquished
+                    SystemDnsState::Relinquished {
+                        may_use_local_dns: symlink
+                    }
                 );
                 assert_eq!(
                     a(&data, "svc.new.test.").await,
@@ -1626,6 +1680,15 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
                 server.clean_env().await;
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                if symlink {
+                    assert_eq!(std::fs::read_link(&path).unwrap(), target);
+                    assert!(
+                        directory
+                            .path()
+                            .join(".easytier-dns/recovery.json")
+                            .is_file()
+                    );
+                }
                 core.stop().await;
             }
         }

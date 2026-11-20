@@ -21,7 +21,13 @@ pub(in crate::instance::dns_server) const SYSTEM_DNS_ADDRESS: SocketAddr =
 
 #[derive(Debug, thiserror::Error)]
 #[error("resolv.conf was replaced outside EasyTier")]
-pub(in crate::instance::dns_server) struct ResolverReplaced;
+pub(in crate::instance::dns_server) struct ResolverReplaced {
+    pub may_use_local_dns: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("automatic resolv.conf takeover requires a regular file, not a symlink")]
+struct ResolverSymlink;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -45,10 +51,7 @@ impl ResolverFile {
 
     fn read_file(path: &Path, replacing: bool) -> io::Result<Self> {
         if fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(io::Error::other(format!(
-                "{} is a managed symlink; automatic Magic DNS takeover is unsupported",
-                path.display()
-            )));
+            return Err(io::Error::other(ResolverSymlink));
         }
         let mut file = OpenOptions::new()
             .read(true)
@@ -280,7 +283,7 @@ struct ResolverState {
     original: Option<ResolverFile>,
     applied: Option<ResolverFile>,
     recovery: Option<RecoveryStore>,
-    relinquished: bool,
+    relinquished: Option<bool>,
 }
 
 /// A plain resolv.conf cannot route domains. Route all DNS through the local
@@ -314,7 +317,7 @@ impl ResolvConfConfigurator {
             // host lock and inspect the durable recovery record.
             Ok(())
         } else {
-            Self::validate_original(&current.content)
+            takeover_upstream(&current.content).map(|_| ())
         }
     }
 
@@ -335,12 +338,6 @@ impl ResolvConfConfigurator {
     }
 
     fn validate_original(content: &str) -> io::Result<()> {
-        let original = resolv_conf::Config::parse(content.as_bytes()).map_err(io::Error::other)?;
-        if original.trust_ad {
-            return Err(io::Error::other(
-                "Magic DNS cannot preserve upstream DNSSEC authentication (trust-ad)",
-            ));
-        }
         for line in content
             .lines()
             .filter(|line| line.trim_start().starts_with('#'))
@@ -378,6 +375,7 @@ impl ResolvConfConfigurator {
     }
 
     fn desired_content(original: &str, cfg: &OSConfig) -> io::Result<String> {
+        takeover_upstream(original)?;
         let (base, _) = parse_resolv_conf(original).map_err(io::Error::other)?;
         let nameservers = cfg
             .nameservers
@@ -494,11 +492,67 @@ impl ResolvConfConfigurator {
         result
     }
 
+    fn read_current(&self) -> io::Result<Option<ResolverFile>> {
+        match ResolverFile::read(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<ResolverSymlink>()) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn external_replacement(
+        current: Option<&ResolverFile>,
+        record: &RecoveryRecord,
+    ) -> Option<ResolverReplaced> {
+        let Some(current) = current else {
+            return Some(ResolverReplaced {
+                may_use_local_dns: true,
+            });
+        };
+        if current.is_managed() || *current == record.previous || *current == record.pending {
+            return None;
+        }
+        let config = resolv_conf::Config::parse(current.content.as_bytes()).ok()?;
+        Some(ResolverReplaced {
+            may_use_local_dns: config.nameservers.iter().any(|address| {
+                let address = IpAddr::from(address);
+                address.is_loopback() || address.to_string() == super::super::MAGIC_DNS_FAKE_IP
+            }),
+        })
+    }
+
+    fn discard_replaced_record(
+        recovery: &RecoveryStore,
+        record: &RecoveryRecord,
+        replacement: &ResolverReplaced,
+    ) {
+        if !replacement.may_use_local_dns
+            && let Err(error) = recovery.remove(record)
+        {
+            crate::common::log::warn!(
+                category: "DNS",
+                ?error,
+                "Could not remove obsolete DNS recovery metadata"
+            );
+        }
+    }
+
     fn recover(&self, recovery: &RecoveryStore) -> io::Result<()> {
         let Some(record) = recovery.read(&self.path)? else {
             return Ok(());
         };
-        let current = ResolverFile::read(&self.path)?;
+        let current = self.read_current()?;
+        if let Some(replacement) = Self::external_replacement(current.as_ref(), &record) {
+            Self::discard_replaced_record(recovery, &record, &replacement);
+            return Ok(());
+        }
+        let current = current.expect("a symlink always relinquishes ownership");
         if !current.is_managed() {
             Self::validate_original(&current.content)?;
             return recovery.remove(&record);
@@ -541,15 +595,15 @@ impl SystemConfig for ResolvConfConfigurator {
 
     fn original_resolv_conf(&self) -> io::Result<Option<String>> {
         let mut state = self.state.lock().unwrap();
-        if state.relinquished {
-            return Err(io::Error::other(ResolverReplaced));
+        if let Some(may_use_local_dns) = state.relinquished {
+            return Err(io::Error::other(ResolverReplaced { may_use_local_dns }));
         }
         if state.applied.is_none() && state.recovery.is_none() {
             let current = ResolverFile::read(&self.path)?;
             if !current.is_managed() {
                 // Reading upstreams does not require permission to create recovery
                 // state. set_dns repeats the identity check under the takeover lock.
-                Self::validate_original(&current.content)?;
+                takeover_upstream(&current.content)?;
                 state.original = Some(current);
                 return Ok(state.original.as_ref().map(|file| file.content.clone()));
             }
@@ -561,13 +615,22 @@ impl SystemConfig for ResolvConfConfigurator {
                 .ok_or_else(|| io::Error::other("resolv.conf has no parent directory"))?;
             state.recovery = Some(RecoveryStore::open(parent)?);
         }
-        let current = ResolverFile::read(&self.path)?;
+        let recovery = state.recovery.as_ref().unwrap();
+        let record = recovery.read(&self.path)?;
+        let current = self.read_current()?;
+        if let Some(record) = &record
+            && let Some(replacement) = Self::external_replacement(current.as_ref(), record)
+        {
+            Self::discard_replaced_record(recovery, record, &replacement);
+            *state = ResolverState {
+                relinquished: Some(replacement.may_use_local_dns),
+                ..Default::default()
+            };
+            return Err(io::Error::other(replacement));
+        }
+        let current = current.ok_or_else(|| io::Error::other(ResolverSymlink))?;
         if let Some(applied) = &state.applied {
-            let record = state
-                .recovery
-                .as_ref()
-                .unwrap()
-                .read(&self.path)?
+            let record = record
                 .ok_or_else(|| io::Error::other("EasyTier DNS recovery record is missing"))?;
             if state.original.as_ref() != Some(&record.original) {
                 return Err(io::Error::other(
@@ -575,26 +638,6 @@ impl SystemConfig for ResolvConfConfigurator {
                 ));
             }
             if *applied != current {
-                if !current.is_managed()
-                    && let Ok(config) = resolv_conf::Config::parse(current.content.as_bytes())
-                    && !config
-                        .nameservers
-                        .iter()
-                        .any(|address| IpAddr::from(address) == SYSTEM_DNS_ADDRESS.ip())
-                {
-                    if let Err(error) = state.recovery.as_ref().unwrap().remove(&record) {
-                        crate::common::log::warn!(
-                            category: "DNS",
-                            ?error,
-                            "Could not remove obsolete DNS recovery metadata"
-                        );
-                    }
-                    *state = ResolverState {
-                        relinquished: true,
-                        ..Default::default()
-                    };
-                    return Err(io::Error::other(ResolverReplaced));
-                }
                 // A rename may have succeeded while a later directory fsync
                 // failed. The durable record, rather than a guessed PID or
                 // header alone, proves whether this is still our version.
@@ -688,6 +731,24 @@ impl SystemConfig for ResolvConfConfigurator {
         *state = ResolverState::default();
         Ok(())
     }
+}
+
+pub(in crate::instance::dns_server) fn takeover_upstream(content: &str) -> io::Result<IpAddr> {
+    ResolvConfConfigurator::validate_original(content)?;
+    let original = resolv_conf::Config::parse(content.as_bytes()).map_err(io::Error::other)?;
+    if original.trust_ad {
+        return Err(io::Error::other(
+            "Automatic Magic DNS is disabled for resolv.conf with trust-ad",
+        ));
+    }
+    let mut upstreams = original.nameservers.iter().map(IpAddr::from);
+    let upstream = upstreams
+        .next()
+        .filter(|first| upstreams.all(|address| address == *first))
+        .ok_or_else(|| {
+            io::Error::other("Automatic Magic DNS requires exactly one resolv.conf upstream")
+        })?;
+    Ok(upstream)
 }
 
 #[cfg(test)]

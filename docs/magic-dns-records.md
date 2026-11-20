@@ -196,6 +196,20 @@ zones are authoritative: a name missing from a configured zone does not fall bac
 to system DNS. Removing a static-only zone restores the existing forwarding
 behavior there; empty former node zones remain authoritative as before.
 
-This does not change Magic DNS activation, the fixed DNS address or TUN
-requirements. Systems without automatic DNS setup must continue to configure
-their resolver manually.
+### Linux system resolver
+
+EasyTier uses the system DNS manager when supported. Direct takeover of
+`/etc/resolv.conf` requires an unmanaged regular file with exactly one distinct
+supported upstream and no `trust-ad` option. With multiple upstreams, the
+system resolver retains its original order and fallback behavior. With
+`trust-ad`, it retains its existing DNSSEC authentication behavior. In both
+cases system applications need manual Magic DNS setup or a supported system
+DNS manager. The Magic DNS service on the virtual network remains available.
+
+When another service replaces the file or installs a symlink, EasyTier stops
+writing system DNS for that instance and continues serving Magic DNS records.
+On normal exit it restores the original file only if it still owns the
+configuration. The CLI and GUI also check for recovery at startup. An
+uncoordinated writer can still replace the path between EasyTier's last
+ownership check and the atomic rename. Use a supported system DNS manager for
+systems that routinely update `/etc/resolv.conf`.
