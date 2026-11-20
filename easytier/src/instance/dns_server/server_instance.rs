@@ -1587,9 +1587,14 @@ mod tests {
                 ResolvConfConfigurator, SYSTEM_DNS_ADDRESS,
             };
 
-            for (poll_first, symlink) in
-                [(true, false), (false, false), (true, true), (false, true)]
-            {
+            for (poll_first, symlink, marked) in [
+                (true, false, false),
+                (false, false, false),
+                (true, true, false),
+                (false, true, false),
+                (true, false, true),
+                (false, false, true),
+            ] {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("resolv.conf");
                 std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
@@ -1619,33 +1624,45 @@ mod tests {
                 *data.system_dns_state.lock().unwrap() = SystemDnsState::Ready;
                 *data.system_dns_domains.lock().unwrap() = vec!["et.net.".to_owned()];
 
-                let saved = std::fs::read(&path).unwrap();
-                std::fs::write(&path, b"\xff").unwrap();
-                server.refresh_system_dns().await;
-                assert_eq!(
-                    *data.system_dns_state.lock().unwrap(),
-                    SystemDnsState::Ready
-                );
-                assert!(
-                    directory
-                        .path()
-                        .join(".easytier-dns/recovery.json")
-                        .is_file()
-                );
-                std::fs::write(&path, saved).unwrap();
+                let saved = std::fs::read_to_string(&path).unwrap();
+                let journal_path = directory.path().join(".easytier-dns/recovery.json");
+                let journal = std::fs::read(&journal_path).unwrap();
+                let local = format!("nameserver {}\n", SYSTEM_DNS_ADDRESS.ip());
+                for uncertain in [
+                    vec![0xff],
+                    saved
+                        .replace(
+                            &local,
+                            "nameserver ::ffff:127.0.0.101\nnameserver 192.0.2.54\n",
+                        )
+                        .into_bytes(),
+                    saved.replace(&local, "").into_bytes(),
+                ] {
+                    std::fs::write(&path, &uncertain).unwrap();
+                    server.refresh_system_dns().await;
+                    assert_eq!(
+                        *data.system_dns_state.lock().unwrap(),
+                        SystemDnsState::Ready
+                    );
+                    assert_eq!(std::fs::read(&path).unwrap(), uncertain);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+                }
+                std::fs::write(&path, &saved).unwrap();
 
                 let external = if symlink {
-                    "nameserver 127.0.0.53\nsearch external.test\n"
+                    "nameserver 127.0.0.53\nsearch external.test\n".to_owned()
+                } else if marked {
+                    saved.replace(&local, "nameserver 192.0.2.54\n")
                 } else {
-                    "nameserver 192.0.2.54\nsearch external.test\n"
+                    "nameserver 192.0.2.54\nsearch external.test\n".to_owned()
                 };
                 let replacement = directory.path().join("replacement");
                 let target = directory.path().join("stub-resolv.conf");
                 if symlink {
-                    std::fs::write(&target, external).unwrap();
+                    std::fs::write(&target, &external).unwrap();
                     std::os::unix::fs::symlink(&target, &replacement).unwrap();
                 } else {
-                    std::fs::write(&replacement, external).unwrap();
+                    std::fs::write(&replacement, &external).unwrap();
                 }
                 std::fs::rename(replacement, &path).unwrap();
                 if poll_first {
@@ -1682,12 +1699,14 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
                 if symlink {
                     assert_eq!(std::fs::read_link(&path).unwrap(), target);
-                    assert!(
-                        directory
-                            .path()
-                            .join(".easytier-dns/recovery.json")
-                            .is_file()
-                    );
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+                } else {
+                    assert!(!journal_path.exists());
+                }
+                if marked {
+                    ResolvConfConfigurator::recover_at_startup(path.clone()).unwrap();
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                    assert!(ResolvConfConfigurator::new(path).check_support().is_err());
                 }
                 core.stop().await;
             }

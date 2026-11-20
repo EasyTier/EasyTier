@@ -301,6 +301,8 @@ impl ResolvConfConfigurator {
                 line.strip_prefix(OWNER_PREFIX)
                     .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
             })
+            && !resolv_conf::Config::parse(content.as_bytes())
+                .is_ok_and(|config| has_only_nonlocal_upstreams(&config))
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -356,17 +358,11 @@ impl ResolvConfConfigurator {
             }
         }
         let (config, _) = parse_resolv_conf(content).map_err(io::Error::other)?;
-        let fake_ip: IpAddr = super::super::MAGIC_DNS_FAKE_IP
-            .parse()
-            .map_err(io::Error::other)?;
-        if config.name_servers().iter().any(|server| {
-            let ip = server.socket_addr.ip();
-            ip == fake_ip
-                || ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || matches!(ip, IpAddr::V6(address) if address.is_unicast_link_local())
-        }) {
+        if config
+            .name_servers()
+            .iter()
+            .any(|server| !is_nonlocal_upstream(server.socket_addr.ip()))
+        {
             return Err(io::Error::other(
                 "Automatic resolv.conf takeover requires a routable upstream outside Magic DNS and local stubs",
             ));
@@ -519,11 +515,11 @@ impl ResolvConfConfigurator {
             return None;
         }
         let config = resolv_conf::Config::parse(current.content.as_bytes()).ok()?;
+        if config.nameservers.is_empty() {
+            return None;
+        }
         Some(ResolverReplaced {
-            may_use_local_dns: config.nameservers.iter().any(|address| {
-                let address = IpAddr::from(address);
-                address.is_loopback() || address.to_string() == super::super::MAGIC_DNS_FAKE_IP
-            }),
+            may_use_local_dns: !has_only_nonlocal_upstreams(&config),
         })
     }
 
@@ -733,12 +729,34 @@ impl SystemConfig for ResolvConfConfigurator {
     }
 }
 
+fn is_nonlocal_upstream(address: IpAddr) -> bool {
+    !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !matches!(address, IpAddr::V6(ipv6) if ipv6.is_unicast_link_local())
+        && address.to_string() != super::super::MAGIC_DNS_FAKE_IP
+}
+
+fn has_only_nonlocal_upstreams(config: &resolv_conf::Config) -> bool {
+    !config.nameservers.is_empty()
+        && config
+            .nameservers
+            .iter()
+            .map(|address| IpAddr::from(address).to_canonical())
+            .all(is_nonlocal_upstream)
+}
+
 pub(in crate::instance::dns_server) fn takeover_upstream(content: &str) -> io::Result<IpAddr> {
     ResolvConfConfigurator::validate_original(content)?;
     let original = resolv_conf::Config::parse(content.as_bytes()).map_err(io::Error::other)?;
     if original.trust_ad {
         return Err(io::Error::other(
             "Automatic Magic DNS is disabled for resolv.conf with trust-ad",
+        ));
+    }
+    if original.no_reload {
+        return Err(io::Error::other(
+            "Automatic Magic DNS is disabled for resolv.conf with no-reload",
         ));
     }
     let mut upstreams = original.nameservers.iter().map(IpAddr::from);
@@ -1113,6 +1131,7 @@ mod tests {
             "nameserver fe80::1%eth0\n",
             "nameserver 100.100.100.101\n",
             "nameserver 192.0.2.53\noptions timeout:1 trust-ad\n",
+            "nameserver 192.0.2.53\noptions timeout:1 no-reload\n",
             "options timeout:1\n",
         ] {
             fs::write(&path, content)?;
