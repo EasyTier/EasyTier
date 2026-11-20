@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
@@ -16,6 +16,8 @@ use super::{OSConfig, SystemConfig};
 const HEADER: &str =
     "# Configured by EasyTier Magic DNS; all queries use its upstream forwarder.\n";
 const OWNER_PREFIX: &str = "# EasyTier DNS ownership: ";
+pub(in crate::instance::dns_server) const SYSTEM_DNS_ADDRESS: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 101), 53));
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -276,8 +278,8 @@ struct ResolverState {
     recovery: Option<RecoveryStore>,
 }
 
-/// A plain resolv.conf cannot route domains. Route all DNS through the existing
-/// Magic DNS endpoint, whose root forwarder retains the original nameservers.
+/// A plain resolv.conf cannot route domains. Route all DNS through the local
+/// Magic DNS listener, whose root forwarder retains the original nameservers.
 /// Managed files and local stubs need their own verified integration.
 pub struct ResolvConfConfigurator {
     path: PathBuf,
@@ -311,17 +313,27 @@ impl ResolvConfConfigurator {
         }
     }
 
+    pub(crate) fn recover_at_startup(path: PathBuf) -> io::Result<()> {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if !ResolverFile::read(&path)?.is_managed() {
+            return Ok(());
+        }
+
+        let configurator = Self::new(path);
+        configurator.original_resolv_conf()?;
+        configurator.close()
+    }
+
     fn validate_original(content: &str) -> io::Result<()> {
-        if content.lines().any(|line| {
-            let mut words = line
-                .split(['#', ';'])
-                .next()
-                .unwrap_or_default()
-                .split_whitespace();
-            words.next() == Some("options") && words.any(|word| word == "use-vc")
-        }) {
+        let original = resolv_conf::Config::parse(content.as_bytes()).map_err(io::Error::other)?;
+        if original.trust_ad {
             return Err(io::Error::other(
-                "The Magic DNS endpoint cannot serve TCP-only resolv.conf queries",
+                "Magic DNS cannot preserve upstream DNSSEC authentication (trust-ad)",
             ));
         }
         for line in content
@@ -394,18 +406,10 @@ impl ResolvConfConfigurator {
                 search.push(domain.to_owned());
             }
         }
-        for domain in base.search() {
-            let domain = domain.to_utf8().trim_end_matches('.').to_owned();
-            if !search.contains(&domain) {
-                search.push(domain);
-            }
-        }
-        // `domain` supplies the search path when no explicit search is present.
-        if base.search().is_empty()
-            && let Some(domain) = base.domain()
-            && !domain.is_root()
-        {
-            let domain = domain.to_utf8().trim_end_matches('.').to_owned();
+        let original_config =
+            resolv_conf::Config::parse(original.as_bytes()).map_err(io::Error::other)?;
+        for domain in original_config.get_last_search_or_domain() {
+            let domain = domain.to_owned();
             if !search.contains(&domain) {
                 search.push(domain);
             }
@@ -490,12 +494,11 @@ impl ResolvConfConfigurator {
             return Ok(());
         };
         let current = ResolverFile::read(&self.path)?;
-        if current.same_config(&record.original) {
-            // This also covers a crash after restoration but before removing
-            // the recovery record. Never overwrite an already restored file.
+        if !current.is_managed() {
+            Self::validate_original(&current.content)?;
             return recovery.remove(&record);
         }
-        if !current.is_managed() || (current != record.previous && current != record.pending) {
+        if current != record.previous && current != record.pending {
             return Err(io::Error::other(
                 "resolv.conf no longer matches EasyTier's recovery record; preserving it",
             ));
@@ -675,7 +678,7 @@ mod tests {
     fn configures_forwarding_search_options_and_restores_original() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("resolv.conf");
-        let original = "# original\nnameserver 192.0.2.53\nsearch lan.test\noptions timeout:1 attempts:2 ndots:2\n";
+        let original = "# original\nnameserver 192.0.2.53\nsearch . lan.test\noptions timeout:1 attempts:2 ndots:2 use-vc\n";
         fs::write(&path, original)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
         let configurator = ResolvConfConfigurator::new(path.clone());
@@ -687,8 +690,8 @@ mod tests {
         let applied = fs::read_to_string(&path)?;
         assert!(applied.contains("nameserver 100.100.100.101\n"));
         assert!(!applied.contains("nameserver 192.0.2.53\n"));
-        assert!(applied.contains("search et.net lan.test\n"));
-        assert!(applied.contains("options timeout:1 attempts:2 ndots:2\n"));
+        assert!(applied.contains("search et.net . lan.test\n"));
+        assert!(applied.contains("options timeout:1 attempts:2 ndots:2 use-vc\n"));
         assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o640);
         assert_eq!(
             configurator.original_resolv_conf()?,
@@ -697,7 +700,7 @@ mod tests {
         let mut updated = config();
         updated.search_domains = vec!["new.test.".to_owned()];
         configurator.set_dns(&updated)?;
-        assert!(fs::read_to_string(&path)?.contains("search new.test lan.test\n"));
+        assert!(fs::read_to_string(&path)?.contains("search new.test . lan.test\n"));
         configurator.close()?;
         configurator.close()?;
         assert_eq!(fs::read_to_string(&path)?, original);
@@ -722,9 +725,13 @@ mod tests {
         fs::rename(&replacement, &path)?;
         assert!(configurator.original_resolv_conf().is_err());
         assert!(configurator.set_dns(&config()).is_err());
-        assert!(configurator.close().is_err());
+        drop(configurator);
         assert_eq!(fs::read_to_string(&path)?, external);
-        assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+        let restarted = ResolvConfConfigurator::new(path.clone());
+        assert_eq!(restarted.original_resolv_conf()?.as_deref(), Some(external));
+        restarted.set_dns(&config())?;
+        restarted.close()?;
+        assert_eq!(fs::read_to_string(&path)?, external);
         Ok(())
     }
 
@@ -822,7 +829,10 @@ mod tests {
         assert_eq!(record.original.content, original);
         // Dropping without close models the OS releasing a dead owner's lock;
         // the production file and durable recovery record remain in place.
+        assert!(ResolvConfConfigurator::recover_at_startup(path.clone()).is_err());
         drop(configurator);
+        ResolvConfConfigurator::recover_at_startup(path.clone())?;
+        assert_eq!(fs::read_to_string(&path)?, original);
         let restarted = ResolvConfConfigurator::new(path.clone());
         restarted.check_support()?;
         assert_eq!(restarted.original_resolv_conf()?, Some(original.to_owned()));
@@ -1013,7 +1023,7 @@ mod tests {
             "nameserver ::1\n",
             "nameserver fe80::1%eth0\n",
             "nameserver 100.100.100.101\n",
-            "nameserver 192.0.2.53\noptions timeout:1 use-vc\n",
+            "nameserver 192.0.2.53\noptions timeout:1 trust-ad\n",
             "options timeout:1\n",
         ] {
             fs::write(&path, content)?;

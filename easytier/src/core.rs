@@ -1269,6 +1269,13 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(all(target_os = "linux", feature = "magic-dns", feature = "tun"))]
+    if let Err(error) = crate::instance::dns_server::system_config::resolv_conf::ResolvConfConfigurator::recover_at_startup(
+        "/etc/resolv.conf".into(),
+    ) {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),

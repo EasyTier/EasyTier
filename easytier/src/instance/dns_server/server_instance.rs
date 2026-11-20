@@ -184,8 +184,15 @@ impl MagicDnsServerInstanceData {
             self.system_dns_guards.lock().unwrap().extend(guards);
             let configer = configer.clone();
             let system_dns_domains = self.system_dns_domains.clone();
+            let nameserver = std::net::IpAddr::from(self.fake_ip);
+            #[cfg(target_os = "linux")]
+            let nameserver = if configer.needs_resolv_conf_recovery() {
+                super::system_config::resolv_conf::SYSTEM_DNS_ADDRESS.ip()
+            } else {
+                nameserver
+            };
             let cfg = OSConfig {
-                nameservers: vec![self.fake_ip.to_string()],
+                nameservers: vec![nameserver.to_string()],
                 search_domains: vec![domains[0].clone()],
                 match_domains: domains.clone(),
             };
@@ -716,6 +723,13 @@ impl MagicDnsServerInstance {
         };
         let configured = async {
             self.data.prepare_system_dns().await?;
+            #[cfg(target_os = "linux")]
+            if configer.needs_resolv_conf_recovery() {
+                self.data
+                    .dns_server
+                    .listen_on_loopback(super::system_config::resolv_conf::SYSTEM_DNS_ADDRESS)
+                    .await?;
+            }
             self.data
                 .system_dns_ready
                 .store(true, std::sync::atomic::Ordering::Release);

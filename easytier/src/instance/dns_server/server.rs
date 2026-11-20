@@ -26,12 +26,97 @@ use crate::common::dns::get_default_resolver_config;
 
 use super::config::{GeneralConfig, Record, RunConfig};
 
+#[cfg(target_os = "linux")]
+struct ResolvConfForwarder {
+    upstreams: Vec<ForwardAuthority<TokioConnectionProvider>>,
+    rotation: Option<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl Authority for ResolvConfForwarder {
+    type Lookup = hickory_server::store::forwarder::ForwardLookup;
+
+    fn zone_type(&self) -> ZoneType {
+        ZoneType::External
+    }
+
+    fn is_axfr_allowed(&self) -> bool {
+        false
+    }
+
+    async fn update(&self, request: &MessageRequest) -> UpdateResult<bool> {
+        self.upstreams[0].update(request).await
+    }
+
+    fn origin(&self) -> &LowerName {
+        self.upstreams[0].origin()
+    }
+
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        use hickory_proto::{ProtoErrorKind, op::ResponseCode};
+        use hickory_server::authority::LookupError;
+
+        let start = self.rotation.as_ref().map_or(0, |rotation| {
+            rotation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.upstreams.len()
+        });
+        let mut last = LookupControlFlow::Skip;
+        for upstream in self
+            .upstreams
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(self.upstreams.len())
+        {
+            let result = upstream.lookup(name, record_type, options).await;
+            if let LookupControlFlow::Continue(Err(LookupError::ResolveError(error))) = &result
+                && !matches!(
+                    error.proto().map(hickory_proto::ProtoError::kind),
+                    Some(ProtoErrorKind::NoRecordsFound {
+                        response_code: ResponseCode::NoError | ResponseCode::NXDomain,
+                        ..
+                    })
+                )
+            {
+                last = result;
+            } else {
+                return result;
+            }
+        }
+        last
+    }
+
+    async fn search(
+        &self,
+        request: RequestInfo<'_>,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        self.lookup(request.query.name(), request.query.query_type(), options)
+            .await
+    }
+
+    async fn get_nsec_records(
+        &self,
+        name: &LowerName,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        self.upstreams[0].get_nsec_records(name, options).await
+    }
+}
+
 pub struct Server {
     server: ServerFuture<CatalogRequestHandler>,
     catalog: Arc<RwLock<Catalog>>,
     local_zones: LocalZones,
     general_config: GeneralConfig,
     udp_local_addr: Option<SocketAddr>,
+    #[cfg(target_os = "linux")]
+    loopback_server: tokio::sync::OnceCell<ServerFuture<CatalogRequestHandler>>,
 }
 
 type LocalZones = Arc<RwLock<BTreeMap<LowerName, Arc<InMemoryAuthority>>>>;
@@ -281,6 +366,8 @@ impl Server {
             local_zones,
             general_config: config.general().clone(),
             udp_local_addr: None,
+            #[cfg(target_os = "linux")]
+            loopback_server: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -349,6 +436,28 @@ impl Server {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) async fn listen_on_loopback(&self, address: SocketAddr) -> Result<()> {
+        anyhow::ensure!(address.ip().is_loopback(), "DNS listener requires loopback");
+        self.loopback_server
+            .get_or_try_init(|| async {
+                let tcp = TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("Failed to bind system DNS TCP at {address}"))?;
+                let udp = UdpSocket::bind(tcp.local_addr()?)
+                    .await
+                    .with_context(|| format!("Failed to bind system DNS UDP at {address}"))?;
+
+                let mut server =
+                    ServerFuture::new(CatalogRequestHandler::new(self.catalog.clone()));
+                server.register_listener(tcp, Duration::from_secs(5));
+                server.register_socket(udp);
+                Ok::<_, anyhow::Error>(server)
+            })
+            .await?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub async fn shutdown(&mut self) -> Result<()> {
         self.server.shutdown_gracefully().await?;
@@ -365,30 +474,46 @@ impl Server {
         text: &str,
         excluded: std::net::IpAddr,
     ) -> Result<()> {
-        let (config, options) = hickory_resolver::system_conf::parse_resolv_conf(text)?;
-        let name_servers: Vec<_> = config
-            .name_servers()
+        use hickory_proto::xfer::Protocol;
+        use hickory_resolver::config::NameServerConfigGroup;
+
+        let original = resolv_conf::Config::parse(text.as_bytes())?;
+        let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(text)?;
+        let upstreams = original
+            .nameservers
             .iter()
-            .filter(|server| server.socket_addr.ip() != excluded)
-            .cloned()
-            .collect();
+            .map(std::net::IpAddr::from)
+            .filter(|address| *address != excluded)
+            .map(|address| {
+                let mut name_servers = NameServerConfigGroup::from_ips_clear(&[address], 53, true);
+                if original.use_vc {
+                    name_servers.retain(|server| server.protocol == Protocol::Tcp);
+                }
+                ForwardAuthority::builder_with_config(
+                    ForwardConfig {
+                        name_servers,
+                        options: Some(options.clone()),
+                    },
+                    TokioConnectionProvider::default(),
+                )
+                .build()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
-            !name_servers.is_empty(),
+            !upstreams.is_empty(),
             "No original DNS upstream remains after excluding Magic DNS"
         );
-        let authority = ForwardAuthority::builder_with_config(
-            ForwardConfig {
-                name_servers: name_servers.into(),
-                options: Some(options),
-            },
-            TokioConnectionProvider::default(),
-        )
-        .build()
-        .map_err(anyhow::Error::msg)?;
+        let authority = ResolvConfForwarder {
+            upstreams,
+            rotation: original
+                .rotate
+                .then(std::sync::atomic::AtomicUsize::default),
+        };
         self.catalog
             .write()
             .await
-            .upsert(".".parse()?, vec![Arc::new(authority)]);
+            .upsert(authority.origin().clone(), vec![Arc::new(authority)]);
         Ok(())
     }
 
