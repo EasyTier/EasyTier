@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use guarden::defer;
@@ -14,15 +15,19 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     config::PeerId,
-    connectivity::stun::StunInfoProvider,
+    connectivity::stun::{StunInfoProvider, sample_udp_mappings},
+    foundation::time::{sleep, timeout},
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
-    socket::udp::{UdpBindOptions, VirtualUdpSocket},
+    socket::{
+        IpVersion,
+        udp::{UdpBindOptions, VirtualUdpSocket},
+    },
 };
 
 use super::{
     SelectPunchListener, SendPunchPacketBothEasySym, SendPunchPacketCone, SendPunchPacketEasySym,
     SendPunchPacketHardSym, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
-    UdpNatType, UdpPunchSocket, UdpSocketArray,
+    UdpNatType, UdpPunchSocket, UdpSocketArray, prediction::forward_windows,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +41,10 @@ pub enum UdpHolePunchClientError {
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
+const MAPPING_SAMPLE_COUNT: usize = 8;
+// Bound the extra time before random punching, including all window RPCs.
+const PORT_PREDICTION_TIMEOUT: Duration = Duration::from_secs(5);
+const PORT_WINDOW_PRIMING_GRACE: Duration = Duration::from_secs(1);
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
 const DST_PORT_OFFSET: u16 = 20;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
@@ -228,6 +237,92 @@ where
         Ok(udp_array)
     }
 
+    async fn punch_predicted_ports(
+        &self,
+        dst_peer_id: PeerId,
+        remote: SocketAddr,
+    ) -> anyhow::Result<Option<UdpPunchSocket>> {
+        let servers = self.stun.udp_prediction_servers();
+        if servers.is_empty() {
+            return Ok(None);
+        }
+        let context = self.runtime.socket_context().with_ip_version(IpVersion::V4);
+        let mut samples = Vec::with_capacity(MAPPING_SAMPLE_COUNT);
+        for _ in 0..MAPPING_SAMPLE_COUNT {
+            samples.push(
+                self.runtime
+                    .bind_udp(UdpBindOptions::hole_punch_candidate().with_context(context.clone()))
+                    .await?,
+            );
+        }
+        let observations = futures::future::join_all(
+            samples
+                .iter()
+                .map(|socket| sample_udp_mappings(socket.clone(), &servers)),
+        )
+        .await;
+        let windows = forward_windows(observations.into_iter().flatten());
+        tracing::info!(
+            ?dst_peer_id,
+            ?windows,
+            "sampled hard symmetric UDP port windows"
+        );
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        let array = UdpSocketArray::new_with_context(samples.len(), self.runtime.clone(), context);
+        for socket in samples {
+            array.add_new_socket(socket).await?;
+        }
+        self.punch_port_windows(dst_peer_id, &array, remote, windows)
+            .await
+    }
+
+    async fn punch_port_windows(
+        &self,
+        dst_peer_id: PeerId,
+        array: &UdpSocketArray<R>,
+        remote: SocketAddr,
+        windows: Vec<(Ipv4Addr, u16, u16)>,
+    ) -> anyhow::Result<Option<UdpPunchSocket>> {
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        let tid = rand::random();
+        array.add_interest_tid(tid);
+        // A lost reply must not use up another uplink's turn or delay local probes.
+        let window_timeout = PORT_WINDOW_PRIMING_GRACE / windows.len() as u32;
+        let send_windows = {
+            let signaling = self.signaling.clone();
+            async move |windows: &[(Ipv4Addr, u16, u16)]| {
+                for &(ip, base, count) in windows {
+                    let request = SendPunchPacketEasySym {
+                        listener_mapped_addr: remote,
+                        public_ips: vec![ip],
+                        transaction_id: tid,
+                        base_port_num: base.into(),
+                        max_port_num: count.into(),
+                        is_incremental: true,
+                    };
+                    let rpc = signaling.send_punch_packet_easy_sym(dst_peer_id, request);
+                    match timeout(window_timeout, rpc).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::debug!(?error, "predicted port window rejected"),
+                        Err(_) => tracing::debug!("predicted port window timed out"),
+                    }
+                }
+            }
+        };
+        send_windows(&windows).await;
+        let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        let punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            sleep(Duration::from_millis(200)).await;
+            send_windows(&windows).await;
+        }));
+        self.check_hole_punch_result(array, &packet, tid, remote, &punch_task)
+            .await
+    }
+
     async fn get_base_port_for_easy_sym(&self, my_nat_info: UdpNatType) -> Option<u16> {
         if my_nat_info.is_easy_sym() {
             match self.stun.get_udp_port_mapping(0).await {
@@ -284,7 +379,17 @@ where
             port_index,
         };
         tracing::debug!(?req, "send punch packet for hard sym start");
-        match signaling.send_punch_packet_hard_sym(dst_peer_id, req).await {
+        let mut result = signaling
+            .send_punch_packet_hard_sym(dst_peer_id, req.clone())
+            .await;
+        if matches!(&result, Err(UdpHolePunchSignalError::RemoteRejected(reason))
+            if reason.lines().next() == Some(super::runtime::SYM_PUNCH_BUSY))
+        {
+            // A timed-out window RPC can still hold the listener lock on the peer.
+            sleep(Duration::from_millis(200)).await;
+            result = signaling.send_punch_packet_hard_sym(dst_peer_id, req).await;
+        }
+        match result {
             Err(e) => {
                 tracing::error!(?e, "failed to send punch packet for hard sym");
                 None
@@ -295,7 +400,7 @@ where
 
     async fn check_hole_punch_result<T>(
         &self,
-        udp_array: &Arc<UdpSocketArray<R>>,
+        udp_array: &UdpSocketArray<R>,
         packet: &[u8],
         tid: u32,
         remote_mapped_addr: SocketAddr,
@@ -345,8 +450,6 @@ where
         last_port_idx: &mut usize,
         my_nat_info: UdpNatType,
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
-        let udp_array = self.prepare_udp_array().await?;
-
         let resp = self
             .signaling
             .select_punch_listener(
@@ -372,6 +475,30 @@ where
             }
         }
 
+        if remote_mapped_addr.is_ipv4()
+            && my_nat_info.is_hard_sym()
+            && self.punch_predictably.load(Ordering::Relaxed)
+        {
+            match timeout(
+                PORT_PREDICTION_TIMEOUT,
+                self.punch_predicted_ports(dst_peer_id, remote_mapped_addr),
+            )
+            .await
+            {
+                Ok(Ok(Some(socket))) => {
+                    tracing::info!(
+                        ?dst_peer_id,
+                        ?remote_mapped_addr,
+                        "sampled hard symmetric UDP punch connected"
+                    );
+                    return Ok(Some(socket));
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => tracing::debug!(?error, "sampled UDP punch unavailable"),
+                Err(_) => tracing::debug!("sampled UDP punch timed out"),
+            }
+        }
+        let udp_array = self.prepare_udp_array().await?;
         let stun_info = self.stun.get_stun_info();
         let public_ips: Vec<Ipv4Addr> = stun_info
             .public_ip
@@ -636,6 +763,13 @@ mod tests {
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
             self.sent.lock().unwrap().push((data.to_vec(), addr));
+            if crate::socket::udp::is_stun_packet(data) {
+                let reply =
+                    crate::connectivity::stun::build_stun_response(self.local_addr, data).unwrap();
+                self.incoming.lock().unwrap().push_back((reply.bytes, addr));
+                self.incoming_notify.notify_one();
+                return Ok(data.len());
+            }
             if crate::packet::hole_punch_packet_tid(data, HOLE_PUNCH_PACKET_BODY_LEN).is_some()
                 && self.required_punch_packets.load(Ordering::Relaxed) != 0
             {
@@ -760,10 +894,15 @@ mod tests {
     #[derive(Default)]
     struct MockStunInfoProvider {
         port_mapping_count: AtomicUsize,
+        prediction_server: Option<SocketAddr>,
     }
 
     #[async_trait]
     impl StunInfoProvider for MockStunInfoProvider {
+        fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
+            self.prediction_server.into_iter().collect()
+        }
+
         fn get_stun_info(&self) -> StunInfo {
             StunInfo {
                 public_ip: vec!["127.0.0.1".to_string()],
@@ -864,6 +1003,9 @@ mod tests {
         listener_requests: tokio::sync::Mutex<Vec<SelectPunchListener>>,
         confirm_transaction_id: bool,
         easy_requests: tokio::sync::Mutex<Vec<SendPunchPacketEasySym>>,
+        rejected_base_port: Option<u32>,
+        stalled_ports: Vec<u32>,
+        busy_once: bool,
         hard_requests: tokio::sync::Mutex<Vec<SendPunchPacketHardSym>>,
         both_requests: tokio::sync::Mutex<Vec<SendPunchPacketBothEasySym>>,
         both_response: super::super::SendPunchPacketBothEasySymResponse,
@@ -965,6 +1107,9 @@ mod tests {
                 listener_requests: tokio::sync::Mutex::new(Vec::new()),
                 confirm_transaction_id: true,
                 easy_requests: tokio::sync::Mutex::new(Vec::new()),
+                rejected_base_port: None,
+                stalled_ports: Vec::new(),
+                busy_once: false,
                 hard_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_response: super::super::SendPunchPacketBothEasySymResponse {
@@ -1015,7 +1160,14 @@ mod tests {
             _dst_peer_id: PeerId,
             request: SendPunchPacketHardSym,
         ) -> Result<super::super::SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
-            self.hard_requests.lock().await.push(request);
+            let mut requests = self.hard_requests.lock().await;
+            requests.push(request);
+            if self.busy_once && requests.len() == 1 {
+                return Err(UdpHolePunchSignalError::RemoteRejected(format!(
+                    "{}\n\nStack backtrace:\n   0: example",
+                    super::super::runtime::SYM_PUNCH_BUSY
+                )));
+            }
             Ok(super::super::SendPunchPacketHardSymResponse {
                 next_port_index: self.next_port_index,
             })
@@ -1026,7 +1178,15 @@ mod tests {
             _dst_peer_id: PeerId,
             request: SendPunchPacketEasySym,
         ) -> Result<(), UdpHolePunchSignalError> {
+            let rejected = Some(request.base_port_num) == self.rejected_base_port;
+            let stalled = self.stalled_ports.contains(&request.base_port_num);
             self.easy_requests.lock().await.push(request);
+            if stalled {
+                return std::future::pending().await;
+            }
+            if rejected {
+                return Err(UdpHolePunchSignalError::RemoteRejected("busy".into()));
+            }
             Ok(())
         }
 
@@ -1039,6 +1199,66 @@ mod tests {
             self.both_requests.lock().await.push(request);
             Ok(self.both_response.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn predicted_windows_probe_locally_and_reach_later_ports_after_stalls() {
+        let mut runtime = MockRuntime::new();
+        runtime.required_punch_packets = 1;
+        runtime.drop_syn_packets = 1;
+        let runtime = Arc::new(runtime);
+        let mut signaling = RecordingSignaling::new(0);
+        signaling.rejected_base_port = Some(20000);
+        signaling.stalled_ports = vec![10000, 30000];
+        let signaling = Arc::new(signaling);
+        let client = UdpSymToConePunchClient::new(
+            runtime.clone(),
+            signaling.clone(),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let array = UdpSocketArray::new_with_context(1, runtime.clone(), runtime.socket_context());
+        array.start().await.unwrap();
+        let remote = SocketAddr::from(([127, 0, 0, 1], 30000));
+        let windows = [10000, 20000, 30000, 40000]
+            .into_iter()
+            .map(|base| (Ipv4Addr::new(192, 0, 2, 1), base, 16))
+            .collect();
+
+        let result = timeout(
+            PORT_PREDICTION_TIMEOUT,
+            client.punch_port_windows(2, &array, remote, windows),
+        )
+        .await
+        .expect("slow windows must leave time for local probes")
+        .unwrap();
+
+        assert!(result.is_some());
+        let requests = signaling.easy_requests.lock().await;
+        assert_eq!(requests[0].base_port_num, 10000);
+        assert_eq!(requests[1].base_port_num, 20000);
+        assert_eq!(requests[3].base_port_num, 40000);
+    }
+
+    #[tokio::test]
+    async fn random_punch_retries_busy_peer_with_same_cursor() {
+        let mut signaling = RecordingSignaling::new(42);
+        signaling.busy_once = true;
+        let signaling = Arc::new(signaling);
+        let cursor =
+            UdpSymToConePunchClient::<MockRuntime, _>::remote_send_hole_punch_packet_random(
+                signaling.clone(),
+                2,
+                SocketAddr::from(([127, 0, 0, 1], 30000)),
+                vec![Ipv4Addr::LOCALHOST],
+                7,
+                1,
+                19,
+            )
+            .await;
+        assert_eq!(cursor, Some(42));
+        let requests = signaling.hard_requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
     }
 
     #[tokio::test]
@@ -1085,6 +1305,37 @@ mod tests {
             runtime.bind_count.load(Ordering::Relaxed),
             UDP_ARRAY_SIZE_FOR_HARD_SYM
         );
+    }
+
+    #[tokio::test]
+    async fn hard_sym_falls_back_to_random_after_sampled_window_misses() {
+        let signaling = Arc::new(RecordingSignaling::new(42));
+        let stun = MockStunInfoProvider {
+            prediction_server: Some(SocketAddr::from(([192, 0, 2, 1], 3478))),
+            ..Default::default()
+        };
+        let client = UdpSymToConePunchClient::new(
+            Arc::new(MockRuntime::new()),
+            signaling.clone(),
+            Arc::new(stun),
+        );
+        client.set_try_direct_connect(false);
+        let mut cursor = 19;
+        let result = client
+            .do_hole_punching(2, 1, &mut cursor, NatType::Symmetric.into())
+            .await
+            .unwrap();
+
+        assert!(result.is_none());
+        let windows = signaling.easy_requests.lock().await;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0], windows[1]);
+        assert_eq!(windows[0].base_port_num, 10007);
+        assert_eq!(windows[0].public_ips, [Ipv4Addr::LOCALHOST]);
+        let random = signaling.hard_requests.lock().await;
+        assert_eq!(random.len(), 1);
+        assert_eq!(random[0].port_index, 19);
+        assert_eq!(cursor, 42);
     }
 
     #[tokio::test]
