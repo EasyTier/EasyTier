@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use hickory_proto::rr;
 use hickory_proto::rr::{LowerName, RecordType};
+#[cfg(target_os = "linux")]
+use hickory_resolver::config::NameServerConfigGroup;
 use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::system_conf::read_system_conf;
@@ -25,6 +27,106 @@ use tokio::sync::RwLockReadGuard;
 use crate::common::dns::get_default_resolver_config;
 
 use super::config::{GeneralConfig, Record, RunConfig};
+
+#[cfg(target_os = "linux")]
+struct ResolvConfForwarder {
+    upstreams: Vec<ForwardAuthority<TokioConnectionProvider>>,
+    rotation: Option<std::sync::atomic::AtomicUsize>,
+    lookup_budget: Option<Duration>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl Authority for ResolvConfForwarder {
+    type Lookup = hickory_server::store::forwarder::ForwardLookup;
+
+    fn zone_type(&self) -> ZoneType {
+        ZoneType::External
+    }
+
+    fn is_axfr_allowed(&self) -> bool {
+        false
+    }
+
+    async fn update(&self, request: &MessageRequest) -> UpdateResult<bool> {
+        self.upstreams[0].update(request).await
+    }
+
+    fn origin(&self) -> &LowerName {
+        self.upstreams[0].origin()
+    }
+
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        use hickory_proto::{ProtoError, ProtoErrorKind, op::ResponseCode};
+        use hickory_server::authority::LookupError;
+
+        let start = self.rotation.as_ref().map_or(0, |rotation| {
+            rotation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.upstreams.len()
+        });
+        for upstream in self
+            .upstreams
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(self.upstreams.len())
+        {
+            let lookup = upstream.lookup(name, record_type, options);
+            let result = if let Some(budget) = self.lookup_budget {
+                match tokio::time::timeout(budget, lookup).await {
+                    Ok(result) => result,
+                    Err(_) => continue,
+                }
+            } else {
+                lookup.await
+            };
+            if let LookupControlFlow::Continue(Err(LookupError::ResolveError(error))) = &result
+                && !matches!(
+                    error.proto().map(ProtoError::kind),
+                    Some(
+                        ProtoErrorKind::NoRecordsFound {
+                            response_code: ResponseCode::NXDomain,
+                            ..
+                        } | ProtoErrorKind::NoRecordsFound {
+                            response_code: ResponseCode::NoError,
+                            ns: None,
+                            ..
+                        } | ProtoErrorKind::NoRecordsFound {
+                            response_code: ResponseCode::NoError,
+                            soa: Some(_),
+                            ..
+                        }
+                    )
+                )
+            {
+                continue;
+            }
+            return result;
+        }
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    }
+
+    async fn search(
+        &self,
+        request: RequestInfo<'_>,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        self.lookup(request.query.name(), request.query.query_type(), options)
+            .await
+    }
+
+    async fn get_nsec_records(
+        &self,
+        name: &LowerName,
+        options: LookupOptions,
+    ) -> LookupControlFlow<Self::Lookup> {
+        self.upstreams[0].get_nsec_records(name, options).await
+    }
+}
 
 pub struct Server {
     server: ServerFuture<CatalogRequestHandler>,
@@ -252,9 +354,9 @@ impl Server {
                     .name_servers()
                     .iter()
                     .filter(|&x| {
-                        !config
-                            .excluded_forward_nameservers()
-                            .contains(&x.socket_addr.ip())
+                        !config.excluded_forward_nameservers().iter().any(|address| {
+                            address.to_canonical() == x.socket_addr.ip().to_canonical()
+                        })
                     })
                     .cloned()
                     .collect::<Vec<_>>()
@@ -366,29 +468,59 @@ impl Server {
         excluded: std::net::IpAddr,
     ) -> Result<()> {
         let (config, options) = hickory_resolver::system_conf::parse_resolv_conf(text)?;
-        let name_servers: Vec<_> = config
+        let upstreams = config
             .name_servers()
             .iter()
-            .filter(|server| server.socket_addr.ip() != excluded)
-            .cloned()
-            .collect();
+            .filter(|server| server.protocol == hickory_proto::xfer::Protocol::Udp)
+            .map(|server| server.socket_addr.ip().to_canonical())
+            .filter(|address| *address != excluded.to_canonical())
+            .map(|address| NameServerConfigGroup::from_ips_clear(&[address], 53, false));
+        self.set_ordered_forwarder(
+            upstreams,
+            options,
+            super::system_config::resolv_conf::has_option(text, "rotate"),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn set_ordered_forwarder(
+        &self,
+        upstreams: impl IntoIterator<Item = NameServerConfigGroup>,
+        options: ResolverOpts,
+        rotate: bool,
+    ) -> Result<()> {
+        let upstreams = upstreams
+            .into_iter()
+            .map(|name_servers| {
+                ForwardAuthority::builder_with_config(
+                    ForwardConfig {
+                        name_servers,
+                        options: Some(options.clone()),
+                    },
+                    TokioConnectionProvider::default(),
+                )
+                .build()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
-            !name_servers.is_empty(),
+            !upstreams.is_empty(),
             "No original DNS upstream remains after excluding Magic DNS"
         );
-        let authority = ForwardAuthority::builder_with_config(
-            ForwardConfig {
-                name_servers: name_servers.into(),
-                options: Some(options),
-            },
-            TokioConnectionProvider::default(),
-        )
-        .build()
-        .map_err(anyhow::Error::msg)?;
+        let authority = ResolvConfForwarder {
+            lookup_budget: super::system_config::resolv_conf::forwarding_timeouts(
+                options.timeout,
+                upstreams.len(),
+            )
+            .map(|(upstream_timeout, _)| upstream_timeout),
+            upstreams,
+            rotation: rotate.then(std::sync::atomic::AtomicUsize::default),
+        };
         self.catalog
             .write()
             .await
-            .upsert(".".parse()?, vec![Arc::new(authority)]);
+            .upsert(authority.origin().clone(), vec![Arc::new(authority)]);
         Ok(())
     }
 
@@ -549,6 +681,181 @@ pub(super) mod tests {
             .await
             .upsert(".".parse()?, vec![Arc::new(forwarder)]);
         Ok(server)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resolv_conf_forwarding_preserves_order_and_rotates_only_when_requested() -> Result<()>
+    {
+        use hickory_proto::{
+            op::{Message, MessageType, ResponseCode},
+            rr::{
+                RData, Record,
+                rdata::{A, NS, SOA},
+            },
+            xfer::Protocol,
+        };
+        use hickory_resolver::config::NameServerConfig;
+
+        async fn receive(socket: &UdpSocket) -> Result<(Message, SocketAddr)> {
+            let mut packet = [0; 4096];
+            let (length, source) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut packet))
+                    .await??;
+            Ok((Message::from_vec(&packet[..length])?, source))
+        }
+
+        async fn answer(
+            socket: &UdpSocket,
+            mut message: Message,
+            source: SocketAddr,
+            code: ResponseCode,
+            records: Vec<RData>,
+        ) -> Result<()> {
+            message
+                .set_message_type(MessageType::Response)
+                .set_response_code(code);
+            for data in records {
+                let record = Record::from_rdata(message.queries()[0].name().clone(), 60, data);
+                if matches!(
+                    record.record_type(),
+                    rr::RecordType::NS | rr::RecordType::SOA
+                ) {
+                    message.add_name_server(record);
+                } else {
+                    message.add_answer(record);
+                }
+            }
+            socket.send_to(&message.to_vec()?, source).await?;
+            Ok(())
+        }
+
+        for rotate in [false, true] {
+            let sockets = [
+                UdpSocket::bind("127.0.0.1:0").await?,
+                UdpSocket::bind("127.0.0.1:0").await?,
+            ];
+            let upstreams = sockets
+                .iter()
+                .map(|socket| {
+                    Ok(NameServerConfigGroup::from(vec![NameServerConfig::new(
+                        socket.local_addr()?,
+                        Protocol::Udp,
+                    )]))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut server = Server::new(
+                RunConfigBuilder::default()
+                    .general(
+                        GeneralConfigBuilder::default()
+                            .listen_udp("127.0.0.1:0")
+                            .build()?,
+                    )
+                    .defer_system_forwarder(true)
+                    .build()?,
+            );
+            let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(
+                "nameserver 192.0.2.53\noptions timeout:2 attempts:1\n",
+            )?;
+            server
+                .set_ordered_forwarder(upstreams, options, rotate)
+                .await?;
+            server.run().await?;
+            let client_socket = UdpSocket::bind("127.0.0.1:0").await?;
+            let address = RData::A(A::new(192, 0, 2, 8));
+            let referral = RData::NS(NS("ns.internal.test.".parse()?));
+            let soa = RData::SOA(SOA::new(
+                "ns.internal.test.".parse()?,
+                "hostmaster.internal.test.".parse()?,
+                1,
+                60,
+                60,
+                60,
+                60,
+            ));
+            let positive = Some((ResponseCode::NoError, vec![address]));
+            let servfail = Some((ResponseCode::ServFail, vec![]));
+            for (index, (primary_reply, fallback_reply, expected_code, answer_count)) in [
+                (positive.clone(), None, ResponseCode::NoError, 1),
+                (
+                    Some((ResponseCode::NXDomain, vec![])),
+                    None,
+                    ResponseCode::NXDomain,
+                    0,
+                ),
+                (
+                    Some((ResponseCode::NoError, vec![])),
+                    None,
+                    ResponseCode::NoError,
+                    0,
+                ),
+                (
+                    Some((ResponseCode::NoError, vec![referral.clone(), soa])),
+                    None,
+                    ResponseCode::NoError,
+                    0,
+                ),
+                (
+                    Some((ResponseCode::NoError, vec![referral])),
+                    positive.clone(),
+                    ResponseCode::NoError,
+                    1,
+                ),
+                (servfail.clone(), positive.clone(), ResponseCode::NoError, 1),
+                (None, positive, ResponseCode::NoError, 1),
+                (
+                    servfail,
+                    Some((ResponseCode::Refused, vec![])),
+                    ResponseCode::ServFail,
+                    0,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let primary_index = if rotate { index % sockets.len() } else { 0 };
+                let primary = &sockets[primary_index];
+                let fallback = &sockets[1 - primary_index];
+                let mut request = Message::new();
+                request
+                    .set_recursion_desired(true)
+                    .add_query(hickory_proto::op::Query::query(
+                        format!("query-{index}.internal.test.").parse()?,
+                        rr::RecordType::A,
+                    ));
+                client_socket
+                    .send_to(&request.to_vec()?, server.udp_local_addr().unwrap())
+                    .await?;
+                let (message, source) = receive(primary).await?;
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(20),
+                        fallback.recv_from(&mut [0; 4096]),
+                    )
+                    .await
+                    .is_err()
+                );
+                if index == 0 {
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+                if let Some((code, data)) = primary_reply {
+                    answer(primary, message, source, code, data).await?;
+                }
+                if let Some((code, data)) = fallback_reply {
+                    let (message, source) = receive(fallback).await?;
+                    answer(fallback, message, source, code, data).await?;
+                }
+                let (response, _) = receive(&client_socket).await?;
+                assert_eq!(response.response_code(), expected_code);
+                assert_eq!(response.answers().len(), answer_count);
+                assert_eq!(
+                    fallback.try_recv_from(&mut [0; 4096]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            server.shutdown().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -70,11 +70,30 @@ pub(super) struct MagicDnsServerInstanceData {
     #[cfg(target_os = "linux")]
     forwarder_resolv_conf: Mutex<Option<String>>,
     system_dns_ready: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    system_dns_relinquished: Mutex<Option<super::system_config::resolv_conf::ResolverReplaced>>,
     closing: std::sync::atomic::AtomicBool,
     system_config: Option<Arc<dyn SystemConfig>>,
 }
 
 impl MagicDnsServerInstanceData {
+    fn relinquish_system_dns(&self, error: &io::Error) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(replacement) = error.get_ref().and_then(|cause| {
+            cause.downcast_ref::<super::system_config::resolv_conf::ResolverReplaced>()
+        }) {
+            *self.system_dns_relinquished.lock().unwrap() = Some(*replacement);
+            self.system_dns_ready
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.system_dns_domains.lock().unwrap().clear();
+            log::warn!(category: "DNS", "resolv.conf was replaced outside EasyTier; automatic system DNS is disabled until restart");
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = error;
+        false
+    }
+
     async fn prepare_system_dns(&self) -> anyhow::Result<()> {
         let Some(configer) = &self.system_config else {
             return Ok(());
@@ -158,6 +177,25 @@ impl MagicDnsServerInstanceData {
         let domains = self.system_domains(&snapshot);
         let domains_changed = domains != *self.system_dns_domains.lock().unwrap();
         let mut system_result = Ok(());
+        let (apply, original_result) = if let Some(configer) = &self.system_config
+            && domains_changed
+            && self
+                .system_dns_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            && configer.needs_resolv_conf_recovery()
+        {
+            let reader = configer.clone();
+            let (guard, original) =
+                tokio::task::spawn_blocking(move || (apply, reader.original_resolv_conf())).await?;
+            let result = match original {
+                Ok(original) => self.refresh_forwarder(original).await,
+                Err(error) if self.relinquish_system_dns(&error) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+            (guard, result)
+        } else {
+            (apply, Ok(()))
+        };
         // Transfer the application guard into blocking work. Cancellation of
         // the RPC cannot release it while a system write is still running.
         let _apply = if let Some(configer) = &self.system_config
@@ -189,32 +227,21 @@ impl MagicDnsServerInstanceData {
                 search_domains: vec![domains[0].clone()],
                 match_domains: domains.clone(),
             };
-            let (guard, result) = if configer.needs_resolv_conf_recovery() {
-                let reader = configer.clone();
-                let (guard, original) =
-                    tokio::task::spawn_blocking(move || (apply, reader.original_resolv_conf()))
-                        .await?;
-                let result = match original {
-                    Ok(original) => self.refresh_forwarder(original).await,
-                    Err(error) => Err(error.into()),
-                };
-                (guard, result)
-            } else {
-                (apply, Ok(()))
-            };
             let (guard, result) = tokio::task::spawn_blocking(move || {
                 // A failed platform write can be partial. Only skip a later
                 // write when these domains were successfully configured.
                 system_dns_domains.lock().unwrap().clear();
-                let result =
-                    result.and_then(|()| configer.set_dns(&cfg).map_err(anyhow::Error::from));
-                if result.is_ok() {
+                let result = original_result.map(|()| configer.set_dns(&cfg));
+                if matches!(result, Ok(Ok(()))) {
                     *system_dns_domains.lock().unwrap() = domains;
                 }
-                (guard, result)
+                (apply, result)
             })
             .await?;
-            system_result = result;
+            system_result = result.and_then(|result| match result {
+                Err(error) if self.relinquish_system_dns(&error) => Ok(()),
+                result => result.map_err(Into::into),
+            });
             if let Err(error) = &system_result
                 && !withdrawing
             {
@@ -226,7 +253,15 @@ impl MagicDnsServerInstanceData {
         } else {
             apply
         };
-        if system_result.is_err() {
+        let keep_guards = system_result.is_err();
+        #[cfg(target_os = "linux")]
+        let keep_guards = keep_guards
+            || self
+                .system_dns_relinquished
+                .lock()
+                .unwrap()
+                .is_some_and(|replacement| replacement.may_use_local_dns);
+        if keep_guards {
             // Disconnected publishers must still lose their records. If the OS
             // may retain a withdrawn domain, leave an empty authority unless a
             // remaining zone (or guard) already covers it.
@@ -237,7 +272,7 @@ impl MagicDnsServerInstanceData {
                 .filter(|origin| {
                     !zones
                         .iter()
-                        .chain(guards.iter())
+                        .chain(guards.difference(&removals))
                         .any(|zone| zone.zone_of(origin))
                 })
                 .cloned()
@@ -253,7 +288,7 @@ impl MagicDnsServerInstanceData {
             removals.extend(self.system_dns_guards.lock().unwrap().iter().cloned());
         }
         self.dns_server.replace_zones(authorities, removals).await;
-        if system_result.is_ok() {
+        if !keep_guards {
             self.system_dns_guards.lock().unwrap().clear();
         }
         self.route_store.commit(snapshot);
@@ -628,6 +663,8 @@ impl MagicDnsServerInstance {
             #[cfg(target_os = "linux")]
             forwarder_resolv_conf: Mutex::new(None),
             system_dns_ready: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            system_dns_relinquished: Mutex::new(None),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config,
         });
@@ -768,6 +805,10 @@ impl MagicDnsServerInstance {
         let Some(configer) = &self.data.system_config else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if self.data.system_dns_relinquished.lock().unwrap().is_some() {
+            return;
+        }
         if !self
             .data
             .system_dns_ready
@@ -787,6 +828,16 @@ impl MagicDnsServerInstance {
         .await;
         let (apply, original) = match refreshed {
             Ok((apply, Ok(original))) => (apply, original),
+            Ok((apply, Err(error))) if self.data.relinquish_system_dns(&error) => {
+                if let Err(error) = self
+                    .data
+                    .apply_snapshot(self.data.route_store.snapshot(), apply, false)
+                    .await
+                {
+                    log::error!(category: "DNS", ?error, "Failed to restore accepted DNS records");
+                }
+                return;
+            }
             Ok((_, Err(error))) => {
                 self.data.system_dns_domains.lock().unwrap().clear();
                 log::warn!(
@@ -954,6 +1005,8 @@ mod tests {
             system_dns_guards: Mutex::new(BTreeSet::new()),
             system_dns_ready: std::sync::atomic::AtomicBool::new(true),
             #[cfg(target_os = "linux")]
+            system_dns_relinquished: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             forwarder_resolv_conf: Mutex::new(None),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config: None,
@@ -1045,6 +1098,92 @@ mod tests {
             fail_prepare: AtomicBool,
             fail_write: AtomicBool,
             fail_close: AtomicBool,
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn external_resolver_replacement_allows_live_publication() {
+            use super::super::super::system_config::resolv_conf::ResolvConfConfigurator;
+
+            for (poll_first, symlink) in [(false, false), (true, false), (false, true)] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("resolv.conf");
+                std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
+                let (core, _packets) = build_test_core(get_mock_global_ctx()).await;
+                let mut data = data_with(None).await;
+                data.system_config = Some(Arc::new(ResolvConfConfigurator::new(path.clone())));
+                data.system_dns_ready.store(false, Ordering::SeqCst);
+                let data = Arc::new(data);
+                let address = rpc_address();
+                let server = MagicDnsServerInstance::start(
+                    StandAloneServer::new(runtime_rpc_listener(address)),
+                    data.clone(),
+                    core.packet_plane(),
+                    "100.100.100.0/24".parse().unwrap(),
+                    async { Ok(()) },
+                )
+                .await
+                .unwrap();
+                server.enable_system_dns().await;
+                assert!(data.system_dns_ready.load(Ordering::SeqCst));
+                let mut client = runtime_rpc_client(format!("tcp://{address}").parse().unwrap());
+                let rpc = client
+                    .scoped_client::<MagicDnsServerRpcClientFactory<BaseController>>(String::new())
+                    .await
+                    .unwrap();
+                rpc.handshake(BaseController::default(), HandshakeRequest::default())
+                    .await
+                    .unwrap();
+                let dns = config(&[(
+                    "new.test",
+                    &[record("svc", DnsRecordType::A, "10.0.0.8", None)],
+                )]);
+
+                std::fs::write(&path, [0xff]).unwrap();
+                assert!(
+                    rpc.update_dns_record(BaseController::default(), contribution(2, dns.clone()))
+                        .await
+                        .is_err()
+                );
+                assert!(data.system_dns_ready.load(Ordering::SeqCst));
+                assert!(a(&data, "svc.new.test.").await.is_empty());
+
+                let replacement = directory.path().join("replacement");
+                let external = "nameserver 192.0.2.54\nsearch external.test\n";
+                let target = directory.path().join("upstream.conf");
+                if symlink {
+                    std::fs::write(&target, external).unwrap();
+                    std::os::unix::fs::symlink(&target, &replacement).unwrap();
+                } else {
+                    std::fs::write(&replacement, external).unwrap();
+                }
+                std::fs::rename(&replacement, &path).unwrap();
+                if poll_first {
+                    server.refresh_system_dns().await;
+                }
+                rpc.update_dns_record(BaseController::default(), contribution(2, dns))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    data.system_dns_relinquished
+                        .lock()
+                        .unwrap()
+                        .unwrap()
+                        .may_use_local_dns,
+                    symlink
+                );
+                assert_eq!(
+                    a(&data, "svc.new.test.").await,
+                    vec![Ipv4Addr::new(10, 0, 0, 8)]
+                );
+                server.refresh_system_dns().await;
+                server.clean_env().await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                if symlink {
+                    assert_eq!(std::fs::read_link(&path).unwrap(), target);
+                }
+                core.stop().await;
+            }
         }
 
         impl SystemConfig for StartupSystemConfig {

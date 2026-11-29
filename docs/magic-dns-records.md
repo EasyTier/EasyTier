@@ -199,3 +199,16 @@ behavior there; empty former node zones remain authoritative as before.
 This does not change Magic DNS activation, the fixed DNS address or TUN
 requirements. Systems without automatic DNS setup must continue to configure
 their resolver manually.
+
+On Linux, direct takeover of an unmanaged `/etc/resolv.conf` tries the
+original nameservers in order, one at a time. A successful answer, NXDOMAIN,
+or NODATA ends the lookup. `options rotate` rotates the starting nameserver.
+With multiple upstreams, EasyTier sets the managed resolver's timeout to cover
+serial failover, within glibc's 30-second limit. At that limit each upstream's
+wait may be shorter than the original timeout.
+`options no-reload` disables direct takeover because applications may continue
+to use the listener address cached before an update or shutdown. The
+forwarder does not preserve the upstream AD bit for `options trust-ad`.
+
+When EasyTier detects that another service has replaced its resolver file,
+it stops updating system DNS and continues publishing Magic DNS records.
