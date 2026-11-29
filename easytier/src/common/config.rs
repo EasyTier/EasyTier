@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use strum::VariantArray as _;
-#[cfg(feature = "management")]
-use tokio::io::AsyncReadExt as _;
 
 use easytier_core::config::MappedListenerPolicy;
 #[cfg(feature = "management")]
@@ -93,19 +91,26 @@ pub async fn load_config_from_file(
     config_dir: Option<&PathBuf>,
     disable_env_parsing: bool,
 ) -> Result<(TomlConfigLoader, ConfigFileControl), anyhow::Error> {
+    // Stdin and named pipes can block past shutdown. The CLI runtime must not
+    // wait for those reads after startup is cancelled.
+    let (send, input) = tokio::sync::oneshot::channel();
+    let path = config_file.clone();
+    std::thread::Builder::new().spawn(move || {
+        let result = if path.as_os_str() == "-" {
+            std::io::read_to_string(std::io::stdin().lock())
+                .context("failed to read config from stdin")
+        } else {
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read config file: {}", path.display()))
+        };
+        let _ = send.send(result);
+    })?;
+    let config_str = input.await??;
     if config_file.as_os_str() == "-" {
-        let mut stdin = String::new();
-        tokio::io::stdin()
-            .read_to_string(&mut stdin)
-            .await
-            .context("failed to read config from stdin")?;
-        let config = load_toml_config_from_str_with_source("stdin", &stdin)?;
+        let config = load_toml_config_from_str_with_source("stdin", &config_str)?;
         return Ok((config, ConfigFileControl::STATIC_CONFIG));
     }
 
-    let config_str = tokio::fs::read_to_string(config_file)
-        .await
-        .with_context(|| format!("failed to read config file: {}", config_file.display()))?;
     let (expanded_config_str, uses_env_vars) = if disable_env_parsing {
         (config_str, false)
     } else {
