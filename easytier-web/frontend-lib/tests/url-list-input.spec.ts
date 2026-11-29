@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { AutoComplete, Button, Dialog, InputNumber, InputText } from 'primevue'
 import PrimeVue from 'primevue/config'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref } from 'vue'
 import { createI18n } from 'vue-i18n'
 import UrlInput from '../src/components/UrlInput.vue'
@@ -64,6 +64,25 @@ describe('UrlListInput defaults with the real URL editor', () => {
     await nextTick()
     expect(urls.value).toEqual(['ws://127.0.0.1:0/tunnel'])
     wrapper.unmount()
+  })
+
+  it.each([[0, 11013], [12000, 12000]])('selects FakeTCP after typing with port %i', async (port, expected) => {
+    const { wrapper, urls } = mountUrls({ tcp: 0, faketcp: 11013 }, {
+      portlessProtos: [], initialUrls: [`tcp://0.0.0.0:${port}`],
+    })
+    try {
+      const input = wrapper.getComponent(AutoComplete).get('input')
+      await input.trigger('focus')
+      await input.setValue('f')
+      const option = await vi.waitUntil(() =>
+        document.querySelector<HTMLElement>('[role="option"][aria-label="faketcp"]'),
+      )
+      option.click()
+      await nextTick()
+      expect(urls.value).toEqual([`faketcp://0.0.0.0:${expected}`])
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('preserves dynamic ports when confirming the compact editor dialog', async () => {
