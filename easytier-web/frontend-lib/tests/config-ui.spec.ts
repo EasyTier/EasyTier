@@ -434,7 +434,7 @@ describe('Config.vue network config projection', () => {
 
     const listener = input(wrapper, 'input[data-add-label="add_listener_url"]')
     expect(JSON.parse(listener.dataset.protos!)).toEqual({
-      tcp: 0, udp: 0, wg: 0, ws: 0, wss: 0, quic: 0, faketcp: 0,
+      tcp: 0, udp: 0, wg: 0, ws: 0, wss: 0, quic: 0, faketcp: 11013,
     })
     expect(JSON.parse(listener.dataset.portlessProtos!)).toEqual([])
     for (const selector of ['#initial_nodes', 'input[data-add-label="add_mapped_listener"]']) {
