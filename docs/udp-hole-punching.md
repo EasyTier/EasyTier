@@ -28,12 +28,12 @@ with random hole punching.
    ports 3001 through 3016 on that IP. An empty list means no range was found. The
    `sampled hard symmetric UDP punch connected` log confirms a prediction hit.
 
-The [TOML example](#stun-configuration-example) keeps the default TCP and IPv6
-STUN settings and adds one UDP server. Replace `stun.example.net:3478` with the
-UDP STUN server for your uplink.
-Set all three lists at the top level. With a custom `stun_servers` list,
-omitting `tcp_stun_servers` makes TCP reuse that list, and omitting
-`stun_servers_v6` disables IPv6 STUN.
+In the [TOML example](#stun-configuration-example), replace `stun.example.net:3478`
+with the UDP STUN server for your uplink. Set all three lists at the top level.
+With a custom `stun_servers` list, IPv4 TCP reuses that list if you omit
+`tcp_stun_servers`, and the IPv6 UDP list is empty if you omit `stun_servers_v6`.
+The example keeps the default IPv4 TCP and IPv6 UDP servers. EasyTier leaves
+the IPv6 TCP list empty with this configuration.
 
 ## 多出口网络的 UDP 打洞
 
@@ -56,8 +56,9 @@ omitting `tcp_stun_servers` makes TCP reuse that list, and omitting
    `sampled hard symmetric UDP punch connected` 表示预测打洞成功。
 
 将下方示例放在 TOML 顶层，把 `stun.example.net:3478` 换成选好的服务器。
-自定义 `stun_servers` 后，省略 `tcp_stun_servers` 会让 TCP 沿用这份列表，
-省略 `stun_servers_v6` 会关闭 IPv6 STUN。示例显式保留了 TCP 和 IPv6 的默认列表。
+自定义 `stun_servers` 后，如果省略 `tcp_stun_servers`，IPv4 TCP 会沿用这份列表；
+如果省略 `stun_servers_v6`，IPv6 UDP 列表就会为空。
+示例保留了 IPv4 TCP 和 IPv6 UDP 的默认服务器。在这份配置下，IPv6 TCP 列表为空。
 
 ## STUN configuration example
 
@@ -70,6 +71,7 @@ stun_servers = [
     "stun.hitv.com",
 ]
 tcp_stun_servers = [
+    "txt:stun-tcp.easytier.cn",
     "stun.hot-chilli.net",
     "stun.fitauto.ru",
     "fwa.lifesizecloud.com",
