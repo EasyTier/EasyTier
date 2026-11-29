@@ -172,8 +172,9 @@ const onProtoChange = (newProto: string) => {
     const oldProto = internalValue.value.proto
     const oldDefault = props.protos[oldProto]
     const newDefault = props.protos[newProto]
+    const port = internalValue.value.port
 
-    if (oldDefault !== undefined && internalValue.value.port === oldDefault && newDefault !== undefined) {
+    if (newDefault !== undefined && (port === 0 || port === oldDefault)) {
         internalValue.value.port = newDefault
     }
     internalValue.value.proto = newProto
