@@ -405,6 +405,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_cancels_initial_fetch_with_a_local_instance() {
+        crate::utils::init_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cli = refresh_cli(&listener);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("local.toml");
+        std::fs::write(&config, FIRST).unwrap();
+        cli.config_file = Some(vec![config]);
+        let manager = Arc::new(crate::instance::factory::native_instance_manager());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let run = run_with_manager(cli, manager.clone(), Some(stop.clone()));
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _unanswered_request = tokio::select! {
+                result = &mut run => panic!("unexpected exit: {result:?}"),
+                socket = request(&listener) => socket,
+            };
+            let local = manager.instances().pop().unwrap();
+            stop.notify_one();
+            run.await.unwrap();
+            manager.retain_network_instances(&[]).await.unwrap();
+            assert_eq!(
+                local.state(),
+                easytier_core::instance::CoreInstanceState::Stopped
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_during_refresh_waits_for_removed_instance() {
         use std::{future::Future, task::Poll};
         crate::utils::init_crypto_provider();

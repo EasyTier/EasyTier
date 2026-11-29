@@ -1322,6 +1322,27 @@ async fn run_with_manager(
 ) -> anyhow::Result<()> {
     let explicit_config_file_count = cli.explicit_config_file_count();
     let dir_files = cli.config_dir_files()?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let sigterm = sigterm.recv();
+    #[cfg(not(unix))]
+    let sigterm = std::future::pending::<()>();
+    let stop = async {
+        let service_stop = async {
+            if let Some(notify) = stop_notify {
+                notify.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => log::info!("ctrl-c received, exiting..."),
+            _ = sigterm => log::warn!("terminate signal received, exiting..."),
+            _ = service_stop => log::info!("service stop received, exiting..."),
+        }
+    };
+    tokio::pin!(stop);
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
@@ -1387,12 +1408,11 @@ async fn run_with_manager(
         }
     };
     for (config_file, source) in config_files {
-        let (cfg, mut control) = load_config_from_file(
-            &config_file,
-            cli.config_dir.as_ref(),
-            cli.disable_env_parsing,
-        )
-        .await?;
+        let (cfg, mut control) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            config = load_config_from_file(&config_file, cli.config_dir.as_ref(), cli.disable_env_parsing) => config?,
+        };
 
         if cli.network_options.can_merge(
             &cfg,
@@ -1426,19 +1446,25 @@ async fn run_with_manager(
     let mut remote = None;
     if let Some(url) = cli.config_url {
         let source = RemoteConfig::new(url)?;
-        let (document, overrides) = source
-            .load_initial(
+        let (document, overrides) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            config = source.load_initial(
                 &cli.network_options,
                 explicit_config_file_count,
                 config_dir_file_count,
-            )
-            .await?;
+            ) => config?,
+        };
         if overrides.is_some() {
             crate_cli_network = false;
         }
         let (_, started) = manager
             .spawn_network_instance(document.cfg.clone(), ConfigFileControl::STATIC_CONFIG)?;
-        started.await??;
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = started => result??,
+        }
         if let Some(interval) = cli.config_refresh_interval {
             remote = Some(source.watch(&manager, interval, document, overrides, &shutdown));
         }
@@ -1461,20 +1487,6 @@ async fn run_with_manager(
         manager.run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)?;
     }
 
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let sigterm = sigterm.recv();
-    #[cfg(not(unix))]
-    let sigterm = std::future::pending::<()>();
-    let service_stop = async {
-        if let Some(notify) = stop_notify {
-            notify.notified().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-
     let wait_for_shutdown = async {
         let _cancel = shutdown.clone().drop_guard();
         tokio::select! {
@@ -1493,17 +1505,7 @@ async fn run_with_manager(
                     return Err(anyhow::anyhow!(errors));
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
-                log::info!("ctrl-c received, exiting...");
-            }
-
-            _ = sigterm, if cfg!(unix) => {
-                log::warn!("terminate signal received, exiting...");
-            }
-
-            _ = service_stop => {
-                log::info!("service stop received, exiting...");
-            }
+            _ = &mut stop => {}
         }
         Ok(())
     };
