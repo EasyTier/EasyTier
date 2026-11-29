@@ -91,7 +91,8 @@ const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv', 'derp'])
 const listenerProtos: { [proto: string]: number } = Object.fromEntries(
   Object.entries(protos)
     .filter(([proto]) => !listenerExcludedProtos.has(proto))
-    .map(([proto]) => [proto, 0])
+    // FakeTCP advertises the configured port even when the OS assigns one.
+    .map(([proto, port]) => [proto, proto === 'faketcp' ? port : 0])
 )
 
 const inetSuggestions = ref([''])
