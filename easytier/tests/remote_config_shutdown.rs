@@ -3,7 +3,7 @@
 use std::{io::Write as _, process::Stdio, time::Duration};
 use tempfile::NamedTempFile;
 use tokio::{
-    io::AsyncWriteExt as _,
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::TcpListener,
     process::{Child, Command},
     time::timeout,
@@ -32,7 +32,7 @@ async fn expect_clean_shutdown(child: &mut Child) {
             .unwrap()
             .success()
     );
-    let status = timeout(Duration::from_secs(10), child.wait())
+    let status = timeout(Duration::from_secs(5), child.wait())
         .await
         .expect("shutdown waited for the configuration input")
         .unwrap();
@@ -56,8 +56,16 @@ async fn sigterm_during_initial_fetch_exits_cleanly_with_local_config() {
         ))
         .spawn()
         .unwrap();
-    let (_stalled, _) = tokio::select! {
-        accepted = timeout(Duration::from_secs(15), server.accept()) => accepted.unwrap().unwrap(),
+    let request = async {
+        let (socket, _) = server.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /config.toml HTTP/1.1\r\n");
+        socket
+    };
+    let _unanswered_request = tokio::select! {
+        socket = timeout(Duration::from_secs(15), request) => socket.expect("no initial HTTP request"),
         status = child.wait() => panic!("exited before initial fetch: {status:?}"),
     };
     expect_clean_shutdown(&mut child).await;
