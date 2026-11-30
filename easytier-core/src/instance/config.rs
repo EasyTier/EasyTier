@@ -183,6 +183,18 @@ impl CoreInstanceConfig {
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
         let flags = host.runtime_flags(config.get_flags());
+        if flags.enable_udp_fec {
+            let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
+                + if flags.enable_encryption {
+                    crate::packet::StandardAeadTail::SIZE as u32
+                } else {
+                    0
+                };
+            anyhow::ensure!(
+                flags.mtu.checked_sub(overhead).is_some(),
+                "MTU must be at least {overhead} bytes when UDP FEC is enabled"
+            );
+        }
         let instance_id = config.get_id();
         let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
         let managed_credentials = config.get_managed_credentials();
@@ -348,6 +360,18 @@ impl CoreInstanceConfig {
             },
         };
         let stun_servers = config.get_stun_servers();
+        let default_stun = StunServerConfig::default();
+        let tcp_stun_servers = config
+            .get_tcp_stun_servers()
+            .or_else(|| stun_servers.clone());
+        let udp_v6_servers = config
+            .get_stun_servers_v6()
+            .or_else(|| stun_servers.as_ref().map(|_| Vec::new()));
+        let tcp_v6_servers = if tcp_stun_servers.is_none() && udp_v6_servers.is_none() {
+            default_stun.tcp_v6_servers
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             instance_name: config.get_inst_name(),
@@ -378,17 +402,10 @@ impl CoreInstanceConfig {
                     connectivity: host.connectivity,
                 },
                 stun: StunServerConfig {
-                    udp_servers: stun_servers
-                        .clone()
-                        .unwrap_or_else(|| StunServerConfig::default().udp_servers),
-                    tcp_servers: config
-                        .get_tcp_stun_servers()
-                        .or_else(|| stun_servers.clone())
-                        .unwrap_or_else(|| StunServerConfig::default().tcp_servers),
-                    udp_v6_servers: config
-                        .get_stun_servers_v6()
-                        .or_else(|| stun_servers.as_ref().map(|_| Vec::new()))
-                        .unwrap_or_else(|| StunServerConfig::default().udp_v6_servers),
+                    udp_servers: stun_servers.unwrap_or(default_stun.udp_servers),
+                    tcp_servers: tcp_stun_servers.unwrap_or(default_stun.tcp_servers),
+                    udp_v6_servers: udp_v6_servers.unwrap_or(default_stun.udp_v6_servers),
+                    tcp_v6_servers,
                 },
                 endpoint_discovery: ManualEndpointDiscoveryConfig {
                     user_agent: format!("easytier/{}", host.easytier_version),
@@ -427,6 +444,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn udp_fec_rejects_mtu_overhead_underflow() {
+        for (encryption, overhead) in [(false, 16), (true, 44)] {
+            let config = TomlConfig::default();
+            let mut flags = config.get_flags();
+            flags.enable_udp_fec = true;
+            flags.enable_encryption = encryption;
+            for mtu in [0, overhead - 1] {
+                flags.mtu = mtu;
+                config.set_flags(flags.clone());
+                assert!(CoreInstanceConfig::from_toml(&config).is_err());
+            }
+            for mtu in [overhead, 1280, 1380] {
+                flags.mtu = mtu;
+                config.set_flags(flags.clone());
+                assert!(CoreInstanceConfig::from_toml(&config).is_ok());
+                assert_eq!(config.get_flags().mtu, mtu);
+            }
+            flags.enable_udp_fec = false;
+            flags.mtu = 0;
+            config.set_flags(flags);
+            assert!(CoreInstanceConfig::from_toml(&config).is_ok());
+        }
+    }
+
+    #[test]
     fn dhcp_initial_routes_ignore_static_addresses_of_managed_families() {
         for dhcp_ipv4 in [false, true] {
             for dhcp_ipv6 in [false, true] {
@@ -446,6 +488,16 @@ mod tests {
 
     #[test]
     fn tcp_stun_servers_follow_toml_override_rules() {
+        let normalized = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.tcp_servers[0],
+            "txt:stun-tcp.easytier.cn"
+        );
+        assert_eq!(
+            normalized.connectivity.stun.tcp_v6_servers,
+            ["txt:stun-tcp-v6.easytier.cn"]
+        );
+
         let fallback = TomlConfig::new_from_str(
             r#"
 stun_servers = ["fallback.example.com:3478"]
@@ -457,10 +509,12 @@ stun_servers = ["fallback.example.com:3478"]
             normalized.connectivity.stun.tcp_servers,
             ["fallback.example.com:3478"]
         );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
 
         let overridden = TomlConfig::new_from_str(
             r#"
 stun_servers = ["fallback.example.com:3478"]
+stun_servers_v6 = ["udp-v6.example.com:3478"]
 tcp_stun_servers = ["tcp.example.com:3478"]
 "#,
         )
@@ -470,16 +524,34 @@ tcp_stun_servers = ["tcp.example.com:3478"]
             normalized.connectivity.stun.tcp_servers,
             ["tcp.example.com:3478"]
         );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
 
         let disabled = TomlConfig::new_from_str(
             r#"
-stun_servers = ["fallback.example.com:3478"]
 tcp_stun_servers = []
 "#,
         )
         .unwrap();
         let normalized = CoreInstanceConfig::from_toml(&disabled).unwrap();
         assert!(normalized.connectivity.stun.tcp_servers.is_empty());
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
+
+        let ipv6_overridden =
+            TomlConfig::new_from_str(r#"stun_servers_v6 = ["udp-v6.example.com:3478"]"#).unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&ipv6_overridden).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.udp_v6_servers,
+            ["udp-v6.example.com:3478"]
+        );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
+
+        let ipv6_disabled = TomlConfig::new_from_str("stun_servers_v6 = []").unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&ipv6_disabled).unwrap();
+        assert_eq!(
+            normalized.connectivity.stun.tcp_servers[0],
+            "txt:stun-tcp.easytier.cn"
+        );
+        assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
     }
 
     #[test]

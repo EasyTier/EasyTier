@@ -40,7 +40,7 @@ use crate::{
     proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
     proto::core_peer::peer::{ListPublicIpv6InfoResponse, PeerConnInfo, Route as CoreRoute},
     tunnel::{
-        Tunnel,
+        Tunnel, TunnelError,
         encrypt::{
             Encryptor, NullCipher, create_encryptor, derive_key_128, derive_key_256,
             validate_algorithm,
@@ -164,8 +164,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
-            self.encryptor
-                .encrypt(&mut msg)
+            msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
         // send to self and this packet will be forwarded in peer_recv loop
@@ -1691,11 +1690,8 @@ impl PeerManagerCore {
     }
 
     #[cfg(feature = "proxy-packet")]
-    pub(crate) async fn remove_managed_nic_packet_process_pipeline(
-        &self,
-        registration: &PipelineRegistrationGuard,
-    ) {
-        registration.close();
+    pub(crate) fn local_packet_sender(&self) -> super::PacketRecvChan {
+        self.peers.local_packet_sender()
     }
 
     pub async fn add_route<T>(&self, route: Arc<T>)
@@ -2549,26 +2545,26 @@ impl PeerOutboundPacketRouter {
         );
     }
 
-    async fn run_nic_packet_process_pipeline(&self, data: &mut ZCPacket) -> bool {
+    async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
         // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
         if !self.acl_filter.process_packet_with_acl(
-            data,
+            &data,
             false,
             None,
             |_| false,
             self.route.as_ref(),
         ) {
-            return false;
+            return None;
         }
 
         let pipelines = self.nic_packet_process_pipeline.load_full();
         for pipeline in pipelines.iter().rev() {
             if let Some(filter) = pipeline.filter_if_active() {
-                let _ = filter.try_process_packet_from_nic(data).await;
+                data = filter.try_process_packet_from_nic(data).await?;
             }
         }
 
-        true
+        Some(data)
     }
 
     fn check_p2p_only_before_send(
@@ -2699,15 +2695,11 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv4()
-            .map(|x| x.network_length())
-            .unwrap_or(24);
-        let ipv4_inet = cidr::Ipv4Inet::new(*ipv4_addr, network_length).unwrap();
         ipv4_addr.is_broadcast()
             || ipv4_addr.is_multicast()
-            || *ipv4_addr == ipv4_inet.last_address()
+            || self.context.ipv4().is_some_and(|local| {
+                local.network_length() < 31 && *ipv4_addr == local.last_address()
+            })
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
@@ -2815,9 +2807,9 @@ impl PeerOutboundPacketRouter {
 
         msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
         let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
-        if !self.run_nic_packet_process_pipeline(&mut msg).await {
+        let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
             return Ok(());
-        }
+        };
 
         if filters_registered
             && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
@@ -2937,7 +2929,16 @@ impl PeerOutboundPacketRouter {
             Ok(())
         } else {
             tracing::error!(?errs, "send_msg has error");
-            Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+            if errs
+                .iter()
+                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+            {
+                // Keep congestion distinguishable from fatal send failures,
+                // including when a fanout packet encounters multiple full queues.
+                Err(TunnelError::BufferFull.into())
+            } else {
+                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+            }
         }
     }
 }
@@ -3083,7 +3084,7 @@ impl PeerPacketRouter {
         disable_relay_data: bool,
         ingress: PeerPacketIngress,
     ) {
-        let buf_len = ret.buf_len();
+        let buf_len = ret.batch_buf_len();
         let destination_is_attached = ret
             .peer_manager_header()
             .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
@@ -3103,7 +3104,6 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
-        let is_encrypted = hdr.is_encrypted();
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3139,6 +3139,13 @@ impl PeerPacketRouter {
             }
 
             hdr.forward_counter += 1;
+            let forward_counter = hdr.forward_counter;
+            let latency_first = hdr.is_latency_first();
+            ret.for_each_packet_mut(|packet| {
+                let header = packet.mut_peer_manager_header().unwrap();
+                header.forward_counter = forward_counter;
+                header.set_latency_first(latency_first);
+            });
 
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
@@ -3158,18 +3165,22 @@ impl PeerPacketRouter {
 
                 self.counters
                     .compress_tx_bytes_after
-                    .add(ret.buf_len() as u64);
-                self.counters.self_tx_bytes.add(ret.buf_len() as u64);
-                self.counters.self_tx_packets.inc();
+                    .add(ret.batch_buf_len() as u64);
+                self.counters.self_tx_bytes.add(ret.batch_buf_len() as u64);
+                self.counters.self_tx_packets.add(ret.batch_len() as u64);
             } else {
                 match traffic_kind(packet_type) {
                     TrafficKind::Data => {
                         self.counters.forward_data_tx_bytes.add(buf_len as u64);
-                        self.counters.forward_data_tx_packets.inc();
+                        self.counters
+                            .forward_data_tx_packets
+                            .add(ret.batch_len() as u64);
                     }
                     TrafficKind::Control => {
                         self.counters.forward_control_tx_bytes.add(buf_len as u64);
-                        self.counters.forward_control_tx_packets.inc();
+                        self.counters
+                            .forward_control_tx_packets
+                            .add(ret.batch_len() as u64);
                     }
                 }
             }
@@ -3194,62 +3205,73 @@ impl PeerPacketRouter {
                 tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
             }
         } else {
-            if packet_type == PacketType::RelayHandshake as u8
-                || packet_type == PacketType::RelayHandshakeAck as u8
-            {
-                let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
+            for packet in ret.into_batch() {
+                self.handle_local_packet(packet).await;
+            }
+        }
+    }
+
+    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+        let buf_len = ret.buf_len();
+        let header = ret.peer_manager_header().unwrap();
+        let packet_type = header.packet_type;
+        let from_peer_id = header.from_peer_id.get();
+        let is_encrypted = header.is_encrypted();
+        if packet_type == PacketType::RelayHandshake as u8
+            || packet_type == PacketType::RelayHandshakeAck as u8
+        {
+            let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
+            return;
+        }
+        if !self.secure_mode_enabled {
+            if let Err(e) = self.encryptor.decrypt(&mut ret) {
+                tracing::error!(?e, "decrypt failed");
                 return;
             }
-            if !self.secure_mode_enabled {
-                if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                    tracing::error!(?e, "decrypt failed");
+        } else if is_encrypted {
+            match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!("secure session not found");
                     return;
                 }
-            } else if is_encrypted {
-                match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::error!("secure session not found");
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::error!(?e, "secure decrypt failed");
-                        return;
-                    }
+                Err(e) => {
+                    tracing::error!(?e, "secure decrypt failed");
+                    return;
                 }
             }
-
-            self.counters.self_rx_bytes.add(buf_len as u64);
-            self.counters.self_rx_packets.inc();
-            self.traffic_metrics
-                .record_rx(from_peer_id, packet_type, buf_len as u64)
-                .await;
-            self.counters.compress_rx_bytes_before.add(buf_len as u64);
-
-            let compressor = DefaultCompressor {};
-            if let Err(e) = compressor.decompress(&mut ret).await {
-                tracing::error!(?e, "decompress failed");
-                return;
-            }
-
-            self.counters
-                .compress_rx_bytes_after
-                .add(ret.buf_len() as u64);
-
-            if !self.acl_filter.process_packet_with_acl(
-                &ret,
-                true,
-                self.context.ipv4().map(|x| x.address()),
-                |dst| self.context.is_ip_local_ipv6(&dst),
-                self.route.as_ref(),
-            ) {
-                return;
-            }
-
-            tracing::trace!(?ret, "try_process_packet_from_peer");
-            let pipelines = self.peer_packet_process_pipeline.load_full();
-            process_peer_packet(&pipelines, ret).await;
         }
+
+        self.counters.self_rx_bytes.add(buf_len as u64);
+        self.counters.self_rx_packets.inc();
+        self.traffic_metrics
+            .record_rx(from_peer_id, packet_type, buf_len as u64)
+            .await;
+        self.counters.compress_rx_bytes_before.add(buf_len as u64);
+
+        let compressor = DefaultCompressor {};
+        if let Err(e) = compressor.decompress(&mut ret).await {
+            tracing::error!(?e, "decompress failed");
+            return;
+        }
+
+        self.counters
+            .compress_rx_bytes_after
+            .add(ret.buf_len() as u64);
+
+        if !self.acl_filter.process_packet_with_acl(
+            &ret,
+            true,
+            self.context.ipv4().map(|x| x.address()),
+            |dst| self.context.is_ip_local_ipv6(&dst),
+            self.route.as_ref(),
+        ) {
+            return;
+        }
+
+        tracing::trace!(?ret, "try_process_packet_from_peer");
+        let pipelines = self.peer_packet_process_pipeline.load_full();
+        process_peer_packet(&pipelines, ret).await;
     }
 }
 
@@ -3349,14 +3371,17 @@ pub(crate) async fn try_handle_foreign_network_packet(
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
 
-    let buf_len = packet.buf_len();
+    let buf_len = packet.batch_buf_len();
+    let packet_count = packet.batch_len() as u64;
     let label_set =
         LabelSet::new().with_label_type(LabelType::NetworkName(foreign_network_name.clone()));
     let add_counter = move |bytes_metric, packets_metric| {
         stats_manager
             .get_counter(bytes_metric, label_set.clone())
             .add(buf_len as u64);
-        stats_manager.get_counter(packets_metric, label_set).inc();
+        stats_manager
+            .get_counter(packets_metric, label_set)
+            .add(packet_count);
     };
 
     // NOTICE: the to peer id is modified by the src from foreign network my peer id to the origin my peer id
@@ -3402,11 +3427,13 @@ pub(crate) async fn try_handle_foreign_network_packet(
         );
 
         // modify the to_peer id from foreign network my peer id to the origin my peer id
-        packet
-            .mut_peer_manager_header()
-            .unwrap()
-            .to_peer_id
-            .set(to_peer_id);
+        packet.for_each_packet_mut(|packet| {
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .to_peer_id
+                .set(to_peer_id);
+        });
 
         // packet is generated from foreign network mgr and should be forward to other peer
         if let Err(e) = peer_map
@@ -3524,7 +3551,8 @@ pub(crate) async fn send_msg_internal(
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
-    let msg_len = msg.buf_len() as u64;
+    let msg_len = msg.batch_buf_len() as u64;
+    let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
@@ -3578,7 +3606,9 @@ pub(crate) async fn send_msg_internal(
     if send_result.is_ok()
         && let Some(metrics) = direct_tx_metrics
     {
-        metrics.record_tx(dst_peer_id, packet_type, msg_len).await;
+        metrics
+            .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+            .await;
     }
 
     send_result
@@ -3729,8 +3759,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl super::super::NicPacketFilter for DropCountingNicFilter {
-        async fn try_process_packet_from_nic(&self, _data: &mut ZCPacket) -> bool {
-            true
+        async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket> {
+            Some(data)
         }
     }
 
@@ -4052,11 +4082,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl super::super::NicPacketFilter for DestinationRewriteNicFilter {
-        async fn try_process_packet_from_nic(&self, packet: &mut ZCPacket) -> bool {
+        async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
             // Leave to_peer_id unset: the router must use the rewritten IP header.
             assert_eq!(packet.peer_manager_header().unwrap().to_peer_id.get(), 0);
             set_packet_destination(packet.mut_payload(), self.0);
-            true
+            Some(packet)
         }
     }
 
@@ -4459,6 +4489,31 @@ mod tests {
                 .context
                 .is_pubkey_trusted(&propagated_key, "portable-net")
         );
+    }
+
+    #[tokio::test]
+    async fn ipv4_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(24), "10.126.126.255", true),
+            (Some(24), "203.0.113.255", false),
+            (Some(16), "203.0.255.255", false),
+            (Some(31), "10.126.126.11", false),
+            (Some(32), "10.126.126.10", false),
+            (None, "10.126.126.255", false),
+            (None, "255.255.255.255", true),
+            (None, "224.0.0.1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv4 =
+                prefix.map(|len| IpPrefix::new("10.126.126.10".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
     }
 
     #[tokio::test]
