@@ -191,11 +191,7 @@ impl From<&InstanceSelectArgs> for InstanceIdentifier {
 }
 
 #[derive(Args, Debug)]
-#[command(args_conflicts_with_subcommands = true)]
 struct PeerArgs {
-    /// Output complete peer and route RPC responses as JSON
-    #[arg(long)]
-    all_json: bool,
     #[command(subcommand)]
     sub_command: Option<PeerSubCommand>,
 }
@@ -1124,21 +1120,6 @@ mod tests {
     }
 
     #[test]
-    fn peer_all_json_command_parses() {
-        let cli = Cli::try_parse_from(["easytier-cli", "peer", "--all-json"]).unwrap();
-        assert!(matches!(
-            cli.sub_command,
-            SubCommand::Peer(PeerArgs {
-                all_json: true,
-                sub_command: None
-            })
-        ));
-        assert!(
-            Cli::try_parse_from(["easytier-cli", "peer", "--all-json", "conns"]).is_err()
-        );
-    }
-
-    #[test]
     fn peer_conns_command_parses() {
         let cli = Cli::try_parse_from(["easytier-cli", "peer", "conns"]).unwrap();
         assert!(matches!(
@@ -1200,10 +1181,7 @@ mod tests {
         let cli = Cli::try_parse_from(["easytier-cli", "peer"]).unwrap();
         assert!(matches!(
             cli.sub_command,
-            SubCommand::Peer(PeerArgs {
-                sub_command: None,
-                all_json: false
-            })
+            SubCommand::Peer(PeerArgs { sub_command: None })
         ));
     }
 }
@@ -1231,12 +1209,6 @@ fn format_proxy_cidrs(value: &str) -> String {
 struct PeerListData {
     node_info: NodeInfo,
     peer_routes: Vec<PeerRoutePair>,
-}
-
-#[derive(serde::Serialize)]
-struct PeerAllJsonData {
-    peers: ListPeerResponse,
-    routes: ListRouteResponse,
 }
 
 #[derive(serde::Serialize)]
@@ -1961,20 +1933,6 @@ impl<'a> CommandHandler<'a> {
             Box::pin(async move { handler.apply_connector_modify(&url, action).await })
         })
         .await
-    }
-
-    async fn handle_peer_all_json(&self) -> Result<(), Error> {
-        let results = self
-            .collect_instance_results(|handler| {
-                Box::pin(async move {
-                    Ok(PeerAllJsonData {
-                        peers: handler.list_peers().await?,
-                        routes: handler.list_routes().await?,
-                    })
-                })
-            })
-            .await?;
-        self.print_json_results(results)
     }
 
     async fn handle_peer_list(&self) -> Result<(), Error> {
@@ -3940,9 +3898,6 @@ async fn main() -> Result<(), Error> {
     };
 
     match cli.sub_command {
-        SubCommand::Peer(peer_args) if peer_args.all_json => {
-            handler.handle_peer_all_json().await?;
-        }
         SubCommand::Peer(peer_args) => match &peer_args.sub_command {
             Some(PeerSubCommand::List) => {
                 handler.handle_peer_list().await?;
