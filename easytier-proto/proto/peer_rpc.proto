@@ -212,6 +212,10 @@ message SelectPunchListenerResponse {
   common.SocketAddr listener_mapped_addr = 1;
   // Echoed only after source observation is registered; absent on older peers.
   optional uint32 transaction_id = 2;
+  // Additional public addresses where this listener may egress (e.g. multi-WAN).
+  repeated common.SocketAddr extra_listener_mapped_addrs = 3;
+  // Server echoes observed peer source addresses during Sym -> Cone punching.
+  bool supports_sym_observed_echo = 4;
 }
 
 message SendPunchPacketConeRequest {
@@ -233,6 +237,7 @@ message SendPunchPacketHardSymRequest {
   uint32 transaction_id = 3;
   uint32 port_index = 4;
   uint32 round = 5;
+  bool echo_observed_source = 6;
 }
 
 message SendPunchPacketHardSymResponse { uint32 next_port_index = 1; }
@@ -245,6 +250,7 @@ message SendPunchPacketEasySymRequest {
   uint32 base_port_num = 4;
   uint32 max_port_num = 5;
   bool is_incremental = 6;
+  bool echo_observed_source = 7;
 }
 
 message SendPunchPacketBothEasySymRequest {

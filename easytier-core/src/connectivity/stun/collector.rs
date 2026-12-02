@@ -53,10 +53,18 @@ impl Default for StunServerConfig {
     }
 }
 
+fn parse_ipv4s(ips: &[String]) -> Vec<Ipv4Addr> {
+    ips.iter().filter_map(|ip| ip.parse().ok()).collect()
+}
+
 #[async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
+
+    fn get_udp_public_ips(&self) -> Vec<Ipv4Addr> {
+        parse_ipv4s(&self.get_stun_info().public_ip)
+    }
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
@@ -473,6 +481,30 @@ where
         }
     }
 
+    fn get_udp_public_ips(&self) -> Vec<Ipv4Addr> {
+        self.start_stun_routine();
+        let udp_ips: Vec<Ipv4Addr> = self
+            .udp_nat_test_result
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|result| {
+                result
+                    .public_ips()
+                    .into_iter()
+                    .filter_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !udp_ips.is_empty() {
+            return udp_ips;
+        }
+        parse_ipv4s(&self.get_stun_info().public_ip)
+    }
+
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
         let socket = self
             .runtime
@@ -831,6 +863,55 @@ mod tests {
         assert_eq!(
             binds[0].context.netns.as_ref().map(|netns| netns.token()),
             Some("instance-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_public_ips_excludes_tcp_only_public_ips() {
+        use crate::connectivity::stun::client::{BindRequestResponse, StunTransport};
+
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        collector.started.store(true, Ordering::Relaxed);
+
+        let udp_local: SocketAddr = "0.0.0.0:40000".parse().unwrap();
+        let tcp_local: SocketAddr = "0.0.0.0:40001".parse().unwrap();
+        *collector.udp_nat_test_result.write().unwrap() = Some(StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            udp_local,
+            vec![BindRequestResponse::mock_for_test(
+                udp_local,
+                "192.0.2.1:3478".parse().unwrap(),
+                Some("198.51.100.10:40000".parse().unwrap()),
+                false,
+                false,
+            )],
+        ));
+        *collector.tcp_nat_test_result.write().unwrap() = Some(StunNatTypeDetectResult::new(
+            StunTransport::Tcp,
+            tcp_local,
+            vec![BindRequestResponse::mock_for_test(
+                tcp_local,
+                "192.0.2.2:3478".parse().unwrap(),
+                Some("203.0.113.20:40001".parse().unwrap()),
+                false,
+                false,
+            )],
+        ));
+
+        assert_eq!(
+            collector.get_udp_public_ips(),
+            vec![Ipv4Addr::new(198, 51, 100, 10)]
+        );
+        assert_eq!(
+            collector.get_stun_info().public_ip,
+            vec!["198.51.100.10".to_owned(), "203.0.113.20".to_owned()]
         );
     }
 }

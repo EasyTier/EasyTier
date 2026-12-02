@@ -142,23 +142,60 @@ where
         Ok(())
     }
 
-    #[instrument(err)]
-    pub async fn send_with_all(&self, data: &[u8], addr: SocketAddr) -> anyhow::Result<()> {
-        tracing::info!(?addr, "sending hole punching packet");
-
+    pub async fn send_to_addrs(
+        &self,
+        data: &[u8],
+        addrs: &[SocketAddr],
+        repeat: usize,
+    ) -> anyhow::Result<()> {
         let sockets = self
             .sockets
             .iter()
             .map(|s| s.value().clone())
             .collect::<Vec<_>>();
+        if sockets.is_empty() || addrs.is_empty() || repeat == 0 {
+            return Ok(());
+        }
 
-        for socket in sockets.iter() {
-            for _ in 0..3 {
-                socket.send_to(data, addr).await?;
+        let mut sent_any = false;
+        let mut last_err = None;
+        for socket in &sockets {
+            for addr in addrs {
+                for _ in 0..repeat {
+                    match socket.send_to(data, *addr).await {
+                        Ok(_) => sent_any = true,
+                        Err(err) => {
+                            tracing::debug!(?err, ?addr, "udp socket array send_to failed");
+                            last_err = Some(err);
+                        }
+                    }
+                }
             }
         }
 
-        Ok(())
+        if sent_any {
+            Ok(())
+        } else {
+            Err(last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow::anyhow!("failed to send udp hole punch packet")))
+        }
+    }
+
+    #[instrument(err)]
+    pub async fn send_with_all(&self, data: &[u8], addr: SocketAddr) -> anyhow::Result<()> {
+        tracing::info!(?addr, "sending hole punching packet");
+        self.send_to_addrs(data, &[addr], 3).await
+    }
+
+    #[instrument(err)]
+    pub async fn send_once_with_all(
+        &self,
+        data: &[u8],
+        addrs: &[SocketAddr],
+    ) -> anyhow::Result<()> {
+        tracing::info!(?addrs, "sending hole punching packet once per addr");
+        self.send_to_addrs(data, addrs, 1).await
     }
 
     #[instrument(ret(level = Level::DEBUG))]
@@ -236,6 +273,7 @@ mod tests {
         local_addr: SocketAddr,
         incoming: TokioMutex<VecDeque<(Vec<u8>, SocketAddr)>>,
         sent: TokioMutex<Vec<(Vec<u8>, SocketAddr)>>,
+        fail_addr: Option<SocketAddr>,
     }
 
     impl MockSocket {
@@ -244,6 +282,7 @@ mod tests {
                 local_addr,
                 incoming: TokioMutex::new(incoming.into()),
                 sent: TokioMutex::new(Vec::new()),
+                fail_addr: None,
             }
         }
     }
@@ -255,6 +294,12 @@ mod tests {
         }
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+            if self.fail_addr == Some(addr) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    "no route",
+                ));
+            }
             self.sent.lock().await.push((data.to_vec(), addr));
             Ok(data.len())
         }
@@ -395,5 +440,31 @@ mod tests {
                     .with_context(context.with_ip_version(IpVersion::V4)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn send_to_addrs_tolerates_partial_addr_failure() {
+        let array = UdpSocketArray::new(0, Arc::new(MockFactory::new()));
+        let fail_addr = SocketAddr::from(([198, 51, 100, 1], 30000));
+        let ok_addr = SocketAddr::from(([203, 0, 113, 1], 30000));
+        let mut inner = MockSocket::new(SocketAddr::from(([127, 0, 0, 1], 20002)), Vec::new());
+        inner.fail_addr = Some(fail_addr);
+        let socket = Arc::new(inner);
+        array.add_new_socket(socket.clone()).await.unwrap();
+
+        array
+            .send_to_addrs(b"abc", &[fail_addr, ok_addr], 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            *socket.sent.lock().await,
+            vec![(b"abc".to_vec(), ok_addr), (b"abc".to_vec(), ok_addr)]
+        );
+
+        let err = array
+            .send_to_addrs(b"abc", &[fail_addr], 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no route"));
     }
 }
