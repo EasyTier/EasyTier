@@ -55,6 +55,8 @@ pub const DATA_PLANE_DEADLINE_READ: u32 = 1 << 0;
 /// Update the write deadline in `easytier_data_plane_resource_deadline_set`.
 pub const DATA_PLANE_DEADLINE_WRITE: u32 = 1 << 1;
 /// Version of the host tunnel metadata and export contract.
+pub const CORE_INSTANCE_UPDATE_CONFIG_VERSION: u32 = 1;
+
 pub const HOST_TUNNEL_ABI_VERSION: u32 = 1;
 
 /// Guest exports a WASI runtime calls to manage a core instance.

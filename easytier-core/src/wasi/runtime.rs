@@ -41,6 +41,7 @@ pub(super) type WasiCore = crate::instance::CoreInstance<
 
 pub(super) struct WasiCoreRuntime {
     socket_runtime: crate::host::socket::HostSocketRuntime,
+    environment: std::sync::Arc<arc_swap::ArcSwap<HostConnectorEnvironmentSnapshot>>,
     #[cfg(all(
         feature = "wasm-host-tunnel",
         not(feature = "wasm-host-tunnel-outbound")
@@ -100,10 +101,11 @@ pub(super) fn new_wasi_core_runtime(
     };
 
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    use crate::connectivity::connector_host::new_connector_host;
+    use crate::connectivity::connector_host::new_connector_host_shared;
     #[cfg(feature = "wasm-host-tunnel-outbound")]
-    use crate::connectivity::connector_host::new_connector_host_with_external_tunnel;
+    use crate::connectivity::connector_host::new_connector_host_with_external_tunnel_shared;
 
+    let environment = Arc::new(arc_swap::ArcSwap::from_pointee(environment_snapshot));
     let socket_runtime = HostSocketRuntime::new();
     let socket_backend = Arc::new(WasiHostSocketBackend::default());
     let environment_io = Arc::new(WasiHostConnectorEnvironmentIo);
@@ -112,10 +114,10 @@ pub(super) fn new_wasi_core_runtime(
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     let tunnel_io = Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelIo::default());
     #[cfg(feature = "wasm-host-tunnel-outbound")]
-    let host = Arc::new(new_connector_host_with_external_tunnel(
+    let host = Arc::new(new_connector_host_with_external_tunnel_shared(
         socket_runtime.clone(),
         socket_backend,
-        environment_snapshot,
+        environment.clone(),
         environment_io,
         Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelConnector::new(
             socket_runtime.clone(),
@@ -124,10 +126,10 @@ pub(super) fn new_wasi_core_runtime(
         )),
     ));
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    let host = Arc::new(new_connector_host(
+    let host = Arc::new(new_connector_host_shared(
         socket_runtime.clone(),
         socket_backend,
-        environment_snapshot,
+        environment.clone(),
         environment_io,
     ));
     let dns = Arc::new(HostDnsResolver::new(
@@ -182,6 +184,7 @@ pub(super) fn new_wasi_core_runtime(
 
     Ok(WasiCoreRuntime {
         socket_runtime,
+        environment,
         #[cfg(all(
             feature = "wasm-host-tunnel",
             not(feature = "wasm-host-tunnel-outbound")
@@ -195,7 +198,10 @@ mod abi {
     use std::{
         cell::RefCell,
         collections::BTreeMap,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
     };
 
     use tokio::{runtime::Builder, task::JoinHandle};
@@ -305,6 +311,8 @@ mod abi {
         instance_id: uuid::Uuid,
         domain: u64,
         core: WasiCoreRuntime,
+        environment_generation: AtomicU64,
+        environment_buffer: Mutex<Vec<u8>>,
         execution: Mutex<WasiExecution>,
         #[cfg(feature = "management-rpc")]
         rpc_operations: crate::rpc::operation::RpcOperationSession,
@@ -378,6 +386,8 @@ mod abi {
                 instance_id,
                 domain: context.domain,
                 core,
+                environment_generation: AtomicU64::new(0),
+                environment_buffer: Mutex::new(vec![0u8; 64 * 1024]),
                 execution: Mutex::new(WasiExecution {
                     runtime,
                     runtime_driver,
@@ -499,8 +509,37 @@ mod abi {
             }));
         }
 
-        fn drive(&self) -> anyhow::Result<()> {
+        fn drive(&self, handle: u64) -> anyhow::Result<()> {
             let _domain = enter_domain(self.domain);
+            let generation = self.environment_generation.load(Ordering::Acquire);
+            {
+                let mut buffer = self.environment_buffer.lock().unwrap();
+                let read = unsafe {
+                    crate::wasi::imports::take_environment_update(
+                        handle,
+                        generation,
+                        buffer.as_mut_ptr() as u32,
+                        buffer.len() as u32,
+                    )
+                };
+                if read > 0 {
+                    match serde_json::from_slice::<
+                        crate::wasi::schema::WasiCoreInstanceUpdateConfig,
+                    >(&buffer[..read as usize]) {
+                        Ok(update) => {
+                            update.validate()?;
+                            self.core
+                                .environment
+                                .store(Arc::new(update.environment));
+                            self.environment_generation
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "ignore malformed environment update from host");
+                        }
+                    }
+                }
+            }
             let advance_timers = next_deadline_millis(self.domain) == Some(0);
             let mut execution = self.execution.lock().unwrap();
             execution.drive_again = execution
@@ -830,7 +869,7 @@ mod abi {
     /// status on failure. Call after a timer deadline or host completion.
     pub extern "C" fn easytier_instance_drive(handle: u64) -> i32 {
         with_instance(handle, |instance| {
-            instance.drive()?;
+            instance.drive(handle)?;
             Ok(instance.state_code())
         })
     }
