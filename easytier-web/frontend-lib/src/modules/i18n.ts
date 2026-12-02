@@ -22,6 +22,16 @@ export const availableLocales = Object.keys(localesMap)
 
 const loadedLanguages: string[] = []
 
+// Use the language saved by an explicit switch; on first launch follow the
+// system language instead of forcing English.
+export function preferredLanguage(): string {
+  const saved = localStorage.getItem('lang')
+  if (saved && availableLocales.includes(saved))
+    return saved
+
+  return navigator.language.toLowerCase().startsWith('zh') ? 'cn' : 'en'
+}
+
 export function toggleLanguage() {
   const currentLang = localStorage.getItem('lang') || 'en'
   const newLang = currentLang === 'en' ? 'cn' : 'en'
@@ -68,4 +78,5 @@ export default {
   loadLanguageAsync,
   toggleLanguage,
   getCurrentLanguage,
+  preferredLanguage,
 }
