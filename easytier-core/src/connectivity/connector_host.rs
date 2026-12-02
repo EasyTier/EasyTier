@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -112,7 +113,7 @@ where
     socket_runtime: HostSocketRuntime,
     sockets: HostSocketFactory<B>,
     listeners: HostTcpListenerFactory<B>,
-    environment: Arc<HostConnectorEnvironmentSnapshot>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
     environment_io: Arc<E>,
     external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
@@ -125,14 +126,14 @@ where
     pub fn new(
         runtime: HostSocketRuntime,
         backend: Arc<B>,
-        environment: HostConnectorEnvironmentSnapshot,
+        environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
         environment_io: Arc<E>,
     ) -> Self {
         Self {
             socket_runtime: runtime.clone(),
             sockets: HostSocketFactory::new(runtime.clone(), backend.clone()),
             listeners: HostTcpListenerFactory::new(runtime, backend),
-            environment: Arc::new(environment),
+            environment,
             environment_io,
             external_tunnel_connector: None,
         }
@@ -233,7 +234,7 @@ where
     }
 
     async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-        self.environment.ip_list()
+        self.environment.load().ip_list()
     }
 
     async fn preferred_ipv6_source(
@@ -241,7 +242,7 @@ where
         ip: Ipv6Addr,
         _context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
-        self.environment.preferred_ipv6_source(ip)
+        self.environment.load().preferred_ipv6_source(ip)
     }
 }
 
@@ -255,11 +256,11 @@ where
     }
 
     fn mapped_listeners(&self) -> Vec<Url> {
-        self.environment.mapped_listeners.clone()
+        self.environment.load().mapped_listeners.clone()
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
-        self.environment.local_ips.contains(ip)
+        self.environment.load().local_ips.contains(ip)
     }
 }
 
@@ -272,6 +273,24 @@ pub fn new_connector_host<B, E>(
     socket_runtime: HostSocketRuntime,
     backend: Arc<B>,
     environment: HostConnectorEnvironmentSnapshot,
+    environment_io: Arc<E>,
+) -> ConnectorHost<B, E>
+where
+    B: ConnectorHostSocketBackend,
+    E: HostConnectorEnvironmentIo,
+{
+    new_connector_host_shared(
+        socket_runtime,
+        backend,
+        Arc::new(ArcSwap::from_pointee(environment)),
+        environment_io,
+    )
+}
+
+pub fn new_connector_host_shared<B, E>(
+    socket_runtime: HostSocketRuntime,
+    backend: Arc<B>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
     environment_io: Arc<E>,
 ) -> ConnectorHost<B, E>
 where
@@ -291,6 +310,26 @@ pub fn new_connector_host_with_external_tunnel<B, E>(
     socket_runtime: HostSocketRuntime,
     backend: Arc<B>,
     environment: HostConnectorEnvironmentSnapshot,
+    environment_io: Arc<E>,
+    connector: Arc<dyn ExternalTunnelConnector>,
+) -> ConnectorHost<B, E>
+where
+    B: ConnectorHostSocketBackend,
+    E: HostConnectorEnvironmentIo,
+{
+    new_connector_host_with_external_tunnel_shared(
+        socket_runtime,
+        backend,
+        Arc::new(ArcSwap::from_pointee(environment)),
+        environment_io,
+        connector,
+    )
+}
+
+pub fn new_connector_host_with_external_tunnel_shared<B, E>(
+    socket_runtime: HostSocketRuntime,
+    backend: Arc<B>,
+    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
     environment_io: Arc<E>,
     connector: Arc<dyn ExternalTunnelConnector>,
 ) -> ConnectorHost<B, E>
