@@ -13,6 +13,7 @@ import (
 	"github.com/easytier/easytier/easytier-go/internal/contextutil"
 	"github.com/easytier/easytier/easytier-go/internal/coreabi"
 	"github.com/easytier/easytier/easytier-go/internal/reactor"
+	"github.com/easytier/easytier/easytier-go/platform"
 )
 
 type commandKind uint8
@@ -105,6 +106,7 @@ type Instance struct {
 	stopped           chan struct{}
 	stoppedOnce       sync.Once
 	state             atomic.Int32
+	guestHandle       uint64
 
 	errMu       sync.Mutex
 	terminalErr error
@@ -125,6 +127,32 @@ func (instance *Instance) Start(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// UpdateEnvironment stores a new versioned host environment snapshot for this
+// instance and wakes its drive loop so the guest can pull it.
+func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platform.EnvironmentSnapshot) error {
+	if instance == nil || instance.host == nil || instance.host.adapter == nil {
+		return fmt.Errorf("update EasyTier instance environment on nil instance")
+	}
+	if ctx == nil {
+		return fmt.Errorf("update EasyTier instance environment with nil context")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	payload, err := encodeEnvironmentUpdate(snapshot)
+	if err != nil {
+		return err
+	}
+	instance.host.adapter.StoreEnvironment(instance.guestHandle, payload)
+	select {
+	case instance.completions <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 func (instance *Instance) Stop(ctx context.Context) error {
