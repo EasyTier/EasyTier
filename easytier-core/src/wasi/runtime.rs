@@ -1,5 +1,10 @@
 //! Runtime implementation and lifecycle exports for a WASI core instance.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use crate::{
     config::toml::TomlConfig,
     connectivity::connector_host::HostConnectorEnvironmentSnapshot,
@@ -42,6 +47,10 @@ pub(super) type WasiCore = crate::instance::CoreInstance<
 pub(super) struct WasiCoreRuntime {
     socket_runtime: crate::host::socket::HostSocketRuntime,
     environment: std::sync::Arc<arc_swap::ArcSwap<HostConnectorEnvironmentSnapshot>>,
+    /// Shared with the connector host adapter; bumped when the drive loop
+    /// stores a new host environment snapshot so connector address caches
+    /// invalidate immediately.
+    environment_epoch: Arc<AtomicU64>,
     #[cfg(all(
         feature = "wasm-host-tunnel",
         not(feature = "wasm-host-tunnel-outbound")
@@ -57,6 +66,10 @@ impl WasiCoreRuntime {
 
     pub(super) fn notify_host_completions(&self) {
         self.socket_runtime.notify_completions();
+    }
+
+    pub(super) fn bump_environment_epoch(&self) {
+        self.environment_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(all(
@@ -106,6 +119,7 @@ pub(super) fn new_wasi_core_runtime(
     use crate::connectivity::connector_host::new_connector_host_with_external_tunnel_shared;
 
     let environment = Arc::new(arc_swap::ArcSwap::from_pointee(environment_snapshot));
+    let environment_epoch = Arc::new(AtomicU64::new(0));
     let socket_runtime = HostSocketRuntime::new();
     let socket_backend = Arc::new(WasiHostSocketBackend::default());
     let environment_io = Arc::new(WasiHostConnectorEnvironmentIo);
@@ -124,6 +138,7 @@ pub(super) fn new_wasi_core_runtime(
             tunnel_io,
             host_tunnel_schemes.clone(),
         )),
+        environment_epoch.clone(),
     ));
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
     let host = Arc::new(new_connector_host_shared(
@@ -131,6 +146,7 @@ pub(super) fn new_wasi_core_runtime(
         socket_backend,
         environment.clone(),
         environment_io,
+        environment_epoch.clone(),
     ));
     let dns = Arc::new(HostDnsResolver::new(
         socket_runtime.clone(),
@@ -185,6 +201,7 @@ pub(super) fn new_wasi_core_runtime(
     Ok(WasiCoreRuntime {
         socket_runtime,
         environment,
+        environment_epoch,
         #[cfg(all(
             feature = "wasm-host-tunnel",
             not(feature = "wasm-host-tunnel-outbound")
@@ -523,16 +540,16 @@ mod abi {
                     )
                 };
                 if read > 0 {
-                    match serde_json::from_slice::<
-                        crate::wasi::schema::WasiCoreInstanceUpdateConfig,
-                    >(&buffer[..read as usize]) {
+                    match serde_json::from_slice::<crate::wasi::schema::WasiCoreInstanceUpdateConfig>(
+                        &buffer[..read as usize],
+                    ) {
                         Ok(update) => {
                             update.validate()?;
-                            self.core
-                                .environment
-                                .store(Arc::new(update.environment));
-                            self.environment_generation
-                                .fetch_add(1, Ordering::AcqRel);
+                            self.core.environment.store(Arc::new(update.environment));
+                            self.environment_generation.fetch_add(1, Ordering::AcqRel);
+                            // Same point as the snapshot store: connector
+                            // address caches see the new epoch immediately.
+                            self.core.bump_environment_epoch();
                         }
                         Err(error) => {
                             tracing::warn!(%error, "ignore malformed environment update from host");
