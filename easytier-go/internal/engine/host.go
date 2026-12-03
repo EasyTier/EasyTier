@@ -39,6 +39,7 @@ type Host struct {
 	module  api.Module
 	reactor *reactor.Reactor
 	options Options
+	adapter *hostabi.Adapter
 
 	guestMu sync.Mutex
 
@@ -126,6 +127,7 @@ func NewHost(ctx context.Context, options Options) (_ *Host, err error) {
 		module:    module,
 		reactor:   hostReactor,
 		options:   options,
+		adapter:   adapter,
 		instances: make(map[*Instance]struct{}),
 		closeDone: make(chan struct{}),
 	}
@@ -196,6 +198,7 @@ func (host *Host) CreateInstance(
 
 	lifetime, cancel := context.WithCancel(host.ctx)
 	instance := &Instance{
+		guestHandle:       core.Handle(),
 		host:              host,
 		ctx:               lifetime,
 		cancel:            cancel,
