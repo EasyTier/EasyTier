@@ -40,7 +40,9 @@ func (store *environmentStore) Take(handle, lastGeneration uint64) (environmentU
 	if !ok || entry.generation <= lastGeneration {
 		return environmentUpdate{}, false
 	}
-	return entry, true
+	// Copy under the lock: a concurrent Store reuses entry.payload[:0], so
+	// returning the slice would let the guest write a torn/overwritten payload.
+	return environmentUpdate{generation: entry.generation, payload: append([]byte(nil), entry.payload...)}, true
 }
 
 func (adapter *Adapter) StoreEnvironment(handle uint64, payload []byte) {

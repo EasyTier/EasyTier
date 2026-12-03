@@ -24,3 +24,34 @@ func TestEnvironmentStoreGeneration(t *testing.T) {
 		t.Fatal("unknown handle must not return an update")
 	}
 }
+
+func TestEnvironmentStoreTakeCopiesPayload(t *testing.T) {
+	store := newEnvironmentStore()
+	store.Store(1, []byte("one"))
+	first, ok := store.Take(1, 0)
+	if !ok || string(first.payload) != "one" {
+		t.Fatalf("first take = %+v ok=%v", first, ok)
+	}
+	store.Store(1, []byte("two"))
+	if string(first.payload) != "one" {
+		t.Fatalf("Take payload was mutated in place: %q", first.payload)
+	}
+}
+
+func TestEnvironmentStoreConcurrentStoreTake(t *testing.T) {
+	store := newEnvironmentStore()
+	const rounds = 200
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < rounds; i++ {
+			store.Store(1, []byte("0123456789abcdef"))
+		}
+	}()
+	for i := 0; i < rounds; i++ {
+		if update, ok := store.Take(1, 0); ok && len(update.payload) != 0 && string(update.payload) != "0123456789abcdef" {
+			t.Fatalf("torn payload: %q", update.payload)
+		}
+	}
+	<-done
+}
