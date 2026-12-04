@@ -18,8 +18,9 @@ use crate::common::global_ctx::EventBusSubscriber;
 #[cfg(feature = "tun")]
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicRegistry};
 use super::{
-    composition::compose_native_core_instance, host::NativeInstanceHost,
-    runtime_executor::NativeInstanceExecutor, runtime_host::NativeInstanceRuntimeHost,
+    composition::compose_native_core_instance, external_transport::NativeExternalTransport,
+    host::NativeInstanceHost, runtime_executor::NativeInstanceExecutor,
+    runtime_host::NativeInstanceRuntimeHost,
 };
 
 pub type NativeCoreInstance = CoreInstance<NativeInstanceHost>;
@@ -117,6 +118,7 @@ pub struct NativeInstanceFactory {
     runtime_handle: Option<tokio::runtime::Handle>,
     shared_executor: Option<Arc<NativeInstanceExecutor>>,
     compact_runtime: bool,
+    external_transport: Option<NativeExternalTransport>,
     #[cfg(feature = "logging")]
     log_cli_events: bool,
 }
@@ -130,9 +132,17 @@ impl NativeInstanceFactory {
             runtime_handle: None,
             shared_executor: None,
             compact_runtime: false,
+            external_transport: None,
             #[cfg(feature = "logging")]
             log_cli_events: false,
         }
+    }
+
+    /// Plugs an external transport (for example iroh) into every instance
+    /// this factory creates.
+    pub fn with_external_transport(mut self, transport: NativeExternalTransport) -> Self {
+        self.external_transport = Some(transport);
+        self
     }
 
     #[cfg(feature = "logging")]
@@ -187,6 +197,7 @@ impl InstanceFactory for NativeInstanceFactory {
             self.shared_virtual_nic_registry.clone(),
             self.compact_runtime,
             executor,
+            self.external_transport.clone(),
         )?;
         #[cfg(feature = "logging")]
         if self.log_cli_events {
