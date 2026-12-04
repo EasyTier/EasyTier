@@ -76,6 +76,9 @@ impl PeerMap {
         if let Some(slots) = self.context.send_queue_slots() {
             peer_conn.set_network_queue_slots(slots);
         }
+        if let Some(counter) = self.context.send_queue_full_counter() {
+            peer_conn.set_send_queue_full_counter(counter);
+        }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
         let no_entry = self.peer_map.get(&peer_id).is_none();
