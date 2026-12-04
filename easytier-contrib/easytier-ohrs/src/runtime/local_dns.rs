@@ -7,7 +7,7 @@ use easytier_core::gateway::magic_dns::{
     MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsResolverRegistration,
     MagicDnsRouteSource, dns_domain,
 };
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
@@ -318,7 +318,7 @@ impl DnsCatalog {
                 .map(|rec| {
                     let mut cloned = rec.clone();
                     if let Some(name) = reply_owner {
-                        cloned.set_name(name.clone());
+                        cloned.name = name.clone();
                     }
                     cloned
                 })
@@ -384,13 +384,11 @@ impl DnsCatalog {
                 let mut visited: HashSet<LowerName> = HashSet::from([qname.clone()]);
                 let mut current_records = first_cnames;
                 for _ in 0..MAX_CNAME_CHAIN_DEPTH {
-                    let Some(target_name) = current_records
-                        .first()
-                        .and_then(|rec| rec.data().as_cname())
-                        .map(|cname| LowerName::from(&cname.0))
+                    let Some(RData::CNAME(cname)) = current_records.first().map(|rec| &rec.data)
                     else {
                         break;
                     };
+                    let target_name = LowerName::from(&cname.0);
                     if !visited.insert(target_name.clone()) {
                         break;
                     }
@@ -480,24 +478,14 @@ struct AuthoritativeAnswer {
 }
 
 fn encode_dns_response(request: &Message, answer: AuthoritativeAnswer) -> Option<Vec<u8>> {
-    let mut response = Message::new();
-    response.set_id(request.id());
-    response.set_message_type(MessageType::Response);
-    response.set_op_code(request.op_code());
-    response.set_authoritative(true);
-    response.set_recursion_desired(request.recursion_desired());
-    response.set_recursion_available(false);
-    response.set_response_code(answer.rcode);
-    for query in request.queries() {
-        response.add_query(query.clone());
-    }
-    for rec in answer.answers {
-        response.add_answer(rec);
-    }
-    for rec in answer.authority {
-        response.add_name_server(rec);
-    }
-    let max_size = if let Some(req_edns) = request.extensions() {
+    let mut response = Message::response(request.id, request.op_code);
+    response.metadata.authoritative = true;
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.metadata.response_code = answer.rcode;
+    response.queries.clone_from(&request.queries);
+    response.answers = answer.answers;
+    response.authorities = answer.authority;
+    let max_size = if let Some(req_edns) = &request.edns {
         let mut resp_edns = Edns::new();
         let advertised = req_edns
             .max_payload()
@@ -517,30 +505,15 @@ fn encode_dns_response(request: &Message, answer: AuthoritativeAnswer) -> Option
     }
 
     // Retry with TC=1 and empty answer/authority if response exceeded max UDP payload.
-    let mut truncated = Message::new();
-    truncated.set_id(request.id());
-    truncated.set_message_type(MessageType::Response);
-    truncated.set_op_code(request.op_code());
-    truncated.set_authoritative(true);
-    truncated.set_truncated(true);
-    truncated.set_recursion_desired(request.recursion_desired());
-    truncated.set_response_code(answer.rcode);
-    for query in request.queries() {
-        truncated.add_query(query.clone());
-    }
+    let mut truncated = response.truncate();
+    truncated.edns = None;
     truncated.to_vec().ok()
 }
 
 fn encode_error_response(request: &Message, rcode: ResponseCode) -> Option<Vec<u8>> {
-    let mut response = Message::new();
-    response.set_id(request.id());
-    response.set_message_type(MessageType::Response);
-    response.set_op_code(request.op_code());
-    response.set_recursion_desired(request.recursion_desired());
-    response.set_response_code(rcode);
-    for query in request.queries() {
-        response.add_query(query.clone());
-    }
+    let mut response = Message::error_msg(request.id, request.op_code, rcode);
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.queries.clone_from(&request.queries);
     response.to_vec().ok()
 }
 
@@ -549,10 +522,10 @@ fn encode_error_response(request: &Message, rcode: ResponseCode) -> Option<Vec<u
 pub fn resolve_authoritative_query(payload: &[u8]) -> Option<Vec<u8>> {
     QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
     let request = Message::from_bytes(payload).ok()?;
-    if request.op_code() != OpCode::Query {
+    if request.op_code != OpCode::Query {
         return encode_error_response(&request, ResponseCode::NotImp);
     }
-    let query = request.queries().first()?;
+    let query = request.queries.first()?;
     let qname = LowerName::new(query.name());
     let qtype = query.query_type();
 
@@ -784,12 +757,11 @@ mod tests {
     use super::*;
     use easytier::proto::core_config::{DnsRecordRaw, DnsRecordType};
     use easytier_core::config::toml::{DnsConfig, DnsZoneConfig};
-    use hickory_proto::op::Query;
+    use hickory_proto::op::{MessageType, Query};
 
     fn make_query(name: &str, rtype: RecordType) -> Vec<u8> {
-        let mut msg = Message::new();
-        msg.set_id(0x1234);
-        msg.set_recursion_desired(true);
+        let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(Name::from_str(name).unwrap(), rtype));
         msg.to_vec().unwrap()
     }
@@ -850,12 +822,12 @@ mod tests {
             &resolve_authoritative_query(&make_query("nas.mesh.lan.", RecordType::A)).unwrap(),
         )
         .unwrap();
-        assert_eq!(resp.response_code(), ResponseCode::NoError);
-        assert!(resp.authoritative());
-        assert_eq!(resp.answers().len(), 1);
+        assert_eq!(resp.response_code, ResponseCode::NoError);
+        assert!(resp.authoritative);
+        assert_eq!(resp.answers.len(), 1);
         assert_eq!(
-            resp.answers()[0].data(),
-            &RData::A(A(Ipv4Addr::new(10, 53, 176, 2)))
+            resp.answers[0].data,
+            RData::A(A(Ipv4Addr::new(10, 53, 176, 2)))
         );
 
         // 2. Cross-zone CNAME chain (web.svc.lan -> nas.mesh.lan -> 10.53.176.2)
@@ -863,12 +835,12 @@ mod tests {
             &resolve_authoritative_query(&make_query("web.svc.lan.", RecordType::A)).unwrap(),
         )
         .unwrap();
-        assert_eq!(cname_resp.response_code(), ResponseCode::NoError);
-        assert_eq!(cname_resp.answers().len(), 2);
-        assert_eq!(cname_resp.answers()[0].record_type(), RecordType::CNAME);
+        assert_eq!(cname_resp.response_code, ResponseCode::NoError);
+        assert_eq!(cname_resp.answers.len(), 2);
+        assert_eq!(cname_resp.answers[0].record_type(), RecordType::CNAME);
         assert_eq!(
-            cname_resp.answers()[1].data(),
-            &RData::A(A(Ipv4Addr::new(10, 53, 176, 2)))
+            cname_resp.answers[1].data,
+            RData::A(A(Ipv4Addr::new(10, 53, 176, 2)))
         );
 
         // 3. Wildcard synthesis (foo.app.svc.lan -> 10.53.176.9)
@@ -876,15 +848,12 @@ mod tests {
             &resolve_authoritative_query(&make_query("foo.app.svc.lan.", RecordType::A)).unwrap(),
         )
         .unwrap();
-        assert_eq!(wild_resp.response_code(), ResponseCode::NoError);
-        assert_eq!(wild_resp.answers().len(), 1);
+        assert_eq!(wild_resp.response_code, ResponseCode::NoError);
+        assert_eq!(wild_resp.answers.len(), 1);
+        assert_eq!(wild_resp.answers[0].name.to_string(), "foo.app.svc.lan.");
         assert_eq!(
-            wild_resp.answers()[0].name().to_string(),
-            "foo.app.svc.lan."
-        );
-        assert_eq!(
-            wild_resp.answers()[0].data(),
-            &RData::A(A(Ipv4Addr::new(10, 53, 176, 9)))
+            wild_resp.answers[0].data,
+            RData::A(A(Ipv4Addr::new(10, 53, 176, 9)))
         );
 
         // 4. TXT record
@@ -892,25 +861,25 @@ mod tests {
             &resolve_authoritative_query(&make_query("meta.svc.lan.", RecordType::TXT)).unwrap(),
         )
         .unwrap();
-        assert_eq!(txt_resp.response_code(), ResponseCode::NoError);
-        assert_eq!(txt_resp.answers().len(), 1);
+        assert_eq!(txt_resp.response_code, ResponseCode::NoError);
+        assert_eq!(txt_resp.answers.len(), 1);
 
         // 5. NODATA (AAAA for A-only record -> NoError + SOA)
         let nodata = Message::from_bytes(
             &resolve_authoritative_query(&make_query("nas.mesh.lan.", RecordType::AAAA)).unwrap(),
         )
         .unwrap();
-        assert_eq!(nodata.response_code(), ResponseCode::NoError);
-        assert!(nodata.answers().is_empty());
-        assert_eq!(nodata.name_servers().len(), 1);
+        assert_eq!(nodata.response_code, ResponseCode::NoError);
+        assert!(nodata.answers.is_empty());
+        assert_eq!(nodata.authorities.len(), 1);
 
         // 6. NXDOMAIN
         let nx = Message::from_bytes(
             &resolve_authoritative_query(&make_query("missing.mesh.lan.", RecordType::A)).unwrap(),
         )
         .unwrap();
-        assert_eq!(nx.response_code(), ResponseCode::NXDomain);
-        assert_eq!(nx.name_servers().len(), 1);
+        assert_eq!(nx.response_code, ResponseCode::NXDomain);
+        assert_eq!(nx.authorities.len(), 1);
 
         // 7. Non-local domain returns None
         assert!(resolve_authoritative_query(&make_query("example.com.", RecordType::A)).is_none());

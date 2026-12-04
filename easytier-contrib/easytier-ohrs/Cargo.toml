@@ -36,7 +36,7 @@ easytier-proto = { workspace = true, features = [
 ] }
 flate2 = "1.1"
 gethostname.workspace = true
-hickory-proto = { version = "0.25.2", default-features = false, features = ["text-parsing"] }
+hickory-proto = "0.26.4"
 ipnet = "2.10"
 napi-derive-ohos = "1.1"
 napi-ohos = { version = "1.1", default-features = false, features = [
