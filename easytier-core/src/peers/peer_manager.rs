@@ -81,6 +81,7 @@ use super::{
     util::shrink_dashmap,
 };
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
+use crate::peers::tunnel_admission::{TunnelAdmissionPolicy, TunnelDirection};
 use crate::proto::peer_rpc::{
     ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse, PeerIdentityType,
     PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
@@ -1609,6 +1610,17 @@ impl PeerManagerCore {
             .await
     }
 
+    /// Installs the host's tunnel admission policy. Call once, before start.
+    pub fn set_tunnel_admission_policy(
+        &self,
+        policy: Arc<dyn TunnelAdmissionPolicy>,
+    ) -> anyhow::Result<()> {
+        self.peer_connection_admission
+            .tunnel_admission
+            .set(policy)
+            .map_err(|_| anyhow::anyhow!("tunnel admission policy is already set"))
+    }
+
     pub(crate) async fn add_client_tunnel_with_peer_id_hint(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1979,6 +1991,8 @@ pub(crate) struct PeerConnectionAdmission {
     peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
     reserved_my_peer_id_map: DashMap<String, PeerId>,
+    /// Host policy checked before any handshake; unset admits every tunnel.
+    tunnel_admission: std::sync::OnceLock<Arc<dyn TunnelAdmissionPolicy>>,
 }
 
 impl PeerConnectionAdmission {
@@ -2000,7 +2014,20 @@ impl PeerConnectionAdmission {
             peer_session_store,
             recent_traffic,
             reserved_my_peer_id_map: DashMap::new(),
+            tunnel_admission: std::sync::OnceLock::new(),
         }
+    }
+
+    fn check_tunnel_admission(
+        &self,
+        tunnel: &dyn Tunnel,
+        direction: TunnelDirection,
+    ) -> Result<(), Error> {
+        let Some(policy) = self.tunnel_admission.get() else {
+            return Ok(());
+        };
+        let info = tunnel.info();
+        policy.admit(info.as_ref(), direction).map_err(Error::from)
     }
 
     pub async fn add_client_tunnel_with_peer_id_hint(
@@ -2009,6 +2036,7 @@ impl PeerConnectionAdmission {
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
     ) -> Result<(PeerId, PeerConnId), Error> {
+        self.check_tunnel_admission(tunnel.as_ref(), TunnelDirection::Outbound)?;
         let mut peer = PeerConn::new_with_peer_id_hint_and_origin(
             self.my_peer_id,
             self.context.clone(),
@@ -2061,6 +2089,7 @@ impl PeerConnectionAdmission {
         origin: PeerConnectionOrigin,
     ) -> Result<(PeerId, PeerConnId), Error> {
         tracing::info!("add tunnel as server start");
+        self.check_tunnel_admission(tunnel.as_ref(), TunnelDirection::Inbound)?;
         let resolved_remote_addr = tunnel.info().and_then(|info| info.resolved_remote_addr);
         check_resolved_remote_addr_not_from_virtual_network(&self.context, resolved_remote_addr)?;
 
@@ -3838,6 +3867,97 @@ mod tests {
             secure_mode: None,
             host_routing: HostRoutingPolicy::default(),
         }
+    }
+
+    async fn connect_over_ring(
+        server_policy: Option<Arc<dyn crate::peers::tunnel_admission::TunnelAdmissionPolicy>>,
+    ) -> (Result<(), Error>, Result<(), Error>) {
+        let mut managers = Vec::new();
+        for _ in 0..2 {
+            let (sender, _receiver) = host_packet_channel();
+            let manager = PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(portable_runtime_config("tunnel-admission")),
+                sender,
+            )
+            .unwrap();
+            manager.run().await.unwrap();
+            managers.push(manager);
+        }
+        if let Some(policy) = server_policy {
+            managers[1].set_tunnel_admission_policy(policy).unwrap();
+        }
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_result, server_result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                managers[0].add_client_tunnel(client),
+                managers[1].add_tunnel_as_server(server),
+            )
+        })
+        .await
+        .expect("admission must finish promptly");
+        (client_result.map(|_| ()), server_result)
+    }
+
+    #[tokio::test]
+    async fn tunnel_admission_policy_rejects_unlisted_inbound_tunnel_type() {
+        let policy = Arc::new(crate::peers::tunnel_admission::AllowedTunnelTypes::new([
+            "iroh",
+        ]));
+        let (client_result, server_result) = connect_over_ring(Some(policy)).await;
+
+        let error = server_result.expect_err("ring tunnel must be refused by an iroh-only policy");
+        assert!(error.to_string().contains("not admitted"), "{error}");
+        assert!(
+            client_result.is_err(),
+            "client handshake fails once the server drops the tunnel"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_tunnel_admission_policy_every_tunnel_is_admitted() {
+        let (client_result, server_result) = connect_over_ring(None).await;
+
+        client_result.unwrap();
+        server_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnel_admission_policy_rejects_unlisted_outbound_tunnel_type() {
+        let (sender, _receiver) = host_packet_channel();
+        let manager = PeerManagerCore::new_portable_for_test(
+            PortablePeerManagerConfig::new(portable_runtime_config("tunnel-admission")),
+            sender,
+        )
+        .unwrap();
+        manager.run().await.unwrap();
+        let policy = Arc::new(crate::peers::tunnel_admission::AllowedTunnelTypes::new([
+            "iroh",
+        ]));
+        manager.set_tunnel_admission_policy(policy).unwrap();
+
+        let (client, _server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let error = tokio::time::timeout(Duration::from_secs(5), manager.add_client_tunnel(client))
+            .await
+            .expect("an outbound refusal must not wait for a handshake")
+            .expect_err("ring tunnel must be refused by an iroh-only policy");
+        assert!(error.to_string().contains("Outbound"), "{error}");
+        assert!(error.to_string().contains("not admitted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tunnel_admission_policy_can_only_be_set_once() {
+        let (sender, _receiver) = host_packet_channel();
+        let manager = PeerManagerCore::new_portable_for_test(
+            PortablePeerManagerConfig::new(portable_runtime_config("tunnel-admission")),
+            sender,
+        )
+        .unwrap();
+        let policy = Arc::new(crate::peers::tunnel_admission::AllowedTunnelTypes::new([
+            "iroh",
+        ]));
+
+        manager.set_tunnel_admission_policy(policy.clone()).unwrap();
+        assert!(manager.set_tunnel_admission_policy(policy).is_err());
     }
 
     fn credential_secure_mode() -> crate::proto::common::SecureModeConfig {

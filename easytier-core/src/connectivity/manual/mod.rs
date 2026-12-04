@@ -58,6 +58,15 @@ pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     }
 }
 
+/// Checks a connector URL for one host: schemes the host connects as external
+/// tunnels are valid even when core has no built-in transport for them.
+pub(crate) fn validate_connector_url(url: &Url, external_supported: bool) -> anyhow::Result<()> {
+    if external_supported {
+        return Ok(());
+    }
+    validate_manual_url(url)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManualTransport {
     Tcp(TcpSocketPurpose),
@@ -181,10 +190,14 @@ where
         requested_url: Url,
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        validate_manual_url(&requested_url)?;
+        validate_connector_url(
+            &requested_url,
+            self.host.supports_external_tunnel(requested_url.scheme()),
+        )?;
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
+            |scheme| self.host.supports_external_tunnel(scheme),
         )
         .await?;
         if endpoint.url.scheme() == "ring" {
@@ -499,7 +512,7 @@ where
     }
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
-        validate_manual_url(&url)?;
+        validate_connector_url(&url, self.data.host.supports_external_tunnel(url.scheme()))?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -660,9 +673,12 @@ fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
             .is_client_url_alive(url)
 }
 
+/// Follows discovery URLs until one names a transport: a built-in one, or a
+/// scheme the host connects as an external tunnel (`is_external`).
 async fn resolve_manual_endpoint(
     resolver: &dyn ManualEndpointResolver,
     requested_url: Url,
+    is_external: impl Fn(&str) -> bool,
 ) -> anyhow::Result<ResolvedManualEndpoint> {
     let mut url = requested_url;
     let mut tunnel_prefixes = Vec::new();
@@ -671,7 +687,7 @@ async fn resolve_manual_endpoint(
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
-        if ManualTransport::from_url(&url).is_ok() {
+        if ManualTransport::from_url(&url).is_ok() || is_external(url.scheme()) {
             return Ok(ResolvedManualEndpoint {
                 url,
                 tunnel_prefixes,
@@ -764,7 +780,7 @@ async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Re
 where
     H: ManualConnectorHost,
 {
-    validate_manual_url(&url)?;
+    validate_connector_url(&url, data.host.supports_external_tunnel(url.scheme()))?;
     let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
     tracing::debug!(%url, "manual reconnect start");
     let normalized_url = match convert_idn_to_ascii(url.clone()) {
@@ -834,6 +850,7 @@ where
         resolve_manual_endpoint(
             data.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
+            |scheme| data.host.supports_external_tunnel(scheme),
         ),
     )
     .await?;
@@ -1150,6 +1167,9 @@ where
 }
 
 #[cfg(test)]
+mod external_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
@@ -1303,6 +1323,16 @@ mod tests {
     }
 
     #[test]
+    fn connector_url_accepts_external_scheme_only_when_host_supports_it() {
+        let url: Url = "memext://0123456789abcdef".parse().unwrap();
+        assert!(validate_connector_url(&url, true).is_ok());
+        assert!(validate_connector_url(&url, false).is_err());
+
+        let tcp: Url = "tcp://127.0.0.1:11010".parse().unwrap();
+        assert!(validate_connector_url(&tcp, false).is_ok());
+    }
+
+    #[test]
     fn manual_transport_maps_ip_protocols_to_their_socket_boundary() {
         let cases = [
             (
@@ -1352,6 +1382,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &ChainedEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1368,6 +1399,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &PlainRedirectChainResolver,
             "https://alias.example/".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1381,6 +1413,7 @@ mod tests {
         let error = resolve_manual_endpoint(
             &CyclingEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap_err();
