@@ -535,4 +535,54 @@ mod tests {
         assert!(client.read_eof && client.write_shutdown);
         assert!(server.read_eof && server.write_shutdown);
     }
+
+    #[tokio::test]
+    async fn dropping_stream_with_unread_data_reclaims_both_endpoints() {
+        let (client, mut server, _tasks) = connected_streams().await;
+        let id = client.conn_id;
+        let client_endpoint = client.endpoint.clone();
+        let server_endpoint = server.endpoint.clone();
+
+        // Leave the response queued on the client side, then discard it.
+        server.write_all(b"queued response").await.unwrap();
+        drop(client);
+
+        let error = tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        drop(server);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client_endpoint.conn_data(&id).is_some()
+                || server_endpoint.conn_data(&id).is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reset connection state was not reclaimed");
+    }
+
+    #[tokio::test]
+    async fn dropping_both_ends_concurrently_reclaims_both_endpoints() {
+        let (client, server, _tasks) = connected_streams().await;
+        let id = client.conn_id;
+        let client_endpoint = client.endpoint.clone();
+        let server_endpoint = server.endpoint.clone();
+
+        drop(client);
+        drop(server);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client_endpoint.conn_data(&id).is_some()
+                || server_endpoint.conn_data(&id).is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("concurrently reset connection state was not reclaimed");
+    }
 }

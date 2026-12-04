@@ -207,7 +207,7 @@ sys-locale.workspace = true
 
 service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", branch = "main" }
 
-kcp-sys = { git = "https://github.com/prnake/kcp-sys", rev = "25b7feb0638b31767a9435b7bea9f17064e7a6e9", optional = true }
+kcp-sys = { git = "https://github.com/prnake/kcp-sys", rev = "ef652f0ef6f9da597c9953afa48595bcf1c5bcef", optional = true }
 
 # for dns connector
 hickory-resolver = { version = "0.25.2", optional = true }
