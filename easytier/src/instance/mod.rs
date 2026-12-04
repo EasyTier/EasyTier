@@ -5,6 +5,7 @@ pub(crate) mod config;
 #[cfg(feature = "management")]
 pub(crate) mod config_storage;
 pub mod dns_server;
+pub mod external_transport;
 pub mod factory;
 pub mod host;
 mod runtime_executor;
