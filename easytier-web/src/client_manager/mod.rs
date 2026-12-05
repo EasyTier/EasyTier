@@ -1222,6 +1222,7 @@ mod tests {
             enable_manual_routes: Some(true),
             routes: vec!["10.60.0.0/16".to_string(), "10.61.0.0/16".to_string()],
             port_forwards: vec![PortForwardConfig {
+                comment: None,
                 bind_ip: "127.0.0.1".to_string(),
                 bind_port: 0,
                 dst_ip: "10.88.0.8".to_string(),

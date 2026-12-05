@@ -1297,6 +1297,7 @@ source = "web"
                 port_forwards: vec![PortForwardPatch {
                     action: ConfigPatchAction::Add as i32,
                     cfg: Some(PortForwardConfigPb {
+                        comment: None,
                         bind_addr: Some(
                             "127.0.0.1:18080"
                                 .parse::<std::net::SocketAddr>()
@@ -1435,6 +1436,7 @@ virtual_ip = "10.82.0.2/24"
                 port_forwards: vec![PortForwardPatch {
                     action: ConfigPatchAction::Add as i32,
                     cfg: Some(PortForwardConfigPb {
+                        comment: None,
                         bind_addr: Some(
                             "127.0.0.1:18080"
                                 .parse::<std::net::SocketAddr>()
@@ -3030,7 +3032,7 @@ virtual_ip = "10.82.0.2/24"
             });
             let config =
                 TomlConfig::new_from_str("instance_name = \"port-forward-reload\"").unwrap();
-            config.set_port_forwards(vec![forward(19491, 19381)]);
+            config.set_port_forwards(vec![forward(19491, 19381).into()]);
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
             let instance = CoreInstance::from_toml(
                 config,

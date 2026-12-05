@@ -787,6 +787,7 @@ mod tests {
 
     fn port_forward(bind_port: u32, dst_port: u32) -> PortForwardConfig {
         PortForwardConfig {
+            comment: None,
             bind_ip: "127.0.0.1".to_string(),
             bind_port,
             dst_ip: "10.144.0.1".to_string(),

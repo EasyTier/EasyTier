@@ -43,6 +43,7 @@ impl From<PortForwardConfig> for PortForwardConfigPb {
                 "udp" => SocketType::Udp as i32,
                 _ => SocketType::Tcp as i32,
             },
+            ..Default::default()
         }
     }
 }

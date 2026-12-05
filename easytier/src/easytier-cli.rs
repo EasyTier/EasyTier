@@ -2812,6 +2812,7 @@ impl<'a> CommandHandler<'a> {
                 port_forwards: vec![PortForwardPatch {
                     action: action.into(),
                     cfg: Some(PortForwardConfigPb {
+                        comment: None,
                         bind_addr: Some(bind_addr.into()),
                         dst_addr: dst_addr.map(Into::into),
                         socket_type: socket_type.into(),

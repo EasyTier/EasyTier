@@ -7,14 +7,52 @@ use std::{
 };
 
 use super::{DhcpConfig, normalize_secure_mode_config};
-pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig};
+pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig as PortForwardRule};
 use anyhow::Context;
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{acl::Acl, common::SecureModeConfig};
+use crate::proto::{
+    acl::Acl,
+    common::{PortForwardConfigPb, SecureModeConfig},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardConfig {
+    #[serde(flatten)]
+    pub rule: PortForwardRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+impl From<PortForwardRule> for PortForwardConfig {
+    fn from(rule: PortForwardRule) -> Self {
+        Self {
+            rule,
+            comment: None,
+        }
+    }
+}
+
+impl From<PortForwardConfigPb> for PortForwardConfig {
+    fn from(mut config: PortForwardConfigPb) -> Self {
+        Self {
+            comment: config.comment.take(),
+            rule: config.into(),
+        }
+    }
+}
+
+impl From<PortForwardConfig> for PortForwardConfigPb {
+    fn from(config: PortForwardConfig) -> Self {
+        Self {
+            comment: config.comment,
+            ..config.rule.into()
+        }
+    }
+}
 
 pub const DEFAULT_ET_DNS_ZONE: &str = "et.net.";
 
@@ -1994,14 +2032,18 @@ proto = "tcp"
                 .collect::<Vec<String>>()
         );
 
+        let [forward] = &ret.get_port_forwards()[..] else {
+            panic!("expected one port forward")
+        };
         assert_eq!(
-            vec![PortForwardConfig {
+            forward.rule,
+            PortForwardRule {
                 bind_addr: "0.0.0.0:11011".parse().unwrap(),
                 dst_addr: "192.168.94.33:11011".parse().unwrap(),
                 proto: "tcp".to_string(),
-            }],
-            ret.get_port_forwards()
+            }
         );
+        assert_eq!(forward.comment, None);
         println!("{}", ret.dump());
     }
 }

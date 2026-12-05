@@ -2013,6 +2013,7 @@ type PortForwardConfigPb struct {
 	BindAddr      *SocketAddr            `protobuf:"bytes,1,opt,name=bind_addr,json=bindAddr,proto3" json:"bind_addr,omitempty"`
 	DstAddr       *SocketAddr            `protobuf:"bytes,2,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
 	SocketType    SocketType             `protobuf:"varint,3,opt,name=socket_type,json=socketType,proto3,enum=common.SocketType" json:"socket_type,omitempty"`
+	Comment       *string                `protobuf:"bytes,4,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2066,6 +2067,13 @@ func (x *PortForwardConfigPb) GetSocketType() SocketType {
 		return x.SocketType
 	}
 	return SocketType_TCP
+}
+
+func (x *PortForwardConfigPb) GetComment() string {
+	if x != nil && x.Comment != nil {
+		return *x.Comment
+	}
+	return ""
 }
 
 type ProxyDstInfo struct {
@@ -2451,12 +2459,15 @@ const file_common_proto_rawDesc = "" +
 	"\vdisable_p2p\x18\n" +
 	" \x01(\bR\n" +
 	"disableP2p\x129\n" +
-	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\xaa\x01\n" +
+	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\xd5\x01\n" +
 	"\x13PortForwardConfigPb\x12/\n" +
 	"\tbind_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\bbindAddr\x12-\n" +
 	"\bdst_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\adstAddr\x123\n" +
 	"\vsocket_type\x18\x03 \x01(\x0e2\x12.common.SocketTypeR\n" +
-	"socketType\"=\n" +
+	"socketType\x12\x1d\n" +
+	"\acomment\x18\x04 \x01(\tH\x00R\acomment\x88\x01\x01B\n" +
+	"\n" +
+	"\b_comment\"=\n" +
 	"\fProxyDstInfo\x12-\n" +
 	"\bdst_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\adstAddr\"\xb7\x01\n" +
 	"\x10SecureModeConfig\x12\x18\n" +
@@ -2588,6 +2599,7 @@ func file_common_proto_init() {
 		(*SocketAddr_Ipv4)(nil),
 		(*SocketAddr_Ipv6)(nil),
 	}
+	file_common_proto_msgTypes[21].OneofWrappers = []any{}
 	file_common_proto_msgTypes[23].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
