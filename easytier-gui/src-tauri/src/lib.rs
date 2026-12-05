@@ -404,10 +404,12 @@ fn init_service(opts: Option<service::ServiceOptions>) -> Result<(), String> {
                 return Err("file_log_dir exists but is not a directory".to_string());
             }
 
-            service::install(args).map_err(|e| format!("{:#}", e))?;
+            // Installing a daemon writes to a root-owned location, so run it in the
+            // elevated helper rather than in this process.
+            run_elevated_service_op(&ServiceOp::Install(args))?;
         }
         None => {
-            service::uninstall().map_err(|e| format!("{:#}", e))?;
+            run_elevated_service_op(&ServiceOp::Uninstall)?;
         }
     }
     Ok(())
@@ -417,7 +419,12 @@ fn init_service(opts: Option<service::ServiceOptions>) -> Result<(), String> {
 fn set_service_status(_enable: bool) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        service::set_status(_enable).map_err(|e| format!("{:#}", e))?;
+        let op = if _enable {
+            ServiceOp::Start
+        } else {
+            ServiceOp::Stop
+        };
+        run_elevated_service_op(&op)?;
     }
     Ok(())
 }
@@ -717,6 +724,112 @@ fn check_sudo() -> bool {
     is_elevated
 }
 
+/// Service installation writes to system-owned locations (`/Library/LaunchDaemons`
+/// on macOS, `/etc/systemd/system` on Linux, the SCM database on Windows), which
+/// requires administrator rights. The GUI normally runs as the logged-in user, so
+/// those operations are re-executed through one short-lived elevated child instead
+/// of escalating the whole GUI.
+///
+/// The elevated child is this same binary invoked with `--service-op <op> <json>`,
+/// handled by [`run_service_op`], which performs exactly one operation and exits.
+/// Doing it this way keeps the elevated surface minimal: the child never creates a
+/// window, a webview, or a tray.
+#[cfg(not(target_os = "android"))]
+const SERVICE_OP_ARG: &str = "--service-op";
+
+#[cfg(not(target_os = "android"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+enum ServiceOp {
+    Install(service::ServiceOptions),
+    Uninstall,
+    Start,
+    Stop,
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_elevated_service_op(op: &ServiceOp) -> Result<(), String> {
+    let exe_path = get_exe_path();
+    let payload = serde_json::to_string(op).map_err(|e| e.to_string())?;
+
+    let mut stdcmd = std::process::Command::new(&exe_path);
+    stdcmd.arg(SERVICE_OP_ARG).arg(&payload);
+
+    let output = elevate::Command::new(stdcmd)
+        .output()
+        .map_err(|e| format!("failed to launch elevated helper: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("service operation failed with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+    Ok(())
+}
+
+/// Whether a system service is installed and running.
+///
+/// When the service is up, the daemon already holds the privileges needed for the
+/// TUN device and network configuration, and the GUI only has to act as a
+/// front-end talking to it over RPC. Escalating the GUI in that situation buys
+/// nothing and costs the user an admin password on every launch.
+#[cfg(not(target_os = "android"))]
+fn is_service_running() -> bool {
+    use easytier::service_manager::ServiceStatus;
+
+    // A failure here means the service manager is unavailable, which is exactly
+    // when the GUI should fall back to the elevated, self-contained mode.
+    matches!(service::status(), Ok(ServiceStatus::Running))
+}
+
+/// Decides whether the GUI may continue in the current, unprivileged process.
+///
+/// Returns `false` when the process has to re-execute itself as root first.
+#[cfg(not(target_os = "android"))]
+fn can_run_in_user_session() -> bool {
+    // Already root: nothing to escalate.
+    if elevate::Command::is_elevated() {
+        return true;
+    }
+
+    // Service-backed mode: the daemon owns the privileged work, so the GUI stays
+    // in the user session. This is what makes repeated launches free of the admin
+    // password prompt.
+    is_service_running()
+}
+
+/// Entry point for the elevated helper. Called from `main` before any GUI code
+/// runs, so an elevated child never touches the webview or the tray.
+#[cfg(not(target_os = "android"))]
+pub fn run_service_op(payload: &str) -> std::process::ExitCode {
+    let op: ServiceOp = match serde_json::from_str(payload) {
+        Ok(op) => op,
+        Err(e) => {
+            eprintln!("invalid service operation payload: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let result = match op {
+        ServiceOp::Install(opts) => service::install(opts),
+        ServiceOp::Uninstall => service::uninstall(),
+        ServiceOp::Start => service::set_status(true),
+        ServiceOp::Stop => service::set_status(false),
+    };
+
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // The parent reads this back and shows it to the user.
+            eprintln!("{e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 mod manager {
     use super::*;
     use async_trait::async_trait;
@@ -972,7 +1085,7 @@ pub fn run_gui() -> std::process::ExitCode {
     }
 
     #[cfg(not(target_os = "android"))]
-    if !check_sudo() {
+    if !can_run_in_user_session() && !check_sudo() {
         use std::process;
         process::exit(0);
     }
