@@ -600,11 +600,10 @@ impl
             && let Some(mut config) = response.config
         {
             let source = config_source_from_rpc(response.source);
-            let retain_saved_dns = session
-                .get_heartbeat_req()
-                .await
-                .is_none_or(|heartbeat| heartbeat.support_dns_config_patch != Some(true));
-            let saved = if retain_saved_dns || source.is_none() {
+            let heartbeat = session.get_heartbeat_req().await.unwrap_or_default();
+            let retain_saved_dns = heartbeat.support_dns_config_patch != Some(true);
+            let retain_comments = !heartbeat.support_port_forward_comments;
+            let saved = if retain_saved_dns || retain_comments || source.is_none() {
                 self.storage
                     .db()
                     .get_network_config(identify, &inst_id.to_string())
@@ -613,12 +612,28 @@ impl
             } else {
                 None
             };
-            if retain_saved_dns && let Some(saved) = &saved {
-                // The editor must retain DNS intent that this core cannot return.
-                config.dns = saved
+            if (retain_saved_dns || retain_comments)
+                && let Some(saved) = &saved
+            {
+                let mut saved = saved
                     .get_network_config()
-                    .map_err(RemoteClientError::PersistentError)?
-                    .dns;
+                    .map_err(RemoteClientError::PersistentError)?;
+                if retain_saved_dns {
+                    config.dns = saved.dns;
+                }
+                if retain_comments {
+                    for rule in &mut config.port_forwards {
+                        if let Some(index) = saved.port_forwards.iter().position(|r| {
+                            r.proto.eq_ignore_ascii_case(&rule.proto)
+                                && r.bind_ip == rule.bind_ip
+                                && r.bind_port == rule.bind_port
+                                && r.dst_ip == rule.dst_ip
+                                && r.dst_port == rule.dst_port
+                        }) {
+                            rule.comment = saved.port_forwards.remove(index).comment;
+                        }
+                    }
+                }
             }
             let source = source.unwrap_or_else(|| {
                 saved
@@ -1454,6 +1469,14 @@ mod tests {
         let saved = NetworkConfig {
             instance_id: Some(instance_id.to_string()),
             hostname: Some("dns-capability-host".to_owned()),
+            port_forwards: vec![PortForwardConfig {
+                proto: "tcp".into(),
+                bind_ip: "127.0.0.1".into(),
+                bind_port: 8000,
+                dst_ip: "10.0.0.1".into(),
+                dst_port: 80,
+                comment: Some("Admin".into()),
+            }],
             networking_method: Some(NetworkingMethod::Standalone as i32),
             dns: Some(easytier::proto::core_config::DnsConfigRaw {
                 domain: Some("retained.test".to_owned()),
@@ -1513,6 +1536,7 @@ mod tests {
             let mut observed = requests.lock().unwrap();
             let config = observed.runtime_config.as_mut().unwrap();
             config.dns = None;
+            config.port_forwards[0].comment = None;
             config.hostname = Some("observed-before-heartbeat".to_owned());
         }
         assert!(session.get_heartbeat_req().await.is_none());
@@ -1521,6 +1545,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editable.dns, saved.dns);
+        assert_eq!(editable.port_forwards, saved.port_forwards);
         assert_eq!(
             editable.hostname.as_deref(),
             Some("observed-before-heartbeat")
@@ -1548,6 +1573,7 @@ mod tests {
                         support_heartbeat_policy: true,
                         support_manual_routes_patch: true,
                         support_dns_config_patch: Some(supported),
+                        support_port_forward_comments: supported,
                         running_network_instances: vec![instance_id.into()],
                         ..Default::default()
                     },
@@ -1563,6 +1589,7 @@ mod tests {
             {
                 let mut observed = requests.lock().unwrap();
                 let config = observed.runtime_config.as_mut().unwrap();
+                config.port_forwards[0].comment = supported.then(|| "Observed".into());
                 config.dns = supported.then(|| easytier::proto::core_config::DnsConfigRaw {
                     domain: Some("observed.test".to_owned()),
                     ..Default::default()
@@ -1574,6 +1601,10 @@ mod tests {
                 .unwrap();
             assert_eq!(source, ConfigSource::User);
             assert_eq!(editable.hostname, saved.hostname);
+            assert_eq!(
+                editable.port_forwards[0].comment.as_deref(),
+                Some(if supported { "Observed" } else { "Admin" })
+            );
             assert_eq!(
                 editable.dns.as_ref().unwrap().domain.as_deref(),
                 Some(if supported {
