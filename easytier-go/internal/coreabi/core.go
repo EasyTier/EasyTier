@@ -97,6 +97,11 @@ func (core *Core) Create(
 	return nil
 }
 
+// Handle returns the guest instance handle created by Create.
+func (core *Core) Handle() uint64 {
+	return core.handle
+}
+
 func (core *Core) Start(ctx context.Context) error {
 	return core.callStatus(ctx, "easytier_instance_start")
 }

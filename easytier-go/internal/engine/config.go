@@ -10,6 +10,7 @@ import (
 )
 
 const createConfigVersion = 14
+const updateConfigVersion = 1
 const webClientConfigVersion = 1
 
 type createEnvelope struct {
@@ -62,6 +63,21 @@ func encodeCreateEnvelope(
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode EasyTier create envelope: %w", err)
+	}
+	return encoded, nil
+}
+
+func encodeEnvironmentUpdate(snapshot platform.EnvironmentSnapshot) ([]byte, error) {
+	environment, err := encodeEnvironmentSnapshot(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"version":     updateConfigVersion,
+		"environment": environment,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode EasyTier environment update: %w", err)
 	}
 	return encoded, nil
 }
