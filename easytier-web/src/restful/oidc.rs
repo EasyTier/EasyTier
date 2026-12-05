@@ -842,6 +842,64 @@ mod tests {
     }
 
     #[test]
+    fn rsa_id_tokens_require_valid_signature_nonce_and_audience() {
+        use CoreJwsSigningAlgorithm::{
+            RsaSsaPkcs1V15Sha256, RsaSsaPkcs1V15Sha384, RsaSsaPkcs1V15Sha512,
+        };
+        use chrono::DateTime;
+        use openidconnect::core::{CoreIdToken, CoreJsonWebKeySet};
+        use openidconnect::{ClaimsVerificationError, Nonce, SignatureVerificationError};
+
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            jwks: CoreJsonWebKeySet,
+            tokens: [String; 3],
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../tests/fixtures/rsa-id-tokens.json")).unwrap();
+        let nonce = Nonce::new("test-nonce".into());
+        for (encoded, alg) in fixture.tokens.iter().zip([
+            RsaSsaPkcs1V15Sha256,
+            RsaSsaPkcs1V15Sha384,
+            RsaSsaPkcs1V15Sha512,
+        ]) {
+            let verifier = |client_id: &str| {
+                let verifier = CoreIdTokenVerifier::new_public_client(
+                    ClientId::new(client_id.into()),
+                    IssuerUrl::new("https://issuer.example".into()).unwrap(),
+                    fixture.jwks.clone(),
+                )
+                .set_allowed_algs([alg.clone()])
+                .set_time_fn(|| DateTime::from_timestamp(1_700_000_060, 0).unwrap());
+                with_extra_audiences(verifier, &[])
+            };
+            let client = verifier("client");
+            let token: CoreIdToken = encoded.parse().unwrap();
+            token.claims(&client, &nonce).unwrap();
+            assert!(matches!(
+                token.claims(&client, &Nonce::new("other-nonce".into())),
+                Err(ClaimsVerificationError::InvalidNonce(_))
+            ));
+            assert!(matches!(
+                token.claims(&verifier("other-client"), &nonce),
+                Err(ClaimsVerificationError::InvalidAudience(_))
+            ));
+
+            let (signed_claims, signature) = encoded.rsplit_once('.').unwrap();
+            let first = if signature.starts_with('A') { 'B' } else { 'A' };
+            let tampered: CoreIdToken = format!("{signed_claims}.{first}{}", &signature[1..])
+                .parse()
+                .unwrap();
+            assert!(matches!(
+                tampered.claims(&client, &nonce),
+                Err(ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::CryptoError(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn extra_audiences_require_client_id_and_trust_for_every_other_audience() {
         use chrono::Utc;
         use clap::Parser;
