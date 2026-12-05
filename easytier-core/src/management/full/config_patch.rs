@@ -421,7 +421,11 @@ fn patch_port_forwards(config: &TomlConfig, patches: Vec<PortForwardPatch>) -> a
         })
         .collect::<Vec<_>>();
     trace_patchables(&patches);
-    config::patch_vec_by(&mut current, patches, |a, b| a.rule == b.rule);
+    config::patch_vec_by(&mut current, patches, |a, b| {
+        a.rule.proto.eq_ignore_ascii_case(&b.rule.proto)
+            && a.rule.bind_addr == b.rule.bind_addr
+            && a.rule.dst_addr == b.rule.dst_addr
+    });
     config.set_port_forwards(current);
     Ok(())
 }
@@ -663,9 +667,11 @@ mod tests {
             },
             comment: Some("Admin".into()),
         };
+        rule.rule.proto = "TCP".into();
         let mut other = rule.clone();
         other.rule.dst_addr.set_port(443);
         config.set_port_forwards(vec![rule.clone(), other.clone()]);
+        rule.rule.proto = "tcp".into();
         rule.comment = None;
         patch_port_forwards(
             &config,
