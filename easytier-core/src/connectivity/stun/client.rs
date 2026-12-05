@@ -186,6 +186,30 @@ pub(super) struct BindRequestResponse {
     latency_us: u32,
 }
 
+#[cfg(test)]
+impl BindRequestResponse {
+    pub(super) fn mock_for_test(
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+        mapped_socket_addr: Option<SocketAddr>,
+        real_ip_changed: bool,
+        real_port_changed: bool,
+    ) -> Self {
+        Self {
+            local_addr,
+            stun_server_addr: server_addr,
+            recv_from_addr: server_addr,
+            mapped_socket_addr,
+            changed_socket_addr: None,
+            change_ip: false,
+            change_port: false,
+            real_ip_changed,
+            real_port_changed,
+            latency_us: 1000,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StunClient<S> {
     stun_server: SocketAddr,
@@ -401,7 +425,7 @@ pub struct StunNatTypeDetectResult {
 }
 
 impl StunNatTypeDetectResult {
-    fn new(
+    pub(super) fn new(
         transport: StunTransport,
         source_addr: SocketAddr,
         stun_resps: Vec<BindRequestResponse>,
@@ -451,16 +475,28 @@ impl StunNatTypeDetectResult {
             == 1
     }
 
+    fn is_port_preserving_cone(&self) -> bool {
+        self.usable_stun_resp_count() >= 2
+            && self
+                .stun_resps
+                .iter()
+                .filter_map(|resp| resp.mapped_socket_addr.map(|addr| addr.port()))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1
+    }
+
     fn nat_type_udp(&self) -> NatType {
         if self.stun_server_count() < 2 {
             return NatType::Unknown;
         }
 
-        if self.is_cone() {
+        let is_cone = self.is_cone();
+        if is_cone || self.is_port_preserving_cone() {
             if self.has_ip_changed_resp() {
-                if self.is_open_internet() {
+                if is_cone && self.is_open_internet() {
                     NatType::OpenInternet
-                } else if self.is_no_pat() {
+                } else if is_cone && self.is_no_pat() {
                     NatType::NoPat
                 } else {
                     NatType::FullCone
@@ -1030,5 +1066,73 @@ mod tests {
             options.purpose,
             crate::socket::udp::UdpSocketPurpose::StunProbe
         );
+    }
+
+    fn udp_bind_resp(
+        server: &str,
+        mapped: Option<&str>,
+        real_ip_changed: bool,
+        real_port_changed: bool,
+    ) -> BindRequestResponse {
+        BindRequestResponse::mock_for_test(
+            "192.0.2.10:40000".parse().unwrap(),
+            server.parse().unwrap(),
+            mapped.map(|addr| addr.parse().unwrap()),
+            real_ip_changed,
+            real_port_changed,
+        )
+    }
+
+    #[test]
+    fn multi_wan_port_preserving_nat_is_classified_as_cone() {
+        let port_restricted = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), false, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.2:40000"), false, false),
+            ],
+        );
+        assert_eq!(port_restricted.nat_type(), NatType::PortRestricted);
+
+        let full_cone = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), true, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.2:40000"), false, false),
+            ],
+        );
+        assert_eq!(full_cone.nat_type(), NatType::FullCone);
+    }
+
+    #[test]
+    fn port_changing_keeps_symmetric_and_single_usable_is_not_port_preserving_cone() {
+        let mut sym = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40001"), false, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.1:40002"), false, false),
+            ],
+        );
+        assert_eq!(sym.nat_type(), NatType::Symmetric);
+        sym.extra_bind_test = Some(udp_bind_resp(
+            "192.0.2.3:3478",
+            Some("198.51.100.1:40003"),
+            false,
+            false,
+        ));
+        assert_eq!(sym.nat_type(), NatType::SymmetricEasyInc);
+
+        let single_usable = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), false, false),
+                udp_bind_resp("192.0.2.2:3478", None, false, false),
+            ],
+        );
+        assert!(!single_usable.is_port_preserving_cone());
     }
 }

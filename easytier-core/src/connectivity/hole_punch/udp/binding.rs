@@ -388,6 +388,47 @@ where
         }
         Ok(())
     }
+
+    async fn connect_with_socket_inner(
+        &self,
+        socket: Arc<HostUdpSocket<H>>,
+        remotes: &[SocketAddr],
+        hole_punch_tid: Option<u32>,
+    ) -> anyhow::Result<UdpPunchSocket> {
+        let socket_context = socket.socket_context();
+        let mut valid_remotes = Vec::with_capacity(remotes.len());
+        let mut first_err = None;
+        for &remote in remotes {
+            match self
+                .validate_socket_route(socket_context.clone(), remote)
+                .await
+            {
+                Ok(()) => valid_remotes.push(remote),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        let Some(&primary) = valid_remotes.first() else {
+            return Err(
+                first_err.unwrap_or_else(|| anyhow::anyhow!("missing remote socket address"))
+            );
+        };
+        let layer = self.session_layer(socket);
+        let session = if valid_remotes.len() == 1 && hole_punch_tid.is_none() {
+            layer.connect(primary).await?
+        } else {
+            layer
+                .connect_for_hole_punch(&valid_remotes, hole_punch_tid)
+                .await?
+        };
+        let peer_addr = session.peer_addr()?;
+        if !valid_remotes.contains(&peer_addr) {
+            self.validate_socket_route(socket_context, peer_addr)
+                .await?;
+            tracing::debug!(recv_addr = ?peer_addr, ?primary, "udp connect addr not match");
+        }
+        Ok(UdpPunchSocket::new(session, primary, layer))
+    }
 }
 
 #[async_trait]
@@ -442,18 +483,18 @@ where
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
     ) -> anyhow::Result<UdpPunchSocket> {
-        self.validate_socket_route(socket.socket_context(), remote)
-            .await?;
-        let layer = self.session_layer(socket);
-        let session = layer.connect(remote).await?;
-        if session.peer_addr()? != remote {
-            tracing::debug!(
-                recv_addr = ?session.peer_addr()?,
-                ?remote,
-                "udp connect addr not match"
-            );
-        }
-        Ok(UdpPunchSocket::new(session, remote, layer))
+        self.connect_with_socket_inner(socket, &[remote], None)
+            .await
+    }
+
+    async fn connect_with_hole_punch_socket(
+        &self,
+        socket: Arc<Self::Socket>,
+        remotes: &[SocketAddr],
+        hole_punch_tid: Option<u32>,
+    ) -> anyhow::Result<UdpPunchSocket> {
+        self.connect_with_socket_inner(socket, remotes, hole_punch_tid)
+            .await
     }
 }
 
