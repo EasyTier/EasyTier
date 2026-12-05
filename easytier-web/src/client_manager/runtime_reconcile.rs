@@ -126,20 +126,20 @@ fn diff_port_forwards(
 ) -> Vec<PortForwardPatch> {
     let mut patches = Vec::new();
     for cfg in unique_port_forwards(current, desired) {
-        let current_count = current.iter().filter(|item| *item == &cfg).count();
-        let desired_count = desired.iter().filter(|item| *item == &cfg).count();
-        if current_count == desired_count {
+        let current_rules = current.iter().filter(|item| item.rule == cfg.rule);
+        let desired_rules = desired.iter().filter(|item| item.rule == cfg.rule);
+        if current_rules.clone().eq(desired_rules.clone()) {
             continue;
         }
-        if current_count > 0 {
+        if current_rules.count() > 0 {
             patches.push(PortForwardPatch {
                 action: ConfigPatchAction::Remove as i32,
                 cfg: Some(cfg.clone().into()),
             });
         }
-        patches.extend((0..desired_count).map(|_| PortForwardPatch {
+        patches.extend(desired_rules.map(|rule| PortForwardPatch {
             action: ConfigPatchAction::Add as i32,
-            cfg: Some(cfg.clone().into()),
+            cfg: Some(rule.clone().into()),
         }));
     }
     patches
@@ -149,9 +149,9 @@ fn unique_port_forwards(
     current: &[RuntimePortForwardConfig],
     desired: &[RuntimePortForwardConfig],
 ) -> Vec<RuntimePortForwardConfig> {
-    let mut unique = Vec::new();
+    let mut unique: Vec<RuntimePortForwardConfig> = Vec::new();
     for cfg in current.iter().chain(desired.iter()) {
-        if !unique.contains(cfg) {
+        if !unique.iter().any(|item| cfg.rule == item.rule) {
             unique.push(cfg.clone());
         }
     }
@@ -1046,15 +1046,26 @@ mod tests {
 
     #[test]
     fn runtime_patch_reconciles_duplicate_port_forward_count() {
-        let current =
-            config_with_port_forwards(vec![port_forward(23000, 5174), port_forward(23000, 5174)]);
-        let desired = config_with_port_forwards(vec![port_forward(23000, 5174)]);
+        let rule = port_forward(23000, 5174);
+        let mut annotated = rule.clone();
+        annotated.comment = Some("Admin".into());
+        let current = config_with_port_forwards(vec![rule, annotated.clone()]);
+        let desired = config_with_port_forwards(vec![annotated]);
 
         let patch = web_source_runtime_patch(&current, &desired, false, true)
             .expect("build patch")
             .expect("hot patch");
 
         assert_eq!(patch.port_forwards.len(), 2);
+        assert_eq!(
+            patch.port_forwards[1]
+                .cfg
+                .as_ref()
+                .unwrap()
+                .comment
+                .as_deref(),
+            Some("Admin")
+        );
         assert_eq!(
             patch_port(&patch.port_forwards[0]),
             (

@@ -421,7 +421,7 @@ fn patch_port_forwards(config: &TomlConfig, patches: Vec<PortForwardPatch>) -> a
         })
         .collect::<Vec<_>>();
     trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
+    config::patch_vec_by(&mut current, patches, |a, b| a.rule == b.rule);
     config.set_port_forwards(current);
     Ok(())
 }
@@ -649,6 +649,34 @@ mod tests {
     use super::*;
     use crate::config::toml::{VpnPortalClientConfig, VpnPortalConfig};
     use easytier_proto::api::manage::VpnPortalClientConfig as ClientPb;
+
+    #[test]
+    fn remove_port_forward_ignores_comment_but_matches_destination() {
+        use crate::config::toml::{PortForwardConfig, PortForwardRule};
+
+        let config = TomlConfig::default();
+        let mut rule = PortForwardConfig {
+            rule: PortForwardRule {
+                proto: "tcp".into(),
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                dst_addr: "10.0.0.1:80".parse().unwrap(),
+            },
+            comment: Some("Admin".into()),
+        };
+        let mut other = rule.clone();
+        other.rule.dst_addr.set_port(443);
+        config.set_port_forwards(vec![rule.clone(), other.clone()]);
+        rule.comment = None;
+        patch_port_forwards(
+            &config,
+            vec![PortForwardPatch {
+                action: ConfigPatchAction::Remove as i32,
+                cfg: Some(rule.into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(config.get_port_forwards(), vec![other]);
+    }
 
     fn portal_config() -> TomlConfig {
         let config = TomlConfig::default();

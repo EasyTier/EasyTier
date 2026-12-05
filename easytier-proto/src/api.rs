@@ -48,6 +48,14 @@ pub mod config {
     where
         T: PartialEq,
     {
+        patch_vec_by(v, patches, T::eq)
+    }
+
+    pub fn patch_vec_by<T>(
+        v: &mut Vec<T>,
+        patches: Vec<Patchable<T>>,
+        matches: impl Fn(&T, &T) -> bool,
+    ) {
         for patch in patches {
             match patch.action {
                 Some(ConfigPatchAction::Add) => {
@@ -57,7 +65,7 @@ pub mod config {
                 }
                 Some(ConfigPatchAction::Remove) => {
                     if let Some(value) = patch.value {
-                        v.retain(|x| x != &value);
+                        v.retain(|x| !matches(x, &value));
                     }
                 }
                 Some(ConfigPatchAction::Clear) => {
