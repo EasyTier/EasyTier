@@ -42,6 +42,7 @@ use crate::peers::{
 };
 use crate::{
     config::PeerId,
+    foundation::stats::CounterHandle,
     packet::{PacketType, ZCPacket},
     peers::conn::peer_session::{PeerSessionStore, SessionKey, UpsertResponderSessionReturn},
     peers::error::Error,
@@ -291,6 +292,7 @@ pub struct PeerConn {
     #[allow(dead_code)]
     tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
     sink: MpscTunnelSender,
+    send_queue_full: Option<CounterHandle>,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
@@ -403,6 +405,7 @@ impl PeerConn {
 
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
             sink,
+            send_queue_full: None,
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
@@ -1474,6 +1477,10 @@ impl PeerConn {
         self.sink.set_network_slots(slots);
     }
 
+    pub(super) fn set_send_queue_full_counter(&mut self, counter: CounterHandle) {
+        self.send_queue_full = Some(counter);
+    }
+
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
         // A slow ordinary queue must not stall a shared packet dispatcher.
         // Drop the current item (including its whole RPC batch) on overflow.
@@ -1489,7 +1496,11 @@ impl PeerConn {
             result
         };
         if let Err(error) = result {
-            if !matches!(error, TunnelError::BufferFull) {
+            if matches!(error, TunnelError::BufferFull) {
+                if let Some(counter) = &self.send_queue_full {
+                    counter.inc();
+                }
+            } else {
                 self.close_event_notifier.notify_close();
             }
             return Err(error.into());
@@ -1641,7 +1652,11 @@ mod fec_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{peers::test_support::NoopPeerContext, tunnel::ring::create_ring_tunnel_pair};
+    use crate::{
+        foundation::stats::{LabelSet, MetricName, StatsManager},
+        peers::test_support::NoopPeerContext,
+        tunnel::ring::create_ring_tunnel_pair,
+    };
     use futures::FutureExt;
 
     #[tokio::test]
@@ -1662,6 +1677,10 @@ mod tests {
             );
             let network_slots = Arc::new(tokio::sync::Semaphore::new(1));
             conn.set_network_queue_slots(network_slots.clone());
+            let stats = StatsManager::new();
+            conn.set_send_queue_full_counter(
+                stats.get_counter(MetricName::PeerSendQueueFull, LabelSet::new()),
+            );
             let packet = |kind| {
                 let mut packet = ZCPacket::new_with_payload(b"queued");
                 packet.fill_peer_manager_hdr(1, 2, kind as u8);
@@ -1737,6 +1756,14 @@ mod tests {
                 "a full heartbeat queue must keep its waiting behavior"
             );
             assert!(!conn.is_closed(), "{tunnel_type}");
+            // One per rejected send, a whole batch included; waiting
+            // heartbeats are not rejections.
+            assert!(
+                stats
+                    .export_prometheus()
+                    .contains("peer_send_queue_full 2\n"),
+                "{tunnel_type}"
+            );
         }
     }
 
