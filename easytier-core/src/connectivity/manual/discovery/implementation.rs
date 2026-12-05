@@ -1166,7 +1166,10 @@ mod tests {
             },
         );
 
-        let endpoint = resolve_manual_endpoint(&resolver, "http://first.example/".parse().unwrap())
+        let endpoint =
+            resolve_manual_endpoint(&resolver, "http://first.example/".parse().unwrap(), |_| {
+                false
+            })
             .await
             .unwrap();
 

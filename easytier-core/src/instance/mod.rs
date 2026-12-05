@@ -305,6 +305,8 @@ where
     pub instance_runtime: Arc<dyn InstanceRuntimeHost>,
     pub events: Arc<dyn CoreEventSink>,
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    /// Optional policy restricting which tunnels may become peers.
+    pub tunnel_admission: Option<Arc<dyn crate::peers::tunnel_admission::TunnelAdmissionPolicy>>,
     #[cfg(feature = "wrapped-transport")]
     pub wrapped_transports: WrappedTransportEngines,
     pub protocol: Option<Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>>,
@@ -366,6 +368,7 @@ where
             instance_runtime: Arc::new(()),
             events: Arc::new(()),
             credential_storage: None,
+            tunnel_admission: None,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports: WrappedTransportEngines::default(),
             protocol: None,
@@ -557,6 +560,9 @@ where
             adapters.credential_storage.take(),
             foreign_rpc_registrar,
         )?);
+        if let Some(policy) = adapters.tunnel_admission.take() {
+            peer_manager.set_tunnel_admission_policy(policy)?;
+        }
         let config = config.connectivity;
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())
@@ -578,6 +584,7 @@ where
             instance_runtime,
             events,
             credential_storage: _,
+            tunnel_admission: _,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transports,
             protocol,

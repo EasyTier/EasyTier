@@ -161,6 +161,19 @@ where
         schemes = schemes.support("unix", ListenerKind::External);
     }
     schemes = schemes.disable_ipv6_shadow("faketcp");
+    // Native crates may add transports that own their sockets (for example
+    // iroh). Any configured scheme the external factory claims, and that core
+    // does not already plan itself, becomes an external listener.
+    if let Some(factory) = external_factory {
+        for url in &config.urls {
+            let scheme = url.scheme();
+            if schemes.classify(url).is_none() && factory.supports_scheme(scheme) {
+                schemes = schemes
+                    .support(scheme, ListenerKind::External)
+                    .disable_ipv6_shadow(scheme);
+            }
+        }
+    }
 
     let plan = plan_listeners(config.request(self_id), &schemes);
     let mut transports = Vec::new();
@@ -473,3 +486,7 @@ mod tests {
         assert_eq!(listener_url_bind_device(&url), Some("eth+test".to_owned()));
     }
 }
+
+#[cfg(test)]
+#[path = "plan_external_tests.rs"]
+mod plan_external_tests;
