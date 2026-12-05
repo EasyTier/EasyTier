@@ -4,8 +4,9 @@ use std::sync::Arc;
 use super::wait_for_public_ipv6_provider_reconcile_event;
 
 use crate::common::ifcfg::{
-    RouteMessage, RouteType, add_ipv6_ndp_proxy, get_interface_index, list_ipv6_ndp_proxy,
-    list_ipv6_route_messages, remove_ipv6_ndp_proxy,
+    AddressMessage, RouteMessage, RouteType, add_ipv6_ndp_proxy, get_interface_index,
+    list_ipv6_address_messages, list_ipv6_ndp_proxy, list_ipv6_route_messages,
+    remove_ipv6_ndp_proxy,
 };
 use crate::common::netns::NetNS;
 use crate::common::{
@@ -179,6 +180,39 @@ struct DetectedDefaultRouteIpv6Interface {
     ifindex: u32,
     address: std::net::Ipv6Addr,
     prefix: Ipv6Cidr,
+    lifetime: Ipv6AddressLifetime,
+}
+
+/// Address state used to rank addresses whose prefixes are equally specific.
+///
+/// After an upstream router changes its delegated prefix without withdrawing the
+/// old one, the WAN interface keeps both SLAAC addresses until the old one
+/// expires. Prefer the address the kernel still considers preferred, and among
+/// those the one with the longest remaining preferred lifetime (the newest
+/// prefix). Static addresses report an infinite lifetime and keep winning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ipv6AddressLifetime {
+    deprecated: bool,
+    tentative: bool,
+    /// Remaining preferred lifetime in seconds; `u32::MAX` means forever.
+    preferred: u32,
+}
+
+impl Ipv6AddressLifetime {
+    const PERMANENT: Self = Self {
+        deprecated: false,
+        tentative: false,
+        preferred: u32::MAX,
+    };
+
+    /// Smaller is better.
+    fn rank(self) -> (bool, bool, std::cmp::Reverse<u32>) {
+        (
+            self.deprecated,
+            self.tentative,
+            std::cmp::Reverse(self.preferred),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +221,7 @@ struct DefaultRouteIpv6InterfaceCandidate {
     ifindex: u32,
     address: std::net::Ipv6Addr,
     prefix_len: u8,
+    lifetime: Ipv6AddressLifetime,
 }
 
 fn default_route_ifindices(routes: &[DetectedIpv6Route]) -> std::collections::BTreeSet<u32> {
@@ -231,52 +266,79 @@ fn select_default_route_ipv6_interfaces(
                 ifindex: candidate.ifindex,
                 address: candidate.address,
                 prefix,
+                lifetime: candidate.lifetime,
             })
         })
         .collect()
+}
+
+fn default_route_ipv6_interface_candidate(
+    message: &AddressMessage,
+    wan_ifindices: &std::collections::BTreeSet<u32>,
+) -> Option<DefaultRouteIpv6InterfaceCandidate> {
+    if !wan_ifindices.contains(&message.ifindex()) || message.is_dad_failed() {
+        return None;
+    }
+    let std::net::IpAddr::V6(address) = message.address()? else {
+        return None;
+    };
+    let interface_name = nix::net::if_::if_indextoname(message.ifindex())
+        .ok()?
+        .into_string()
+        .ok()?;
+
+    Some(DefaultRouteIpv6InterfaceCandidate {
+        interface_name,
+        ifindex: message.ifindex(),
+        address,
+        prefix_len: message.prefix_len(),
+        lifetime: Ipv6AddressLifetime {
+            deprecated: message.is_deprecated(),
+            tentative: message.is_tentative(),
+            preferred: message
+                .cache_info()
+                .map_or(Ipv6AddressLifetime::PERMANENT.preferred, |info| {
+                    info.preferred
+                }),
+        },
+    })
 }
 
 fn detect_default_route_ipv6_interfaces(
     routes: &[DetectedIpv6Route],
     max_prefix_len: u8,
 ) -> Vec<DetectedDefaultRouteIpv6Interface> {
-    use crate::common::network::ip_mask_to_prefix;
-    use nix::ifaddrs::getifaddrs;
-    use nix::sys::socket::SockaddrLike;
-
     let wan_ifindices = default_route_ifindices(routes);
     if wan_ifindices.is_empty() {
         return Vec::new();
     }
 
-    let Ok(interfaces) = getifaddrs() else {
-        return Vec::new();
+    // getifaddrs() hides address lifetimes and flags, which are needed to tell a
+    // stale prefix from the current one, so read the addresses over netlink.
+    let addresses = match list_ipv6_address_messages() {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            tracing::debug!(?error, "failed to query linux ipv6 addresses");
+            return Vec::new();
+        }
     };
 
-    let candidates = interfaces
-        .filter_map(|iface| {
-            let address = iface.address?;
-            let netmask = iface.netmask?;
-            let ifindex = get_interface_index(&iface.interface_name).ok()?;
-
-            if address.family()? != nix::sys::socket::AddressFamily::Inet6 {
-                return None;
-            }
-
-            let ipv6_addr = address.as_sockaddr_in6()?.ip();
-            let netmask_ip = netmask.as_sockaddr_in6()?.ip();
-            let prefix_len = ip_mask_to_prefix(std::net::IpAddr::V6(netmask_ip)).ok()?;
-
-            Some(DefaultRouteIpv6InterfaceCandidate {
-                interface_name: iface.interface_name,
-                ifindex,
-                address: ipv6_addr,
-                prefix_len,
-            })
-        })
+    let candidates = addresses
+        .iter()
+        .filter_map(|message| default_route_ipv6_interface_candidate(message, &wan_ifindices))
         .collect::<Vec<_>>();
 
     select_default_route_ipv6_interfaces(candidates, &wan_ifindices, max_prefix_len)
+}
+
+fn default_route_ipv6_interface_rank(
+    iface: &DetectedDefaultRouteIpv6Interface,
+) -> (u8, (bool, bool, std::cmp::Reverse<u32>), u32) {
+    (
+        iface.prefix.network_length(),
+        iface.lifetime.rank(),
+        iface.ifindex,
+    )
 }
 
 fn select_public_ipv6_prefix_from_default_route_interfaces(
@@ -284,7 +346,7 @@ fn select_public_ipv6_prefix_from_default_route_interfaces(
 ) -> Option<DetectedPublicIpv6Prefix> {
     let iface = candidates
         .into_iter()
-        .min_by_key(|iface| (iface.prefix.network_length(), iface.ifindex))?;
+        .min_by_key(default_route_ipv6_interface_rank)?;
     Some(DetectedPublicIpv6Prefix {
         prefix: iface.prefix,
         ndp_target: Some(PublicIpv6NdpTarget {
@@ -332,7 +394,7 @@ fn detect_configured_prefix_ndp_proxy_target(
             ipv6_cidr_contains_cidr(iface.prefix, prefix)
                 || (iface.prefix.network_length() == 128 && prefix.contains(&iface.address))
         })
-        .min_by_key(|iface| (iface.prefix.network_length(), iface.ifindex))
+        .min_by_key(default_route_ipv6_interface_rank)
         .map(|iface| PublicIpv6NdpTarget {
             wan_interface: iface.interface_name,
         })
@@ -710,7 +772,7 @@ mod tests {
     use crate::common::ifcfg::RouteType;
 
     use super::{
-        DefaultRouteIpv6InterfaceCandidate, DetectedIpv6Route,
+        DefaultRouteIpv6InterfaceCandidate, DetectedIpv6Route, Ipv6AddressLifetime,
         detect_public_ipv6_prefix_from_interfaces, detect_public_ipv6_prefix_from_routes,
         detect_public_ipv6_prefix_linux, ensure_linux_ipv6_forwarding_at_paths,
         ensure_public_ipv6_provider_supported, select_default_route_ipv6_interfaces,
@@ -809,7 +871,33 @@ mod tests {
             ifindex,
             address: address.parse().unwrap(),
             prefix_len,
+            lifetime: Ipv6AddressLifetime::PERMANENT,
         }
+    }
+
+    fn slaac_candidate(
+        address: &str,
+        deprecated: bool,
+        tentative: bool,
+        preferred: u32,
+    ) -> DefaultRouteIpv6InterfaceCandidate {
+        DefaultRouteIpv6InterfaceCandidate {
+            lifetime: Ipv6AddressLifetime {
+                deprecated,
+                tentative,
+                preferred,
+            },
+            ..iface_candidate("wan0", 2, address, 64)
+        }
+    }
+
+    fn select_slaac_prefix(
+        candidates: Vec<DefaultRouteIpv6InterfaceCandidate>,
+    ) -> Option<cidr::Ipv6Cidr> {
+        let wan_ifindices = [2u32].into_iter().collect();
+        detected_prefix(select_public_ipv6_prefix_from_default_route_interfaces(
+            select_default_route_ipv6_interfaces(candidates, &wan_ifindices, 64),
+        ))
     }
 
     #[test]
@@ -1151,6 +1239,117 @@ mod tests {
 
         assert_eq!(detected.prefix, "2001:db9:2222::/48".parse().unwrap());
         assert_eq!(detected.ndp_target.unwrap().wan_interface, "wan2");
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_prefers_newest_prefix_after_renumbering() {
+        // The router rebooted and delegated a new /64 without withdrawing the old
+        // one, so the WAN keeps both SLAAC addresses. The stale prefix is listed
+        // first and must not win the tie on prefix length.
+        let selected = select_slaac_prefix(vec![
+            slaac_candidate("2001:db8:1111::1", false, false, 51_700),
+            slaac_candidate("2001:db8:2222::1", false, false, 137_900),
+        ]);
+        assert_eq!(selected, Some("2001:db8:2222::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_prefers_non_deprecated_address() {
+        let selected = select_slaac_prefix(vec![
+            slaac_candidate("2001:db8:1111::1", true, false, 86_400),
+            slaac_candidate("2001:db8:2222::1", false, false, 600),
+        ]);
+        assert_eq!(selected, Some("2001:db8:2222::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_keeps_deprecated_address_as_last_resort() {
+        let selected =
+            select_slaac_prefix(vec![slaac_candidate("2001:db8:1111::1", true, false, 0)]);
+        assert_eq!(selected, Some("2001:db8:1111::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_ranks_tentative_after_ready_address() {
+        let selected = select_slaac_prefix(vec![
+            slaac_candidate("2001:db8:1111::1", false, true, 137_900),
+            slaac_candidate("2001:db8:2222::1", false, false, 51_700),
+        ]);
+        assert_eq!(selected, Some("2001:db8:2222::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_static_address_beats_slaac() {
+        let selected = select_slaac_prefix(vec![
+            slaac_candidate("2001:db8:1111::1", false, false, 137_900),
+            iface_candidate("wan0", 2, "2001:db8:2222::1", 64),
+        ]);
+        assert_eq!(selected, Some("2001:db8:2222::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_select_public_ipv6_prefix_length_still_takes_precedence() {
+        let selected = select_slaac_prefix(vec![
+            slaac_candidate("2001:db8:1111::1", false, false, 137_900),
+            DefaultRouteIpv6InterfaceCandidate {
+                prefix_len: 56,
+                ..slaac_candidate("2001:db8:2222::1", false, false, 600)
+            },
+        ]);
+        assert_eq!(selected, Some("2001:db8:2222::/56".parse().unwrap()));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn test_detect_public_ipv6_prefix_from_interfaces_prefers_fresh_kernel_address() {
+        let wan_if = test_iface_name("rn");
+        let _wan = ScopedDummyLink::new(&wan_if);
+
+        // Add the fresh prefix first so the stale one is dumped ahead of it.
+        run_ip(&[
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:2222::1/64",
+            "dev",
+            &wan_if,
+            "valid_lft",
+            "172800",
+            "preferred_lft",
+            "137900",
+        ]);
+        run_ip(&[
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:1111::1/64",
+            "dev",
+            &wan_if,
+            "valid_lft",
+            "86400",
+            "preferred_lft",
+            "51700",
+        ]);
+        run_ip(&[
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:3333::1/64",
+            "dev",
+            &wan_if,
+            "valid_lft",
+            "172800",
+            "preferred_lft",
+            "0",
+        ]);
+
+        let ifindex = crate::common::ifcfg::get_interface_index(&wan_if).unwrap();
+        let routes = vec![route(None, None, Some(ifindex), RouteType::Unicast)];
+
+        let detected = detect_public_ipv6_prefix_from_interfaces(&routes)
+            .expect("fallback should select the default-route interface");
+        assert_eq!(detected.prefix, "2001:db8:2222::/64".parse().unwrap());
+        assert_eq!(detected.ndp_target.unwrap().wan_interface, wan_if);
     }
 
     #[serial_test::serial]
