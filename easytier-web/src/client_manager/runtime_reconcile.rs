@@ -125,6 +125,23 @@ fn diff_port_forwards(
     desired: &[RuntimePortForwardConfig],
 ) -> Vec<PortForwardPatch> {
     let mut patches = Vec::new();
+    // Removing and appending an edited entry would move it to the end. Apply
+    // the ordered list in one patch; the gateway still sees the same rules.
+    if current
+        .iter()
+        .map(|cfg| &cfg.rule)
+        .eq(desired.iter().map(|cfg| &cfg.rule))
+    {
+        patches.push(PortForwardPatch {
+            action: ConfigPatchAction::Clear as i32,
+            cfg: None,
+        });
+        patches.extend(desired.iter().map(|cfg| PortForwardPatch {
+            action: ConfigPatchAction::Add as i32,
+            cfg: Some(cfg.clone().into()),
+        }));
+        return patches;
+    }
     for cfg in unique_port_forwards(current, desired) {
         let current_rules = current.iter().filter(|item| item.rule == cfg.rule);
         let desired_rules = desired.iter().filter(|item| item.rule == cfg.rule);
@@ -1042,6 +1059,30 @@ mod tests {
                 SocketType::Tcp as i32
             )
         );
+    }
+
+    #[test]
+    fn editing_a_port_forward_comment_preserves_list_order() {
+        let current =
+            config_with_port_forwards(vec![port_forward(8000, 80), port_forward(8001, 81)]);
+        let mut desired = current.clone();
+        desired.port_forwards[0].comment = Some("Admin".into());
+        let patch = web_source_runtime_patch(&current, &desired, false, true)
+            .unwrap()
+            .unwrap();
+        let mut rules = normalized_port_forwards(&current).unwrap();
+        easytier::proto::api::config::patch_vec(
+            &mut rules,
+            patch
+                .port_forwards
+                .into_iter()
+                .map(|p| easytier::proto::api::config::Patchable {
+                    action: ConfigPatchAction::try_from(p.action).ok(),
+                    value: p.cfg.map(Into::into),
+                })
+                .collect(),
+        );
+        assert_eq!(rules, normalized_port_forwards(&desired).unwrap());
     }
 
     #[test]
