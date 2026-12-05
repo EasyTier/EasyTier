@@ -288,3 +288,145 @@ func TestClosedHandleCompletesQueuedStreamWrite(t *testing.T) {
 		t.Fatalf("queued write error = %v, want net.ErrClosed", err)
 	}
 }
+
+type repeatReadConn struct {
+	payload []byte
+}
+
+func (c *repeatReadConn) Read(b []byte) (int, error) {
+	return copy(b, c.payload), nil
+}
+
+func (*repeatReadConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (*repeatReadConn) Close() error                     { return nil }
+func (*repeatReadConn) LocalAddr() net.Addr              { return streamTestAddr("local") }
+func (*repeatReadConn) RemoteAddr() net.Addr             { return streamTestAddr("remote") }
+func (*repeatReadConn) SetDeadline(time.Time) error      { return nil }
+func (*repeatReadConn) SetReadDeadline(time.Time) error  { return nil }
+func (*repeatReadConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestStreamReadReusesBufferAndReleasesOnClose(t *testing.T) {
+	const handle uint64 = 1
+	connection := newControlledReadConn()
+	runtime := New(context.Background(), Options{
+		InitialStreams: map[uint64]net.Conn{handle: connection},
+	})
+	defer runtime.Close()
+
+	var firstPtr *byte
+	for i := uint64(1); i <= 2; i++ {
+		if err := runtime.StartRead(handle, i, 64); err != nil {
+			t.Fatalf("start read %d: %v", i, err)
+		}
+		request := waitForReadRequest(t, connection)
+		request.result <- controlledReadResult{data: []byte("hello")}
+		waitForCompletion(t, runtime)
+
+		var got []byte
+		if err := runtime.TakeReadInto(i, func(chunk []byte) {
+			if len(chunk) > 0 {
+				if firstPtr == nil {
+					firstPtr = &chunk[0]
+				} else if &chunk[0] != firstPtr {
+					t.Fatalf("expected read buffer to be reused across operations")
+				}
+			}
+			got = append(got, chunk...)
+		}); err != nil {
+			t.Fatalf("take read %d: %v", i, err)
+		}
+		if string(got) != "hello" {
+			t.Fatalf("read %d = %q, want %q", i, string(got), "hello")
+		}
+	}
+
+	runtime.mu.Lock()
+	stream := runtime.streams[handle]
+	if cap(stream.readBuf) < 64 {
+		runtime.mu.Unlock()
+		t.Fatalf("readBuf capacity = %d, want >= 64", cap(stream.readBuf))
+	}
+	runtime.mu.Unlock()
+
+	if err := runtime.CloseHandle(handle); err != nil {
+		t.Fatalf("close stream handle: %v", err)
+	}
+	runtime.mu.Lock()
+	released := stream.readBuf == nil
+	runtime.mu.Unlock()
+	if !released {
+		t.Fatalf("expected readBuf to be released after closing idle stream")
+	}
+}
+
+func TestTakeReadIntoSupportsPartialReads(t *testing.T) {
+	const handle uint64 = 1
+	connection := newControlledReadConn()
+	runtime := New(context.Background(), Options{
+		InitialStreams: map[uint64]net.Conn{handle: connection},
+	})
+	defer runtime.Close()
+
+	if err := runtime.StartRead(handle, 1, 5); err != nil {
+		t.Fatalf("start first read: %v", err)
+	}
+	request := waitForReadRequest(t, connection)
+	if err := runtime.CancelOperation(1); err != nil {
+		t.Fatalf("cancel first read: %v", err)
+	}
+	if err := runtime.StartRead(handle, 2, 2); err != nil {
+		t.Fatalf("start second read: %v", err)
+	}
+	if err := runtime.StartRead(handle, 3, 3); err != nil {
+		t.Fatalf("start third read: %v", err)
+	}
+	request.result <- controlledReadResult{data: []byte("abcde")}
+
+	waitForCompletion(t, runtime)
+	var first, second string
+	if err := runtime.TakeReadInto(2, func(chunk []byte) {
+		first = string(chunk)
+	}); err != nil {
+		t.Fatalf("take second read: %v", err)
+	}
+	if err := runtime.TakeReadInto(3, func(chunk []byte) {
+		second = string(chunk)
+	}); err != nil {
+		t.Fatalf("take third read: %v", err)
+	}
+	if first != "ab" || second != "cde" {
+		t.Fatalf("partial reads = (%q, %q), want (%q, %q)", first, second, "ab", "cde")
+	}
+}
+
+func BenchmarkStreamRead64KiB(b *testing.B) {
+	const handle uint64 = 1
+	conn := &repeatReadConn{payload: make([]byte, 1400)}
+	r := New(context.Background(), Options{
+		InitialStreams: map[uint64]net.Conn{handle: conn},
+	})
+	defer r.Close()
+	dst := make([]byte, 65536)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		op := uint64(i + 1)
+		if err := r.StartRead(handle, op, 65536); err != nil {
+			b.Fatal(err)
+		}
+		for {
+			n := 0
+			err := r.TakeReadInto(op, func(chunk []byte) {
+				n = copy(dst, chunk)
+			})
+			if err == ErrPending {
+				<-r.Completions()
+				continue
+			}
+			if err != nil || n != 1400 {
+				b.Fatalf("TakeReadInto: len=%d err=%v", n, err)
+			}
+			break
+		}
+	}
+}
