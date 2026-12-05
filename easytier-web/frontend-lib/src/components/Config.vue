@@ -453,7 +453,7 @@ function removeVpnPortalClient(index: number) {
                 <div class="flex flex-col gap-2 grow p-fluid">
                   <label for="listener_urls">{{ t('listener_urls') }}</label>
                   <UrlListInput v-model="curNetwork.listener_urls" :protos="listenerProtos"
-                    :add-label="t('add_listener_url')" placeholder="0.0.0.0" />
+                    :add-label="t('add_listener_url')" placeholder="0.0.0.0" allow-zero-port />
                 </div>
               </div>
 
