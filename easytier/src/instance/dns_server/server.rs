@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use cidr::Ipv4Inet;
-#[cfg(target_os = "linux")]
-use hickory_proto::op::{Header, ResponseCode};
 use hickory_proto::op::{MessageType, OpCode};
 use hickory_proto::rr;
 use hickory_proto::rr::{LowerName, RecordType};
@@ -40,8 +38,6 @@ pub struct Server {
     local_zones: LocalZones,
     general_config: GeneralConfig,
     udp_local_addr: Option<SocketAddr>,
-    #[cfg(target_os = "linux")]
-    loopback_server: tokio::sync::OnceCell<ServerFuture<CatalogRequestHandler>>,
 }
 
 type LocalZones = Arc<RwLock<BTreeMap<LowerName, Arc<InMemoryAuthority>>>>;
@@ -171,14 +167,6 @@ impl Authority for LocalAuthority {
 
 struct CatalogRequestHandler {
     catalog: Arc<RwLock<Catalog>>,
-    #[cfg(target_os = "linux")]
-    loopback: Option<LoopbackPolicy>,
-}
-
-#[cfg(target_os = "linux")]
-struct LoopbackPolicy {
-    local_ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
-    forwards: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait::async_trait]
@@ -188,33 +176,6 @@ impl RequestHandler for CatalogRequestHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        #[cfg(target_os = "linux")]
-        if let Some(policy) = &self.loopback {
-            let selected =
-                select_authority(&self.catalog, request, Some(&policy.local_ipv4_addresses)).await;
-            let _permit = if selected.forwarding {
-                match policy.forwards.try_acquire() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        let mut response_handle = response_handle;
-                        return response_handle
-                            .send_response(super::server_instance::servfail_message(request))
-                            .await
-                            .unwrap_or_else(|_| {
-                                let mut header = Header::response_from_request(request.header());
-                                header.set_response_code(ResponseCode::ServFail);
-                                header.into()
-                            });
-                    }
-                }
-            } else {
-                None
-            };
-            return selected
-                .catalog
-                .handle_request(request, response_handle)
-                .await;
-        }
         select_authority(&self.catalog, request, None)
             .await
             .catalog
@@ -355,8 +316,6 @@ impl Server {
         let catalog = Arc::new(RwLock::new(catalog));
         let handler = CatalogRequestHandler {
             catalog: catalog.clone(),
-            #[cfg(target_os = "linux")]
-            loopback: None,
         };
         let server = ServerFuture::new(handler);
 
@@ -366,8 +325,6 @@ impl Server {
             local_zones,
             general_config: config.general().clone(),
             udp_local_addr: None,
-            #[cfg(target_os = "linux")]
-            loopback_server: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -436,38 +393,6 @@ impl Server {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) async fn listen_on_loopback(
-        &self,
-        address: SocketAddr,
-        local_ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
-        forwards: Arc<tokio::sync::Semaphore>,
-    ) -> Result<()> {
-        anyhow::ensure!(address.ip().is_loopback(), "DNS listener requires loopback");
-        self.loopback_server
-            .get_or_try_init(|| async {
-                let tcp = TcpListener::bind(address)
-                    .await
-                    .with_context(|| format!("Failed to bind system DNS TCP at {address}"))?;
-                let udp = UdpSocket::bind(tcp.local_addr()?)
-                    .await
-                    .with_context(|| format!("Failed to bind system DNS UDP at {address}"))?;
-
-                let mut server = ServerFuture::new(CatalogRequestHandler {
-                    catalog: self.catalog.clone(),
-                    loopback: Some(LoopbackPolicy {
-                        local_ipv4_addresses,
-                        forwards,
-                    }),
-                });
-                server.register_listener(tcp, Duration::from_secs(5));
-                server.register_socket(udp);
-                Ok::<_, anyhow::Error>(server)
-            })
-            .await?;
-        Ok(())
-    }
-
     #[cfg(test)]
     pub async fn shutdown(&mut self) -> Result<()> {
         self.server.shutdown_gracefully().await?;
@@ -480,16 +405,11 @@ impl Server {
 
     #[cfg(target_os = "linux")]
     pub async fn set_forwarder_from_resolv_conf(&self, text: &str) -> Result<()> {
-        use hickory_proto::xfer::Protocol;
         use hickory_resolver::config::NameServerConfigGroup;
 
         let upstream = super::system_config::resolv_conf::takeover_upstream(text)?;
-        let original = resolv_conf::Config::parse(text.as_bytes())?;
         let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(text)?;
-        let mut name_servers = NameServerConfigGroup::from_ips_clear(&[upstream], 53, true);
-        if original.use_vc {
-            name_servers.retain(|server| server.protocol == Protocol::Tcp);
-        }
+        let name_servers = NameServerConfigGroup::from_ips_clear(&[upstream], 53, true);
         let authority = ForwardAuthority::builder_with_config(
             ForwardConfig {
                 name_servers,

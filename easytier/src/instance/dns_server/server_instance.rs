@@ -239,15 +239,8 @@ impl MagicDnsServerInstanceData {
             self.system_dns_guards.lock().unwrap().extend(guards);
             let configer = configer.clone();
             let system_dns_domains = self.system_dns_domains.clone();
-            let nameserver = std::net::IpAddr::from(self.fake_ip);
-            #[cfg(target_os = "linux")]
-            let nameserver = if configer.needs_resolv_conf_recovery() {
-                super::system_config::resolv_conf::SYSTEM_DNS_ADDRESS.ip()
-            } else {
-                nameserver
-            };
             let cfg = OSConfig {
-                nameservers: vec![nameserver.to_string()],
+                nameservers: vec![self.fake_ip.to_string()],
                 search_domains: vec![domains[0].clone()],
                 match_domains: domains.clone(),
             };
@@ -520,16 +513,7 @@ impl MagicDnsQueryResolver for MagicDnsServerInstanceData {
     }
 }
 
-pub(super) fn servfail_message<'a>(
-    request: &'a MessageRequest,
-) -> MessageResponse<
-    'a,
-    'a,
-    impl Iterator<Item = &'a hickory_proto::rr::Record> + Send,
-    impl Iterator<Item = &'a hickory_proto::rr::Record> + Send,
-    impl Iterator<Item = &'a hickory_proto::rr::Record> + Send,
-    impl Iterator<Item = &'a hickory_proto::rr::Record> + Send,
-> {
+fn servfail_response(request: &MessageRequest) -> Option<Vec<u8>> {
     let mut header = Header::response_from_request(request.header());
     header.set_response_code(ResponseCode::ServFail);
     let mut response = MessageResponseBuilder::from_message_request(request);
@@ -543,12 +527,9 @@ pub(super) fn servfail_message<'a>(
         }
         response.edns(edns);
     }
-    response.build_no_records(header)
-}
-
-fn servfail_response(request: &MessageRequest) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(512);
-    servfail_message(request)
+    response
+        .build_no_records(header)
         .destructive_emit(&mut BinEncoder::new(&mut bytes))
         .ok()?;
     Some(bytes)
@@ -856,17 +837,6 @@ impl MagicDnsServerInstance {
         };
         let configured = async {
             self.data.prepare_system_dns().await?;
-            #[cfg(target_os = "linux")]
-            if configer.needs_resolv_conf_recovery() {
-                self.data
-                    .dns_server
-                    .listen_on_loopback(
-                        super::system_config::resolv_conf::SYSTEM_DNS_ADDRESS,
-                        self.data.local_ipv4_addresses.clone(),
-                        self.packet_filter.forwarding_limiter(),
-                    )
-                    .await?;
-            }
             *self.data.system_dns_state.lock().unwrap() = SystemDnsState::Ready;
             self.data.init_zones().await
         }
@@ -1436,34 +1406,12 @@ mod tests {
             let tun_dns = "100.100.100.101:53"
                 .parse::<std::net::SocketAddr>()
                 .unwrap();
-            #[cfg(target_os = "linux")]
-            let loopback_dns = {
-                let address = rpc_address();
-                data.dns_server
-                    .listen_on_loopback(
-                        address,
-                        data.local_ipv4_addresses.clone(),
-                        server.packet_filter.forwarding_limiter(),
-                    )
-                    .await
-                    .unwrap();
-                address
-            };
-            let dns_endpoints = [
-                tun_dns,
-                #[cfg(target_os = "linux")]
-                loopback_dns,
-            ];
 
             let mut buffer = [0; 4096];
             let mut pending = Vec::new();
             for index in 0..128 {
-                let socket = send_query(
-                    dns_endpoints[index % dns_endpoints.len()],
-                    &format!("slow{index}.example.org."),
-                    RecordType::A,
-                )
-                .await;
+                let socket =
+                    send_query(tun_dns, &format!("slow{index}.example.org."), RecordType::A).await;
                 let mut reply = [0; 4096];
                 let forwarded = tokio::time::timeout(Duration::from_secs(1), async {
                     tokio::select! {
@@ -1494,13 +1442,11 @@ mod tests {
                 "forwarding overloaded after {} pending queries",
                 pending.len()
             );
-            for address in dns_endpoints {
-                let overloaded = send_query(address, "overload.example.org.", RecordType::A).await;
-                assert_eq!(
-                    receive(&overloaded).await.response_code(),
-                    ResponseCode::ServFail
-                );
-            }
+            let overloaded = send_query(tun_dns, "overload.example.org.", RecordType::A).await;
+            assert_eq!(
+                receive(&overloaded).await.response_code(),
+                ResponseCode::ServFail
+            );
             let (slow, mut forwarded, source) = pending.remove(0);
 
             // Publication and local queries finish with forwarding saturated.
@@ -1508,22 +1454,20 @@ mod tests {
                 data.update_dns_record(controller(4001), request("10.0.0.8/24"))
                     .await
                     .unwrap();
-                for address in dns_endpoints {
-                    let local = send_query(address, "node.et.net.", RecordType::A).await;
-                    let response = receive(&local).await;
-                    assert_eq!(response.answers().len(), 1);
-                    assert_eq!(
-                        response.answers()[0].data().as_a().unwrap().0,
-                        Ipv4Addr::new(10, 0, 0, 8)
-                    );
-                    let reverse =
-                        send_query(address, "42.100.100.100.in-addr.arpa.", RecordType::PTR).await;
-                    let response = receive(&reverse).await;
-                    assert_eq!(response.response_code(), ResponseCode::NoError);
-                    assert!(response.answers().is_empty());
-                    assert_eq!(response.name_servers()[0].record_type(), RecordType::SOA);
-                    assert!(response.authoritative());
-                }
+                let local = send_query(tun_dns, "node.et.net.", RecordType::A).await;
+                let response = receive(&local).await;
+                assert_eq!(response.answers().len(), 1);
+                assert_eq!(
+                    response.answers()[0].data().as_a().unwrap().0,
+                    Ipv4Addr::new(10, 0, 0, 8)
+                );
+                let reverse =
+                    send_query(tun_dns, "42.100.100.100.in-addr.arpa.", RecordType::PTR).await;
+                let response = receive(&reverse).await;
+                assert_eq!(response.response_code(), ResponseCode::NoError);
+                assert!(response.answers().is_empty());
+                assert_eq!(response.name_servers()[0].record_type(), RecordType::SOA);
+                assert!(response.authoritative());
             })
             .await
             .unwrap();
@@ -1543,7 +1487,7 @@ mod tests {
             assert_eq!(receive(&slow).await.response_code(), ResponseCode::NXDomain);
 
             // A pending reply from the old resolver cannot cross replacement.
-            let (cancelled, mut forwarded, source) = pending.remove(dns_endpoints.len() - 1);
+            let (cancelled, mut forwarded, source) = pending.remove(0);
             tokio::time::timeout(Duration::from_secs(1), server.clean_env())
                 .await
                 .unwrap();
@@ -1585,9 +1529,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn external_resolver_replacement_keeps_live_publication_available() {
-            use super::super::super::system_config::resolv_conf::{
-                ResolvConfConfigurator, SYSTEM_DNS_ADDRESS,
-            };
+            use super::super::super::system_config::resolv_conf::ResolvConfConfigurator;
 
             for (poll_first, symlink, marked) in [
                 (true, false, false),
@@ -1600,10 +1542,9 @@ mod tests {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("resolv.conf");
                 std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
-                let system = Arc::new(ResolvConfConfigurator::new(path.clone()));
                 let (core, _packets) = build_test_core(get_mock_global_ctx()).await;
                 let mut data = data_with(None).await;
-                data.system_config = Some(system.clone());
+                data.system_config = Some(Arc::new(ResolvConfConfigurator::new(path.clone())));
                 *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
                 let data = Arc::new(data);
                 let address = rpc_address();
@@ -1616,26 +1557,26 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                system
-                    .set_dns(&OSConfig {
-                        nameservers: vec![SYSTEM_DNS_ADDRESS.ip().to_string()],
-                        search_domains: vec!["et.net.".to_owned()],
-                        match_domains: vec!["et.net.".to_owned()],
-                    })
-                    .unwrap();
-                *data.system_dns_state.lock().unwrap() = SystemDnsState::Ready;
-                *data.system_dns_domains.lock().unwrap() = vec!["et.net.".to_owned()];
+                server.enable_system_dns().await;
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap(),
+                    SystemDnsState::Ready
+                );
 
                 let saved = std::fs::read_to_string(&path).unwrap();
                 let journal_path = directory.path().join(".easytier-dns/recovery.json");
                 let journal = std::fs::read(&journal_path).unwrap();
-                let local = format!("nameserver {}\n", SYSTEM_DNS_ADDRESS.ip());
+                let local = format!("nameserver {}\n", data.fake_ip);
+                assert!(saved.contains(&local));
                 for uncertain in [
                     vec![0xff],
                     saved
                         .replace(
                             &local,
-                            "nameserver ::ffff:127.0.0.101\nnameserver 192.0.2.54\n",
+                            &format!(
+                                "nameserver ::ffff:{}\nnameserver 192.0.2.54\n",
+                                data.fake_ip
+                            ),
                         )
                         .into_bytes(),
                     saved.replace(&local, "").into_bytes(),

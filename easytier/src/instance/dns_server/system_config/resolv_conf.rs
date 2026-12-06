@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::IpAddr,
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
@@ -18,8 +18,6 @@ const HEADER: &str =
 const OWNER_PREFIX: &str = "# EasyTier DNS ownership: ";
 const RECOVERY_DIRECTORY: &str = ".easytier-dns";
 const ORIGINAL_BACKUP: &str = "original.conf";
-pub(in crate::instance::dns_server) const SYSTEM_DNS_ADDRESS: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 101), 53));
 
 #[derive(Debug, thiserror::Error)]
 #[error("resolv.conf was replaced outside EasyTier")]
@@ -313,8 +311,8 @@ impl ResolverState {
     }
 }
 
-/// A plain resolv.conf cannot route domains. Route all DNS through the local
-/// Magic DNS listener, whose root forwarder retains the original nameservers.
+/// A plain resolv.conf cannot route domains. Route all DNS through the Magic
+/// DNS fake IP, whose root forwarder retains the original nameserver.
 /// Managed files and local stubs need their own verified integration.
 pub struct ResolvConfConfigurator {
     path: PathBuf,
@@ -852,6 +850,11 @@ fn has_only_nonlocal_upstreams(config: &resolv_conf::Config) -> bool {
 pub(in crate::instance::dns_server) fn takeover_upstream(content: &str) -> io::Result<IpAddr> {
     ResolvConfConfigurator::validate_original(content)?;
     let original = resolv_conf::Config::parse(content.as_bytes()).map_err(io::Error::other)?;
+    if original.use_vc {
+        return Err(io::Error::other(
+            "The Magic DNS endpoint cannot serve TCP-only resolv.conf queries",
+        ));
+    }
     if original.trust_ad {
         return Err(io::Error::other(
             "Automatic Magic DNS is disabled for resolv.conf with trust-ad",
@@ -891,7 +894,7 @@ mod tests {
     fn configures_forwarding_search_options_and_restores_original() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("resolv.conf");
-        let original = "# original\nnameserver 192.0.2.53\nsearch . lan.test\noptions timeout:1 attempts:2 ndots:2 use-vc\n";
+        let original = "# original\nnameserver 192.0.2.53\nsearch . lan.test\noptions timeout:1 attempts:2 ndots:2\n";
         fs::write(&path, original)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
         let configurator = ResolvConfConfigurator::new(path.clone());
@@ -904,7 +907,7 @@ mod tests {
         assert!(applied.contains("nameserver 100.100.100.101\n"));
         assert!(!applied.contains("nameserver 192.0.2.53\n"));
         assert!(applied.contains("search et.net . lan.test\n"));
-        assert!(applied.contains("options timeout:1 attempts:2 ndots:2 use-vc\n"));
+        assert!(applied.contains("options timeout:1 attempts:2 ndots:2\n"));
         assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o640);
         assert_eq!(
             configurator.original_resolv_conf()?,
@@ -1292,6 +1295,7 @@ mod tests {
             "nameserver fe80::1%eth0\n",
             "nameserver 100.100.100.101\n",
             "nameserver ::ffff:100.100.100.101\n",
+            "nameserver 192.0.2.53\noptions timeout:1 use-vc\n",
             "nameserver 192.0.2.53\noptions timeout:1 trust-ad\n",
             "nameserver 192.0.2.53\noptions timeout:1 no-reload\n",
             "nameserver 192.0.2.53\noptions timeout:1 no-reload:1\n",
@@ -1299,6 +1303,7 @@ mod tests {
         ] {
             fs::write(&path, content)?;
             let configurator = ResolvConfConfigurator::new(path.clone());
+            assert!(configurator.check_support().is_err());
             assert!(configurator.original_resolv_conf().is_err());
             assert!(configurator.set_dns(&config()).is_err());
             configurator.close()?;

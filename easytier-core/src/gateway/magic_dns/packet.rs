@@ -132,10 +132,6 @@ impl MagicDnsResolverRegistration {
         Self { pipeline, state }
     }
 
-    pub fn forwarding_limiter(&self) -> Arc<Semaphore> {
-        self.state.forwards.clone()
-    }
-
     pub async fn close(self) {
         self.pipeline.close();
         let mut tasks = self.state.stop();
