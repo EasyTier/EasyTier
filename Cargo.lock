@@ -2586,6 +2586,7 @@ dependencies = [
  "resolv-conf",
  "rstest",
  "rust-i18n",
+ "rustix 1.1.5",
  "rustls",
  "seahash",
  "serde",

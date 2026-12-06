@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -9,6 +11,7 @@ use std::{
 };
 
 use hickory_resolver::system_conf::parse_resolv_conf;
+use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
 use serde::{Deserialize, Serialize};
 
 use super::{OSConfig, SystemConfig};
@@ -29,6 +32,60 @@ pub(in crate::instance::dns_server) struct ResolverReplaced {
 #[error("automatic resolv.conf takeover requires a regular file, not a symlink")]
 struct ResolverSymlink;
 
+#[derive(Default, PartialEq, Eq)]
+struct ExtendedAttributes(BTreeMap<CString, Vec<u8>>);
+
+impl ExtendedAttributes {
+    fn list_size(file: &File) -> io::Result<usize> {
+        match flistxattr(file, &mut [0_u8; 0]) {
+            Err(rustix::io::Errno::NOTSUP) => Ok(0),
+            result => Ok(result?),
+        }
+    }
+
+    fn read(file: &File) -> io::Result<Self> {
+        let mut names = vec![0; Self::list_size(file)?];
+        let mut attributes = Self::default();
+        if names.is_empty() {
+            return Ok(attributes);
+        }
+        let length = flistxattr(file, &mut names)?;
+        for name in names[..length].split_inclusive(|byte| *byte == 0) {
+            let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
+            let mut value = vec![0; fgetxattr(file, name, &mut [0_u8; 0])?];
+            let length = fgetxattr(file, name, &mut value)?;
+            if length > value.len() {
+                return Err(io::Error::other("resolv.conf extended attributes changed"));
+            }
+            value.truncate(length);
+            attributes.0.insert(name.to_owned(), value);
+        }
+        Ok(attributes)
+    }
+
+    fn copy_to(&self, file: &File) -> io::Result<()> {
+        let existing = Self::read(file)?;
+        for (name, value) in &self.0 {
+            if matches!(name.as_bytes(), b"security.ima" | b"security.evm") {
+                return Err(io::Error::other(
+                    "Cannot preserve a file integrity attribute across resolv.conf recovery",
+                ));
+            }
+            if existing.0.get(name) != Some(value) {
+                fsetxattr(file, name.as_c_str(), value, XattrFlags::empty())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolverAccess<'a> {
+    Read,
+    Replace,
+    Restore(&'a ExtendedAttributes),
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ResolverFile {
@@ -42,44 +99,45 @@ struct ResolverFile {
 
 impl ResolverFile {
     fn read(path: &Path) -> io::Result<Self> {
-        Self::read_file(path, false)
+        Self::read_file(path, ResolverAccess::Read)
     }
 
-    fn read_for_replacement(path: &Path) -> io::Result<Self> {
-        Self::read_file(path, true)
-    }
-
-    fn read_file(path: &Path, replacing: bool) -> io::Result<Self> {
+    fn open(path: &Path) -> io::Result<File> {
         if fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(io::Error::other(ResolverSymlink));
         }
-        let mut file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::Error::other(
-                "Magic DNS requires a regular, unshared resolv.conf file",
-            ));
-        }
-        if replacing {
-            // Atomic replacement creates a new inode. Until attributes can be
-            // preserved, refuse to discard SELinux labels, ACLs or other xattrs.
-            // Ordinary upstream reads do not require changing this metadata.
-            let size = unsafe { nix::libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
-            if size > 0 {
+            .open(path)
+    }
+
+    fn read_file(path: &Path, access: ResolverAccess<'_>) -> io::Result<Self> {
+        let mut file = Self::open(path)?;
+        let snapshot = Self::snapshot(&mut file)?;
+        match access {
+            ResolverAccess::Replace if ExtendedAttributes::list_size(&file)? != 0 => {
                 return Err(io::Error::other(format!(
                     "{} has extended attributes; preserving it instead of replacing system DNS",
                     path.display(),
                 )));
             }
-            if size < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(nix::libc::ENOTSUP) {
-                    return Err(error);
-                }
+            ResolverAccess::Restore(attributes)
+                if ExtendedAttributes::read(&file)? != *attributes =>
+            {
+                return Err(io::Error::other("resolv.conf extended attributes changed"));
             }
+            _ => {}
+        }
+        Ok(snapshot)
+    }
+
+    fn snapshot(file: &mut File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "Magic DNS requires a regular, unshared resolv.conf file",
+            ));
         }
         let mut content = String::new();
         file.read_to_string(&mut content)?;
@@ -263,7 +321,7 @@ impl RecoveryStore {
 
     fn remove(&self, record: &RecoveryRecord) -> io::Result<()> {
         let temporary = self.directory.join(&record.temporary);
-        match ResolverFile::read_for_replacement(&temporary) {
+        match ResolverFile::read(&temporary) {
             Ok(current) if current == record.pending => fs::remove_file(&temporary)?,
             Ok(_) => {
                 return Err(io::Error::other(
@@ -284,6 +342,11 @@ struct ResolverState {
     applied: Option<ResolverFile>,
     recovery: Option<RecoveryStore>,
     relinquished: Option<bool>,
+}
+
+enum ReplacementContents {
+    Managed(String),
+    Original,
 }
 
 impl ResolverState {
@@ -441,8 +504,12 @@ impl ResolvConfConfigurator {
         Ok(content)
     }
 
-    fn verify_replacement_target(&self, record: &RecoveryRecord) -> io::Result<()> {
-        let current = self.read_current(true)?;
+    fn verify_replacement_target(
+        &self,
+        record: &RecoveryRecord,
+        access: ResolverAccess<'_>,
+    ) -> io::Result<()> {
+        let current = self.read_current(access)?;
         if current.as_ref() == Some(&record.previous) {
             return Ok(());
         }
@@ -461,8 +528,26 @@ impl ResolvConfConfigurator {
         recovery: &RecoveryStore,
         original: &ResolverFile,
         expected: &ResolverFile,
-        content: String,
+        contents: ReplacementContents,
     ) -> io::Result<ResolverFile> {
+        let (content, attributes) = match &contents {
+            ReplacementContents::Managed(content) => (content.as_str(), None),
+            ReplacementContents::Original => {
+                let mut current = ResolverFile::open(&self.path)?;
+                if ResolverFile::snapshot(&mut current)? != *expected {
+                    return Err(io::Error::other(
+                        "resolv.conf changed outside EasyTier; preserving it",
+                    ));
+                }
+                (
+                    original.content.as_str(),
+                    Some(ExtendedAttributes::read(&current)?),
+                )
+            }
+        };
+        let access = attributes
+            .as_ref()
+            .map_or(ResolverAccess::Replace, ResolverAccess::Restore);
         let name = format!("resolver-{}", uuid::Uuid::new_v4());
         let temporary = recovery.directory.join(&name);
         let result = (|| {
@@ -478,8 +563,16 @@ impl ResolvConfConfigurator {
             }
             file.write_all(content.as_bytes())?;
             file.set_permissions(fs::Permissions::from_mode(expected.mode & 0o7777))?;
+            if let Some(attributes) = &attributes {
+                attributes.copy_to(&file)?;
+            }
             file.sync_all()?;
-            let replacement = ResolverFile::read_for_replacement(&temporary)?;
+            let replacement = ResolverFile::read_file(&temporary, access)?;
+            if replacement.mode != expected.mode {
+                return Err(io::Error::other(
+                    "Could not preserve resolv.conf permissions",
+                ));
+            }
             let record = RecoveryRecord {
                 target: self.path.clone(),
                 original: original.clone(),
@@ -487,10 +580,10 @@ impl ResolvConfConfigurator {
                 pending: replacement.clone(),
                 temporary: name,
             };
-            self.verify_replacement_target(&record)?;
+            self.verify_replacement_target(&record, access)?;
             recovery.write(&record)?;
             // The durable recovery record covers both sides of this rename.
-            self.verify_replacement_target(&record)?;
+            self.verify_replacement_target(&record, access)?;
             fs::rename(&temporary, &self.path)?;
             recovery.parent_file.sync_all()?;
             recovery.directory_file.sync_all()?;
@@ -503,8 +596,8 @@ impl ResolvConfConfigurator {
         result
     }
 
-    fn read_current(&self, replacing: bool) -> io::Result<Option<ResolverFile>> {
-        match ResolverFile::read_file(&self.path, replacing) {
+    fn read_current(&self, access: ResolverAccess<'_>) -> io::Result<Option<ResolverFile>> {
+        match ResolverFile::read_file(&self.path, access) {
             Ok(file) => Ok(Some(file)),
             Err(error)
                 if error
@@ -558,7 +651,7 @@ impl ResolvConfConfigurator {
         let Some(record) = recovery.read(&self.path)? else {
             return Ok(());
         };
-        let current = self.read_current(false)?;
+        let current = self.read_current(ResolverAccess::Read)?;
         if let Some(replacement) = Self::external_replacement(current.as_ref(), &record) {
             Self::discard_replaced_record(recovery, &record, &replacement);
             return Ok(());
@@ -577,12 +670,12 @@ impl ResolvConfConfigurator {
             recovery,
             &record.original,
             &current,
-            record.original.content.clone(),
+            ReplacementContents::Original,
         )?;
         // A pre-rename crash may have left the previous pending resolver file.
         // Only delete it if its full identity still matches the old record.
         let pending = recovery.directory.join(&record.temporary);
-        match ResolverFile::read_for_replacement(&pending) {
+        match ResolverFile::read(&pending) {
             Ok(current) if current == record.pending => fs::remove_file(pending)?,
             Ok(_) => {
                 return Err(io::Error::other(
@@ -628,7 +721,7 @@ impl SystemConfig for ResolvConfConfigurator {
         }
         let recovery = state.recovery.as_ref().unwrap();
         let record = recovery.read(&self.path)?;
-        let current = self.read_current(false)?;
+        let current = self.read_current(ResolverAccess::Read)?;
         if let Some(record) = &record
             && let Some(replacement) = Self::external_replacement(current.as_ref(), record)
         {
@@ -716,7 +809,12 @@ impl SystemConfig for ResolvConfConfigurator {
                 ));
             }
         }
-        let applied = match self.replace(recovery, original, expected, content) {
+        let applied = match self.replace(
+            recovery,
+            original,
+            expected,
+            ReplacementContents::Managed(content),
+        ) {
             Ok(applied) => applied,
             Err(error) => {
                 if let Some(replacement) = error.get_ref().and_then(|cause| cause.downcast_ref()) {
@@ -881,72 +979,63 @@ mod tests {
 
     #[test]
     fn preserves_extended_attributes_before_and_after_takeover() -> io::Result<()> {
-        use std::ffi::CString;
-
-        for phase in ["before_read", "before_set", "after_set"] {
+        for phase in ["before_read", "before_set", "before_exit", "before_restart"] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("resolv.conf");
             let original = "nameserver 192.0.2.53\n";
             fs::write(&path, original)?;
             let configurator = ResolvConfConfigurator::new(path.clone());
+            let mut cfg = config();
+            cfg.nameservers = vec![SYSTEM_DNS_ADDRESS.ip().to_string()];
+            let applied = matches!(phase, "before_exit" | "before_restart");
             if phase != "before_read" {
                 assert_eq!(
                     configurator.original_resolv_conf()?,
                     Some(original.to_owned())
                 );
             }
-            if phase == "after_set" {
-                configurator.set_dns(&config())?;
+            if applied {
+                configurator.set_dns(&cfg)?;
+                assert!(fs::read_to_string(&path)?.contains("nameserver 127.0.0.101\n"));
             }
             let file = File::open(&path)?;
-            let name = CString::new("user.easytier-test").unwrap();
+            let name = c"user.easytier-test";
             let value = b"preserve";
-            let result = unsafe {
-                nix::libc::fsetxattr(
-                    file.as_raw_fd(),
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            fsetxattr(&file, name, value, XattrFlags::empty())?;
+            fsetxattr(&file, c"user.easytier-empty", &[], XattrFlags::empty())?;
             let snapshot = ResolverFile::read(&path)?;
             // Refusing metadata replacement must not disable original upstream reads.
             assert_eq!(
                 configurator.original_resolv_conf()?,
                 Some(original.to_owned())
             );
-            assert!(configurator.set_dns(&config()).is_err());
-            if phase == "after_set" {
-                assert!(configurator.close().is_err());
-                assert!(
-                    directory
-                        .path()
-                        .join(".easytier-dns/recovery.json")
-                        .exists()
-                );
+            assert!(configurator.set_dns(&cfg).is_err());
+            assert!(ResolverFile::read(&path)? == snapshot);
+            if phase == "before_restart" {
                 drop(configurator);
-                let restarted = ResolvConfConfigurator::new(path.clone());
-                assert!(restarted.original_resolv_conf().is_err());
-                assert!(ResolverFile::read(&path)? == snapshot);
+                ResolvConfConfigurator::recover_at_startup(path.clone())?;
             } else {
                 configurator.close()?;
             }
-            assert!(ResolverFile::read(&path)? == snapshot);
+            let restored = ResolverFile::read(&path)?;
+            assert_eq!(restored.content, original, "{phase}");
+            assert_eq!(restored.inode != snapshot.inode, applied, "{phase}");
+            assert_eq!(restored.mode, snapshot.mode, "{phase}");
+            assert!(
+                !directory
+                    .path()
+                    .join(".easytier-dns/recovery.json")
+                    .exists(),
+                "{phase}"
+            );
+            let restored_file = File::open(&path)?;
             let mut actual = [0_u8; 8];
-            let size = unsafe {
-                nix::libc::fgetxattr(
-                    File::open(&path)?.as_raw_fd(),
-                    name.as_ptr(),
-                    actual.as_mut_ptr().cast(),
-                    actual.len(),
-                )
-            };
-            assert_eq!(size, value.len() as isize);
+            assert_eq!(fgetxattr(&restored_file, name, &mut actual)?, value.len());
             assert_eq!(&actual, value);
+            assert_eq!(
+                fgetxattr(&restored_file, c"user.easytier-empty", &mut actual)?,
+                0
+            );
         }
         Ok(())
     }
