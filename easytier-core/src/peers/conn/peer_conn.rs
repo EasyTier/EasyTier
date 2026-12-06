@@ -42,6 +42,7 @@ use crate::peers::{
 };
 use crate::{
     config::PeerId,
+    foundation::stats::CounterHandle,
     packet::{PacketType, ZCPacket},
     peers::conn::peer_session::{PeerSessionStore, SessionKey, UpsertResponderSessionReturn},
     peers::error::Error,
@@ -85,7 +86,7 @@ struct NoiseHandshakeResult {
     peer_identity_type: PeerIdentityType,
     remote_network_name: String,
 
-    secret_digest: Vec<u8>,
+    secret_digest: NetworkSecretDigest,
 
     // foreign network manager use this to verify peer.
     // the challenge will be sent to authorized peer and compare the proof against it.
@@ -291,6 +292,7 @@ pub struct PeerConn {
     #[allow(dead_code)]
     tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
     sink: MpscTunnelSender,
+    send_queue_full: Option<CounterHandle>,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
@@ -403,6 +405,7 @@ impl PeerConn {
 
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
             sink,
+            send_queue_full: None,
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
@@ -900,13 +903,16 @@ impl PeerConn {
             .secret_proof(&handshake_hash_for_proof)
             .map(|mac| mac.finalize().into_bytes().to_vec());
 
-        let secret_digest = self.context.secret_digest(&network);
+        // Send a full digest even without a network secret, so servers that
+        // expect exactly 32 bytes can read it.
+        let secret_digest =
+            Self::noise_secret_digest_from_msg3(&self.context.secret_digest(&network))?;
 
         let msg3_pb = PeerConnNoiseMsg3Pb {
             a_conn_id_echo: Some(a_conn_id.into()),
             b_conn_id_echo: msg2_pb.b_conn_id,
             secret_proof_32,
-            secret_digest: secret_digest.clone(),
+            secret_digest: secret_digest.to_vec(),
         };
         self.send_noise_msg(
             msg3_pb,
@@ -989,6 +995,24 @@ impl PeerConn {
             secret_digest,
             client_secret_proof: None,
             remote_features: msg2_pb.features,
+        })
+    }
+
+    /// Converts the secret digest carried by Noise msg3 into a full network digest.
+    ///
+    /// An initiator without a network secret sends an empty digest when HMAC
+    /// digests are enabled. Treat it like the all-zero digest, which already
+    /// means "no digest". Any other length is malformed.
+    fn noise_secret_digest_from_msg3(digest: &[u8]) -> Result<NetworkSecretDigest, Error> {
+        if digest.is_empty() {
+            return Ok(NetworkSecretDigest::default());
+        }
+
+        NetworkSecretDigest::try_from(digest).map_err(|_| {
+            Error::WaitRespError(format!(
+                "invalid network secret digest length: {}",
+                digest.len()
+            ))
         })
     }
 
@@ -1163,6 +1187,7 @@ impl PeerConn {
                 "noise msg3 b_conn_id mismatch".to_owned(),
             ));
         }
+        let secret_digest = Self::noise_secret_digest_from_msg3(&msg3_pb.secret_digest)?;
 
         let remote_static = hs
             .get_remote_static()
@@ -1208,7 +1233,7 @@ impl PeerConn {
             secure_auth_level,
             peer_identity_type,
             remote_network_name,
-            secret_digest: msg3_pb.secret_digest,
+            secret_digest,
             client_secret_proof: msg3_pb.secret_proof_32.as_ref().map(|p| SecretProof {
                 challenge: handshake_hash_for_proof,
                 proof: p.clone(),
@@ -1226,7 +1251,7 @@ impl PeerConn {
             network_name: noise.remote_network_name.clone(),
 
             features: noise.remote_features.clone(),
-            network_secret_digest: noise.secret_digest.clone(),
+            network_secret_digest: noise.secret_digest.to_vec(),
         }
     }
 
@@ -1470,6 +1495,14 @@ impl PeerConn {
         );
     }
 
+    pub(super) fn set_network_queue_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.sink.set_network_slots(slots);
+    }
+
+    pub(super) fn set_send_queue_full_counter(&mut self, counter: CounterHandle) {
+        self.send_queue_full = Some(counter);
+    }
+
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
         // A slow ordinary queue must not stall a shared packet dispatcher.
         // Drop the current item (including its whole RPC batch) on overflow.
@@ -1477,7 +1510,7 @@ impl PeerConn {
             self.sink.send(msg).await
         } else {
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.ordinary_queue_is_full() {
+            if result.is_ok() && self.sink.should_yield_after_send() {
                 // Let the writer run before a ready producer fills the next
                 // turn with drops. Do not wait for capacity or retry the item.
                 tokio::task::yield_now().await;
@@ -1485,7 +1518,11 @@ impl PeerConn {
             result
         };
         if let Err(error) = result {
-            if !matches!(error, TunnelError::BufferFull) {
+            if matches!(error, TunnelError::BufferFull) {
+                if let Some(counter) = &self.send_queue_full {
+                    counter.inc();
+                }
+            } else {
                 self.close_event_notifier.notify_close();
             }
             return Err(error.into());
@@ -1637,8 +1674,33 @@ mod fec_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{peers::test_support::NoopPeerContext, tunnel::ring::create_ring_tunnel_pair};
+    use crate::{
+        foundation::stats::{LabelSet, MetricName, StatsManager},
+        peers::test_support::NoopPeerContext,
+        tunnel::ring::create_ring_tunnel_pair,
+    };
     use futures::FutureExt;
+
+    #[test]
+    fn noise_msg3_secret_digest_accepts_only_empty_or_full_length() {
+        assert_eq!(
+            PeerConn::noise_secret_digest_from_msg3(&[]).unwrap(),
+            NetworkSecretDigest::default()
+        );
+        assert_eq!(
+            PeerConn::noise_secret_digest_from_msg3(&[7; 32]).unwrap(),
+            [7; 32]
+        );
+
+        for digest_len in [1, 31, 33, 64] {
+            let ret = PeerConn::noise_secret_digest_from_msg3(&vec![7; digest_len]);
+            assert!(
+                matches!(&ret, Err(Error::WaitRespError(message))
+                    if message.contains("invalid network secret digest length")),
+                "digest_len={digest_len}, ret={ret:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
@@ -1650,11 +1712,17 @@ mod tests {
                 tunnel_type: tunnel_type.to_owned(),
                 ..Default::default()
             };
-            let conn = PeerConn::new(
+            let mut conn = PeerConn::new(
                 1,
                 Arc::new(NoopPeerContext::default()),
                 Box::new(RingTunnel::new(local, Some(info))),
                 Arc::new(PeerSessionStore::new()),
+            );
+            let network_slots = Arc::new(tokio::sync::Semaphore::new(1));
+            conn.set_network_queue_slots(network_slots.clone());
+            let stats = StatsManager::new();
+            conn.set_send_queue_full_counter(
+                stats.get_counter(MetricName::PeerSendQueueFull, LabelSet::new()),
             );
             let packet = |kind| {
                 let mut packet = ZCPacket::new_with_payload(b"queued");
@@ -1666,6 +1734,12 @@ mod tests {
             for _ in 0..32 {
                 conn.sink.try_send(packet(PacketType::Data)).unwrap();
             }
+            assert_eq!(network_slots.available_permits(), 1);
+            conn.send_msg(packet(PacketType::Data))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(network_slots.available_permits(), 0, "{tunnel_type}");
             let session = Arc::new(PeerSession::new(
                 2,
                 [7; 32],
@@ -1725,6 +1799,14 @@ mod tests {
                 "a full heartbeat queue must keep its waiting behavior"
             );
             assert!(!conn.is_closed(), "{tunnel_type}");
+            // One per rejected send, a whole batch included; waiting
+            // heartbeats are not rejections.
+            assert!(
+                stats
+                    .export_prometheus()
+                    .contains("peer_send_queue_full 2\n"),
+                "{tunnel_type}"
+            );
         }
     }
 

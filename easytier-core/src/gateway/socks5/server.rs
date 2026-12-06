@@ -2,13 +2,16 @@ use super::codec::{
     AuthenticationMethod, ReplyError, Result, Socks5Command, SocksError, TargetAddr, consts,
     read_address,
 };
+use crate::foundation::time::{Duration, Instant, sleep_until};
 use anyhow::Context;
+use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -603,19 +606,151 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     }
 }
 
+/// After either side sends EOF, the transfer is closed once neither direction
+/// makes progress for this long. A fully open transfer has no idle limit.
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Copy data between two peers
 /// Using 2 different generators, because they could be different structs with same traits.
-async fn transfer<I, O>(mut inbound: I, mut outbound: O) -> Result<()>
+async fn transfer<I, O>(inbound: I, outbound: O) -> Result<()>
 where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
-        Ok(res) => info!("transfer closed ({}, {})", res.0, res.1),
-        Err(err) => error!("transfer error: {:?}", err),
+    let progress = TransferProgress::default();
+    let mut inbound = ProgressStream {
+        inner: inbound,
+        progress: &progress,
+    };
+    let mut outbound = ProgressStream {
+        inner: outbound,
+        progress: &progress,
+    };
+    let mut copy = pin!(tokio::io::copy_bidirectional(&mut inbound, &mut outbound));
+    let mut idle_deadline = Instant::now();
+    let mut idle_timer = None;
+
+    // The copy forwards EOF and waits for the other peer to finish. A peer that
+    // never answers the EOF would otherwise hold both sockets forever.
+    let copied = poll_fn(|cx| {
+        if let Poll::Ready(ret) = copy.as_mut().poll(cx) {
+            return Poll::Ready(Some(ret));
+        }
+        if !progress.half_closed() {
+            return Poll::Pending;
+        }
+
+        // Progress is only recorded while polling the copy above, so the
+        // deadline always follows the latest read, write or EOF.
+        if progress.take() {
+            idle_deadline = Instant::now() + HALF_CLOSE_IDLE_TIMEOUT;
+        }
+        let timer = idle_timer.get_or_insert_with(|| Box::pin(sleep_until(idle_deadline)));
+        // Progress only moves the deadline; the timer catches up when it fires.
+        while timer.as_mut().poll(cx).is_ready() {
+            if Instant::now() >= idle_deadline {
+                return Poll::Ready(None);
+            }
+            timer.as_mut().reset(idle_deadline);
+        }
+        Poll::Pending
+    })
+    .await;
+
+    match copied {
+        Some(Ok(res)) => info!("transfer closed ({}, {})", res.0, res.1),
+        Some(Err(err)) => error!("transfer error: {:?}", err),
+        None => info!(
+            "transfer closed after half-close idle for {:?}",
+            HALF_CLOSE_IDLE_TIMEOUT
+        ),
     };
 
     Ok(())
+}
+
+/// Shared by both streams of one transfer.
+#[derive(Default)]
+struct TransferProgress {
+    half_closed: AtomicBool,
+    progressed: AtomicBool,
+}
+
+impl TransferProgress {
+    fn record(&self) {
+        self.progressed.store(true, Ordering::Relaxed);
+    }
+
+    fn record_eof(&self) {
+        self.half_closed.store(true, Ordering::Relaxed);
+        self.record();
+    }
+
+    fn half_closed(&self) -> bool {
+        self.half_closed.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether any progress was recorded since the last call.
+    fn take(&self) -> bool {
+        self.progressed.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Reports reads, writes and EOF of one side of a transfer.
+struct ProgressStream<'a, S> {
+    inner: S,
+    progress: &'a TransferProgress,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ProgressStream<'_, S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let filled = buf.filled().len();
+        let has_room = buf.remaining() > 0;
+        let ret = Pin::new(&mut this.inner).poll_read(cx, buf);
+
+        if let Poll::Ready(Ok(())) = ret {
+            if buf.filled().len() > filled {
+                this.progress.record();
+            } else if has_room {
+                this.progress.record_eof();
+            }
+        }
+        ret
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressStream<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let ret = Pin::new(&mut this.inner).poll_write(cx, buf);
+
+        if let Poll::Ready(Ok(written)) = ret
+            && written > 0
+        {
+            this.progress.record();
+        }
+        ret
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 // Fixes the issue "cannot borrow data in dereference of `Pin<&mut >` as mutable"
@@ -872,5 +1007,130 @@ mod tests {
             .err()
             .expect("wrong password must reject authentication");
         assert!(matches!(err, SocksError::AuthenticationRejected(_)));
+    }
+
+    /// Relays between two in-memory peers and reports when the relay ends.
+    fn spawn_transfer() -> (DuplexStream, DuplexStream, tokio::task::JoinHandle<Instant>) {
+        let (inbound, client) = tokio::io::duplex(64);
+        let (outbound, destination) = tokio::io::duplex(64);
+        let task = tokio::spawn(async move {
+            transfer(inbound, outbound).await.unwrap();
+            Instant::now()
+        });
+        (client, destination, task)
+    }
+
+    async fn wait_released(task: tokio::task::JoinHandle<Instant>) -> Instant {
+        tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT * 3, task)
+            .await
+            .expect("half-closed transfer must be released")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fully_open_idle_transfer_stays_open() {
+        let (mut client, mut destination, task) = spawn_transfer();
+
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT * 10).await;
+        assert!(!task.is_finished());
+
+        client.write_all(b"ping").await.unwrap();
+        let mut request = [0u8; 4];
+        destination.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+
+        drop(client);
+        drop(destination);
+        task.await.unwrap();
+    }
+
+    async fn half_close_deadline_follows_last_progress(client_closes_first: bool) {
+        let (mut client, mut destination, task) = spawn_transfer();
+        let (closing, remaining) = if client_closes_first {
+            (&mut client, &mut destination)
+        } else {
+            (&mut destination, &mut client)
+        };
+
+        // The idle limit only starts with the half-close.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        closing.shutdown().await.unwrap();
+        let mut forwarded = Vec::new();
+        remaining.read_to_end(&mut forwarded).await.unwrap();
+        assert!(forwarded.is_empty());
+
+        // Data on the remaining direction restarts the limit.
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        remaining.write_all(b"late").await.unwrap();
+        let mut late = [0u8; 4];
+        closing.read_exact(&mut late).await.unwrap();
+        assert_eq!(&late, b"late");
+        let last_progress = Instant::now();
+
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT - Duration::from_millis(1)).await;
+        assert!(!task.is_finished());
+        let finished = wait_released(task).await;
+        assert_eq!(finished - last_progress, HALF_CLOSE_IDLE_TIMEOUT);
+
+        // Dropping both relay ends delivers EOF to the side still reading.
+        let mut rest = Vec::new();
+        closing.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_half_close_releases_silent_destination() {
+        half_close_deadline_follows_last_progress(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn destination_half_close_releases_silent_client() {
+        half_close_deadline_follows_last_progress(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_transfer_relays_paced_response() {
+        let (mut client, mut destination, task) = spawn_transfer();
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        destination.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"request");
+
+        // Each gap stays below the limit while the response spans five limits.
+        let gap = HALF_CLOSE_IDLE_TIMEOUT - Duration::from_secs(1);
+        let responder = async {
+            for chunk in 0..5u8 {
+                tokio::time::sleep(gap).await;
+                destination.write_all(&[chunk; 256]).await.unwrap();
+            }
+            destination.shutdown().await.unwrap();
+        };
+        let reader = async {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        };
+        let ((), response) = tokio::join!(responder, reader);
+
+        let expected: Vec<u8> = (0..5u8).flat_map(|chunk| [chunk; 256]).collect();
+        assert_eq!(response, expected);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_transfer_releases_blocked_writer() {
+        let (mut client, mut destination, task) = spawn_transfer();
+        let start = Instant::now();
+
+        client.shutdown().await.unwrap();
+        // The client never reads, so the relay cannot deliver the response.
+        let writer = tokio::spawn(async move { destination.write_all(&[7u8; 64 * 1024]).await });
+
+        let finished = wait_released(task).await;
+        assert_eq!(finished - start, HALF_CLOSE_IDLE_TIMEOUT);
+        assert!(writer.await.unwrap().is_err());
+        drop(client);
     }
 }

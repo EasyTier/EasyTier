@@ -18,6 +18,7 @@ use easytier_proto::{
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
-    foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         conn::fec::PeerConnFecMetrics,
@@ -37,6 +38,7 @@ use crate::{
         util::shrink_dashmap,
         whitelist::check_network_in_relay_whitelist,
     },
+    tunnel::mpsc::NETWORK_QUEUE_SLOTS,
 };
 
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
@@ -270,6 +272,7 @@ pub(crate) struct CorePeerContext {
     stats_manager: Arc<StatsManager>,
     credentials: Arc<CredentialManager>,
     trusted_keys: Arc<TrustedKeyMapManager>,
+    send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
 }
@@ -321,6 +324,7 @@ impl CorePeerContext {
             stats_manager,
             credentials,
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
+            send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
         }
@@ -547,6 +551,10 @@ pub(crate) trait PeerContext: Send + Sync {
 
     fn network_identity(&self) -> NetworkIdentity;
 
+    fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
+        None
+    }
+
     fn network_name(&self) -> String {
         self.network_identity().network_name
     }
@@ -712,6 +720,12 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    /// Counts sends that this network's peer connections reject because
+    /// their ordinary send queue is full.
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        None
+    }
+
     fn recv_limiter(
         &self,
         _network_name: &str,
@@ -747,6 +761,10 @@ impl PeerContext for CorePeerContext {
 
     fn network_identity(&self) -> NetworkIdentity {
         self.snapshot().runtime.network_identity.clone()
+    }
+
+    fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
+        Some(self.send_queue_slots.clone())
     }
 
     fn flags(&self) -> Flags {
@@ -1002,6 +1020,13 @@ impl PeerContext for CorePeerContext {
         Some(PeerConnFecMetrics::new(
             &self.stats_manager,
             self.network_name(),
+        ))
+    }
+
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        Some(self.stats_manager.get_counter(
+            MetricName::PeerSendQueueFull,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
         ))
     }
 
