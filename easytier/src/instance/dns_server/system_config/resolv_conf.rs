@@ -340,7 +340,16 @@ impl ResolvConfConfigurator {
     }
 
     pub fn check_support(&self) -> io::Result<()> {
-        let current = ResolverFile::read(&self.path)?;
+        let current = match ResolverFile::read(&self.path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && Self::original_backup_exists(&self.path)? =>
+            {
+                // Leave recovery to the DNS server that wins the election.
+                return Ok(());
+            }
+            current => current?,
+        };
         if current.is_managed() {
             // Selection is read-only. Only the elected server may take the
             // host lock and inspect the durable recovery record.
@@ -348,6 +357,12 @@ impl ResolvConfConfigurator {
         } else {
             takeover_upstream(&current.content).map(|_| ())
         }
+    }
+
+    fn original_backup_exists(path: &Path) -> io::Result<bool> {
+        path.with_file_name(RECOVERY_DIRECTORY)
+            .join(ORIGINAL_BACKUP)
+            .try_exists()
     }
 
     pub(crate) fn recover_at_startup(path: PathBuf) -> io::Result<()> {
@@ -363,11 +378,7 @@ impl ResolvConfConfigurator {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // A crash after moving the original can leave the path absent.
-                if !parent
-                    .join(RECOVERY_DIRECTORY)
-                    .join(ORIGINAL_BACKUP)
-                    .try_exists()?
-                {
+                if !Self::original_backup_exists(&path)? {
                     return Ok(());
                 }
             }
@@ -667,7 +678,15 @@ impl SystemConfig for ResolvConfConfigurator {
             return Err(io::Error::other(ResolverReplaced { may_use_local_dns }));
         }
         if state.applied.is_none() && state.recovery.is_none() {
-            let current = ResolverFile::read(&self.path)?;
+            let current = match ResolverFile::read(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // An elected replacement may find the path missing even
+                    // though its process has already completed startup.
+                    Self::recover_at_startup(self.path.clone())?;
+                    ResolverFile::read(&self.path)?
+                }
+                current => current?,
+            };
             if !current.is_managed() {
                 // Reading upstreams does not require permission to create recovery
                 // state. set_dns repeats the identity check under the takeover lock.
@@ -1154,13 +1173,16 @@ mod tests {
 
     #[test]
     fn prepublication_recovery_keeps_original_file_unchanged() -> io::Result<()> {
-        for original_moved in [false, true] {
-            verify_prepublication_recovery(original_moved)?;
+        for (original_moved, startup_recovery) in [(false, false), (true, true), (true, false)] {
+            verify_prepublication_recovery(original_moved, startup_recovery)?;
         }
         Ok(())
     }
 
-    fn verify_prepublication_recovery(original_moved: bool) -> io::Result<()> {
+    fn verify_prepublication_recovery(
+        original_moved: bool,
+        startup_recovery: bool,
+    ) -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("resolv.conf");
         let original = "nameserver 192.0.2.53\n";
@@ -1190,14 +1212,18 @@ mod tests {
             })?;
             if original_moved {
                 recovery.rename(&path, &recovery.backup_path())?;
+                let contender = ResolvConfConfigurator::new(path.clone());
+                contender.check_support()?;
+                assert!(contender.original_resolv_conf().is_err());
                 assert!(!path.exists());
             }
         }
         drop(configurator);
-        if original_moved {
+        if startup_recovery {
             ResolvConfConfigurator::recover_at_startup(path.clone())?;
         }
         let restarted = ResolvConfConfigurator::new(path.clone());
+        restarted.check_support()?;
         restarted.original_resolv_conf()?;
         assert_eq!(fs::read_to_string(&path)?, original);
         assert_eq!(
@@ -1279,6 +1305,13 @@ mod tests {
             assert_eq!(fs::read_to_string(&path)?, content);
         }
         fs::remove_file(&path)?;
+        assert_eq!(
+            ResolvConfConfigurator::new(path.clone())
+                .check_support()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound,
+        );
         let target = directory.path().join("managed");
         fs::write(&target, "nameserver 192.0.2.53\n")?;
         std::os::unix::fs::symlink(&target, &path)?;

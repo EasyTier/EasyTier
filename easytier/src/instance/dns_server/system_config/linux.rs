@@ -29,15 +29,24 @@ const LINK_BUSY_ERROR: &str = "org.freedesktop.resolve1.LinkBusy";
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn new_configurator(interface: &str) -> io::Result<Box<dyn SystemConfig>> {
-    let resolv_conf = fs::read_to_string("/etc/resolv.conf")?;
-    let nsswitch = fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
-    if !super::resolv_conf::ResolvConfConfigurator::needs_recovery(&resolv_conf)
-        && ResolvedConfigurator::uses_resolved(&resolv_conf, &nsswitch)
-    {
-        return Ok(Box::new(ResolvedConfigurator::new(interface)));
+    use super::resolv_conf::ResolvConfConfigurator;
+
+    let path = "/etc/resolv.conf";
+    match fs::read_to_string(path) {
+        Ok(resolv_conf) => {
+            let nsswitch = fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
+            if !ResolvConfConfigurator::needs_recovery(&resolv_conf)
+                && ResolvedConfigurator::uses_resolved(&resolv_conf, &nsswitch)
+            {
+                return Ok(Box::new(ResolvedConfigurator::new(interface)));
+            }
+        }
+        // An interrupted direct takeover can leave only the original backup.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
 
-    let configer = super::resolv_conf::ResolvConfConfigurator::new("/etc/resolv.conf".into());
+    let configer = ResolvConfConfigurator::new(path.into());
     configer.check_support()?;
     Ok(Box::new(configer))
 }
