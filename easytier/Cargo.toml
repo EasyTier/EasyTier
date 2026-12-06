@@ -218,6 +218,7 @@ hickory-client = { version = "0.25.2", optional = true }
 hickory-server = { version = "0.25.2", features = [
     "resolver",
 ], optional = true }
+resolv-conf = { version = "0.7.6", optional = true }
 
 bon.workspace = true
 derive_builder = { version = "0.20.2", optional = true }
@@ -407,6 +408,7 @@ magic-dns = [
     "dns-resolver",
     "dep:hickory-client",
     "dep:hickory-server",
+    "dep:resolv-conf",
     "dep:zbus",
     "easytier-core/proxy-packet",
     "easytier-proto/magic-dns",
