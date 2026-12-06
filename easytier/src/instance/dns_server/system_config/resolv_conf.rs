@@ -286,6 +286,15 @@ struct ResolverState {
     relinquished: Option<bool>,
 }
 
+impl ResolverState {
+    fn relinquish(&mut self, replacement: &ResolverReplaced) {
+        *self = Self {
+            relinquished: Some(replacement.may_use_local_dns),
+            ..Self::default()
+        };
+    }
+}
+
 /// A plain resolv.conf cannot route domains. Route all DNS through the local
 /// Magic DNS listener, whose root forwarder retains the original nameservers.
 /// Managed files and local stubs need their own verified integration.
@@ -371,18 +380,16 @@ impl ResolvConfConfigurator {
     }
 
     fn desired_content(original: &str, cfg: &OSConfig) -> io::Result<String> {
-        takeover_upstream(original)?;
-        let (base, _) = parse_resolv_conf(original).map_err(io::Error::other)?;
+        let upstream = takeover_upstream(original)?;
         let nameservers = cfg
             .nameservers
             .iter()
             .map(|value| value.parse::<IpAddr>().map_err(io::Error::other))
             .collect::<io::Result<Vec<_>>>()?;
         if nameservers.is_empty()
-            || base
-                .name_servers()
+            || nameservers
                 .iter()
-                .any(|server| nameservers.contains(&server.socket_addr.ip()))
+                .any(|address| address.to_canonical() == upstream)
         {
             return Err(io::Error::other(
                 "Magic DNS cannot forward to its own system DNS address",
@@ -434,6 +441,21 @@ impl ResolvConfConfigurator {
         Ok(content)
     }
 
+    fn verify_replacement_target(&self, record: &RecoveryRecord) -> io::Result<()> {
+        let current = self.read_current(true)?;
+        if current.as_ref() == Some(&record.previous) {
+            return Ok(());
+        }
+        if record.previous.is_managed()
+            && let Some(replacement) = Self::external_replacement(current.as_ref(), record)
+        {
+            return Err(io::Error::other(replacement));
+        }
+        Err(io::Error::other(
+            "resolv.conf changed outside EasyTier; preserving it",
+        ))
+    }
+
     fn replace(
         &self,
         recovery: &RecoveryStore,
@@ -458,24 +480,17 @@ impl ResolvConfConfigurator {
             file.set_permissions(fs::Permissions::from_mode(expected.mode & 0o7777))?;
             file.sync_all()?;
             let replacement = ResolverFile::read_for_replacement(&temporary)?;
-            if ResolverFile::read_for_replacement(&self.path)? != *expected {
-                return Err(io::Error::other(
-                    "resolv.conf changed outside EasyTier; preserving it",
-                ));
-            }
-            recovery.write(&RecoveryRecord {
+            let record = RecoveryRecord {
                 target: self.path.clone(),
                 original: original.clone(),
                 previous: expected.clone(),
                 pending: replacement.clone(),
                 temporary: name,
-            })?;
+            };
+            self.verify_replacement_target(&record)?;
+            recovery.write(&record)?;
             // The durable recovery record covers both sides of this rename.
-            if ResolverFile::read_for_replacement(&self.path)? != *expected {
-                return Err(io::Error::other(
-                    "resolv.conf changed outside EasyTier; preserving it",
-                ));
-            }
+            self.verify_replacement_target(&record)?;
             fs::rename(&temporary, &self.path)?;
             recovery.parent_file.sync_all()?;
             recovery.directory_file.sync_all()?;
@@ -488,8 +503,8 @@ impl ResolvConfConfigurator {
         result
     }
 
-    fn read_current(&self) -> io::Result<Option<ResolverFile>> {
-        match ResolverFile::read(&self.path) {
+    fn read_current(&self, replacing: bool) -> io::Result<Option<ResolverFile>> {
+        match ResolverFile::read_file(&self.path, replacing) {
             Ok(file) => Ok(Some(file)),
             Err(error)
                 if error
@@ -543,7 +558,7 @@ impl ResolvConfConfigurator {
         let Some(record) = recovery.read(&self.path)? else {
             return Ok(());
         };
-        let current = self.read_current()?;
+        let current = self.read_current(false)?;
         if let Some(replacement) = Self::external_replacement(current.as_ref(), &record) {
             Self::discard_replaced_record(recovery, &record, &replacement);
             return Ok(());
@@ -613,15 +628,12 @@ impl SystemConfig for ResolvConfConfigurator {
         }
         let recovery = state.recovery.as_ref().unwrap();
         let record = recovery.read(&self.path)?;
-        let current = self.read_current()?;
+        let current = self.read_current(false)?;
         if let Some(record) = &record
             && let Some(replacement) = Self::external_replacement(current.as_ref(), record)
         {
             Self::discard_replaced_record(recovery, record, &replacement);
-            *state = ResolverState {
-                relinquished: Some(replacement.may_use_local_dns),
-                ..Default::default()
-            };
+            state.relinquish(&replacement);
             return Err(io::Error::other(replacement));
         }
         let current = current.ok_or_else(|| io::Error::other(ResolverSymlink))?;
@@ -668,6 +680,9 @@ impl SystemConfig for ResolvConfConfigurator {
             ));
         }
         let mut state = self.state.lock().unwrap();
+        if let Some(may_use_local_dns) = state.relinquished {
+            return Err(io::Error::other(ResolverReplaced { may_use_local_dns }));
+        }
         if state.original.is_none() {
             return Err(io::Error::other(
                 "Original DNS must be loaded before resolv.conf takeover",
@@ -701,7 +716,18 @@ impl SystemConfig for ResolvConfConfigurator {
                 ));
             }
         }
-        let applied = self.replace(recovery, original, expected, content)?;
+        let applied = match self.replace(recovery, original, expected, content) {
+            Ok(applied) => applied,
+            Err(error) => {
+                if let Some(replacement) = error.get_ref().and_then(|cause| cause.downcast_ref()) {
+                    if let Ok(Some(record)) = recovery.read(&self.path) {
+                        Self::discard_replaced_record(recovery, &record, replacement);
+                    }
+                    state.relinquish(replacement);
+                }
+                return Err(error);
+            }
+        };
         let initial = state.applied.is_none();
         state.applied = Some(applied);
         if initial {
@@ -730,6 +756,7 @@ impl SystemConfig for ResolvConfConfigurator {
 }
 
 fn is_nonlocal_upstream(address: IpAddr) -> bool {
+    let address = address.to_canonical();
     !address.is_loopback()
         && !address.is_unspecified()
         && !address.is_multicast()
@@ -742,7 +769,7 @@ fn has_only_nonlocal_upstreams(config: &resolv_conf::Config) -> bool {
         && config
             .nameservers
             .iter()
-            .map(|address| IpAddr::from(address).to_canonical())
+            .map(IpAddr::from)
             .all(is_nonlocal_upstream)
 }
 
@@ -759,7 +786,10 @@ pub(in crate::instance::dns_server) fn takeover_upstream(content: &str) -> io::R
             "Automatic Magic DNS is disabled for resolv.conf with no-reload",
         ));
     }
-    let mut upstreams = original.nameservers.iter().map(IpAddr::from);
+    let mut upstreams = original
+        .nameservers
+        .iter()
+        .map(|address| IpAddr::from(address).to_canonical());
     let upstream = upstreams
         .next()
         .filter(|first| upstreams.all(|address| address == *first))
@@ -826,12 +856,19 @@ mod tests {
         assert!(configurator.set_dns(&config()).is_err());
         configurator.original_resolv_conf()?;
         configurator.set_dns(&config())?;
+        configurator.original_resolv_conf()?;
         let replacement = directory.path().join("replacement");
         let external = "nameserver 192.0.2.55\n";
         fs::write(&replacement, external)?;
         fs::rename(&replacement, &path)?;
+        let error = configurator.set_dns(&config()).unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| {
+            cause
+                .downcast_ref::<ResolverReplaced>()
+                .is_some_and(|replacement| !replacement.may_use_local_dns)
+        }));
         assert!(configurator.original_resolv_conf().is_err());
-        assert!(configurator.set_dns(&config()).is_err());
+        configurator.close()?;
         drop(configurator);
         assert_eq!(fs::read_to_string(&path)?, external);
         let restarted = ResolvConfConfigurator::new(path.clone());
@@ -1127,11 +1164,14 @@ mod tests {
             "# Generated by NetworkManager\nnameserver 192.0.2.53\n",
             "# Generated by resolvconf\nnameserver 192.0.2.53\n",
             "nameserver 127.0.0.1\n",
+            "nameserver ::ffff:127.0.0.1\n",
             "nameserver ::1\n",
             "nameserver fe80::1%eth0\n",
             "nameserver 100.100.100.101\n",
+            "nameserver ::ffff:100.100.100.101\n",
             "nameserver 192.0.2.53\noptions timeout:1 trust-ad\n",
             "nameserver 192.0.2.53\noptions timeout:1 no-reload\n",
+            "nameserver 192.0.2.53\noptions timeout:1 no-reload:1\n",
             "options timeout:1\n",
         ] {
             fs::write(&path, content)?;

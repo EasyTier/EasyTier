@@ -255,15 +255,17 @@ impl MagicDnsServerInstanceData {
                 // A failed platform write can be partial. Only skip a later
                 // write when these domains were successfully configured.
                 system_dns_domains.lock().unwrap().clear();
-                let result = original_result
-                    .and_then(|()| configer.set_dns(&cfg).map_err(anyhow::Error::from));
-                if result.is_ok() {
+                let result = original_result.map(|()| configer.set_dns(&cfg));
+                if matches!(result, Ok(Ok(()))) {
                     *system_dns_domains.lock().unwrap() = domains;
                 }
                 (apply, result)
             })
             .await?;
-            system_result = result;
+            system_result = result.and_then(|result| match result {
+                Err(error) if self.resolver_replaced(&error) => Ok(()),
+                result => result.map_err(Into::into),
+            });
             if let Err(error) = &system_result
                 && !withdrawing
             {
@@ -295,7 +297,7 @@ impl MagicDnsServerInstanceData {
                 .filter(|origin| {
                     !zones
                         .iter()
-                        .chain(guards.iter())
+                        .chain(guards.difference(&removals))
                         .any(|zone| zone.zone_of(origin))
                 })
                 .cloned()
@@ -3049,6 +3051,60 @@ mod tests {
         }
         fn close(&self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resolver_replaced_during_write_accepts_records_and_guards_withdrawals() {
+        use super::super::system_config::resolv_conf::ResolverReplaced;
+
+        struct ReplacedSystemConfig(bool);
+
+        impl SystemConfig for ReplacedSystemConfig {
+            fn set_dns(&self, _: &OSConfig) -> io::Result<()> {
+                Err(io::Error::other(ResolverReplaced {
+                    may_use_local_dns: self.0,
+                }))
+            }
+
+            fn close(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for may_use_local_dns in [false, true] {
+            let mut data = data_with(None).await;
+            data.init_zones().await.unwrap();
+            data.system_config = Some(Arc::new(ReplacedSystemConfig(may_use_local_dns)));
+            let dns = config(&[(
+                "new.test",
+                &[record("svc", DnsRecordType::A, "10.0.0.8", None)],
+            )]);
+            data.update_dns_record(controller(54001), contribution(2, dns))
+                .await
+                .unwrap();
+            assert_eq!(
+                *data.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished { may_use_local_dns }
+            );
+            assert_eq!(
+                a(&data, "svc.new.test.").await,
+                [Ipv4Addr::new(10, 0, 0, 8)]
+            );
+
+            data.on_client_disconnected(controller(54001).get_tunnel_info().cloned())
+                .await;
+            assert_eq!(
+                data.dns_server
+                    .read_catalog()
+                    .await
+                    .contains(&"new.test.".parse().unwrap()),
+                may_use_local_dns
+            );
+            if may_use_local_dns {
+                assert!(a(&data, "svc.new.test.").await.is_empty());
+            }
         }
     }
 

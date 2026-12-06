@@ -333,9 +333,9 @@ impl Server {
                     .name_servers()
                     .iter()
                     .filter(|&x| {
-                        !config
-                            .excluded_forward_nameservers()
-                            .contains(&x.socket_addr.ip())
+                        !config.excluded_forward_nameservers().iter().any(|address| {
+                            address.to_canonical() == x.socket_addr.ip().to_canonical()
+                        })
                     })
                     .cloned()
                     .collect::<Vec<_>>()
