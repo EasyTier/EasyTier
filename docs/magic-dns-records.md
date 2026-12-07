@@ -200,14 +200,19 @@ behavior there; empty former node zones remain authoritative as before.
 
 EasyTier uses the system DNS manager when supported. Direct takeover of
 `/etc/resolv.conf` requires an unmanaged regular file with exactly one distinct
-supported upstream and neither `trust-ad` nor `no-reload`. With multiple
+supported upstream and no `trust-ad`, `no-reload`, or `use-vc`. With multiple
 upstreams, the system resolver retains its original order and fallback
 behavior. With `trust-ad`, it retains its existing DNSSEC authentication
 behavior. With `no-reload`, long-lived applications keep their original
-upstream rather than caching the EasyTier listener past its shutdown.
+upstream rather than caching the Magic DNS address past shutdown.
 In these cases system applications need manual Magic DNS setup or a supported
 system DNS manager. The Magic DNS service on the virtual network remains
 available.
+
+Direct takeover uses the existing IPv4 UDP endpoint at `100.100.100.101:53`.
+Outbound ACLs must allow queries to that address and port. Clients that need
+DNS over TCP or retry truncated UDP replies over TCP require a TCP-capable
+resolver.
 
 When another service replaces the file or installs a symlink, EasyTier stops
 writing system DNS for that instance and continues serving Magic DNS records.

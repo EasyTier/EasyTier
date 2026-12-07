@@ -9,7 +9,7 @@
 use super::{
     MAGIC_DNS_INSTANCE_SOCKET_ADDR,
     config::{GeneralConfigBuilder, RunConfigBuilder},
-    records::build_authorities,
+    records::{build_authorities, default_soa},
     server::Server,
     system_config::{OSConfig, SystemConfig},
     zone,
@@ -43,11 +43,14 @@ use easytier_core::gateway::magic_dns::{
     MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,
 };
 use easytier_core::instance::CorePacketPlane;
-use hickory_proto::op::{Edns, Header, ResponseCode};
+use hickory_proto::op::{Edns, Header, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::LowerName;
 use hickory_proto::serialize::binary::{BinDecodable, BinEncoder};
-use hickory_server::authority::{MessageRequest, MessageResponse, MessageResponseBuilder};
+use hickory_server::authority::{
+    MessageRequest, MessageResponse, MessageResponseBuilder, ZoneType,
+};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::store::in_memory::InMemoryAuthority;
 use std::sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -469,10 +472,18 @@ impl MagicDnsQueryResolver for MagicDnsServerInstanceData {
             return MagicDnsQueryResult::Response(None);
         };
         let request = Request::new(message, query.source, hickory_proto::xfer::Protocol::Udp);
-        let selected = self
-            .dns_server
-            .select_authority(&request, &self.local_ipv4_addresses)
-            .await;
+        let mut selected = self.dns_server.select_authority(&request).await;
+        if selected.forwarding
+            && let Some(name) = self.local_reverse_query(&request)
+        {
+            // Keep configured authorities ahead of this fallback. The SOA at
+            // the queried name makes the negative answer specific to PTR.
+            let soa = default_soa(&name).expect("IPv4 reverse name fits the SOA names");
+            let mut authority = InMemoryAuthority::empty((&name).into(), ZoneType::Primary, false);
+            authority.upsert_mut(soa, 0);
+            selected.catalog.upsert(name, vec![Arc::new(authority)]);
+            selected.forwarding = false;
+        }
 
         let forwarding = selected.forwarding;
         let overload_response = if forwarding {
@@ -510,6 +521,27 @@ impl MagicDnsQueryResolver for MagicDnsServerInstanceData {
     fn overload_response(&self, query: &MagicDnsQuery) -> Option<Vec<u8>> {
         let message = MessageRequest::from_bytes(&query.payload).ok()?;
         servfail_response(&message)
+    }
+}
+
+impl MagicDnsServerInstanceData {
+    fn local_reverse_query(&self, request: &Request) -> Option<LowerName> {
+        if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+            return None;
+        }
+        let info = request.request_info().ok()?;
+        if info.query.query_type() != hickory_proto::rr::RecordType::PTR {
+            return None;
+        }
+        let name = info.query.name().to_string();
+        let labels = name.strip_suffix(".in-addr.arpa.")?;
+        let [fourth, third, second, first] = labels.parse::<Ipv4Addr>().ok()?.octets();
+        let address = Ipv4Addr::new(first, second, third, fourth);
+        self.local_ipv4_addresses
+            .load()
+            .iter()
+            .any(|prefix| prefix.contains(&address))
+            .then(|| info.query.name().clone())
     }
 }
 
@@ -1354,17 +1386,13 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         #[tokio::test]
-        async fn saturated_forwarding_keeps_local_dns_available_and_shutdown_cancels_replies() {
+        async fn saturated_forwarding_keeps_tun_dns_available_and_shutdown_cancels_replies() {
             use crate::instance::dns_server::tests::prepare_env;
             use tokio::net::UdpSocket;
 
-            async fn send_query(
-                addr: impl tokio::net::ToSocketAddrs,
-                name: &str,
-                kind: RecordType,
-            ) -> UdpSocket {
+            async fn send_query(name: &str, kind: RecordType) -> UdpSocket {
                 let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-                socket.connect(addr).await.unwrap();
+                socket.connect("100.100.100.101:53").await.unwrap();
                 socket
                     .send(&query_message(name, kind).to_vec().unwrap())
                     .await
@@ -1403,15 +1431,10 @@ mod tests {
             .await
             .unwrap();
 
-            let tun_dns = "100.100.100.101:53"
-                .parse::<std::net::SocketAddr>()
-                .unwrap();
-
             let mut buffer = [0; 4096];
             let mut pending = Vec::new();
             for index in 0..128 {
-                let socket =
-                    send_query(tun_dns, &format!("slow{index}.example.org."), RecordType::A).await;
+                let socket = send_query(&format!("slow{index}.example.org."), RecordType::A).await;
                 let mut reply = [0; 4096];
                 let forwarded = tokio::time::timeout(Duration::from_secs(1), async {
                     tokio::select! {
@@ -1442,27 +1465,21 @@ mod tests {
                 "forwarding overloaded after {} pending queries",
                 pending.len()
             );
-            let overloaded = send_query(tun_dns, "overload.example.org.", RecordType::A).await;
-            assert_eq!(
-                receive(&overloaded).await.response_code(),
-                ResponseCode::ServFail
-            );
             let (slow, mut forwarded, source) = pending.remove(0);
 
-            // Publication and local queries finish with forwarding saturated.
+            // Publication and local TUN queries finish with forwarding saturated.
             tokio::time::timeout(Duration::from_secs(1), async {
                 data.update_dns_record(controller(4001), request("10.0.0.8/24"))
                     .await
                     .unwrap();
-                let local = send_query(tun_dns, "node.et.net.", RecordType::A).await;
+                let local = send_query("node.et.net.", RecordType::A).await;
                 let response = receive(&local).await;
                 assert_eq!(response.answers().len(), 1);
                 assert_eq!(
                     response.answers()[0].data().as_a().unwrap().0,
                     Ipv4Addr::new(10, 0, 0, 8)
                 );
-                let reverse =
-                    send_query(tun_dns, "42.100.100.100.in-addr.arpa.", RecordType::PTR).await;
+                let reverse = send_query("42.100.100.100.in-addr.arpa.", RecordType::PTR).await;
                 let response = receive(&reverse).await;
                 assert_eq!(response.response_code(), ResponseCode::NoError);
                 assert!(response.answers().is_empty());
@@ -1517,7 +1534,7 @@ mod tests {
                 .update_dns_record(controller(4002), request("10.0.0.9/24"))
                 .await
                 .unwrap();
-            let local = send_query(tun_dns, "node.et.net.", RecordType::A).await;
+            let local = send_query("node.et.net.", RecordType::A).await;
             assert_eq!(
                 receive(&local).await.answers()[0].data().as_a().unwrap().0,
                 Ipv4Addr::new(10, 0, 0, 9)

@@ -130,6 +130,10 @@ impl RecoveryStore {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)?;
+        self.sync_directories()
+    }
+
+    fn sync_directories(&self) -> io::Result<()> {
         self.parent_file.sync_all()?;
         self.directory_file.sync_all()
     }
@@ -479,12 +483,16 @@ impl ResolvConfConfigurator {
         Ok(content)
     }
 
-    fn verify_replacement_target(&self, record: &RecoveryRecord) -> io::Result<()> {
+    fn verify_replacement_target(
+        &self,
+        expected: &ResolverFile,
+        record: &RecoveryRecord,
+    ) -> io::Result<()> {
         let current = self.read_current(true)?;
-        if current.as_ref() == Some(&record.previous) {
+        if current.as_ref() == Some(expected) {
             return Ok(());
         }
-        if record.previous.is_managed()
+        if expected.is_managed()
             && let Some(replacement) = Self::external_replacement(current.as_ref(), record)
         {
             return Err(io::Error::other(replacement));
@@ -532,9 +540,9 @@ impl ResolvConfConfigurator {
                 pending: replacement.clone(),
                 temporary: name,
             };
-            self.verify_replacement_target(&record)?;
+            self.verify_replacement_target(expected, &record)?;
             recovery.write(&record)?;
-            self.verify_replacement_target(&record)?;
+            self.verify_replacement_target(expected, &record)?;
             if initial {
                 // Save the original inode before installing the first managed file.
                 recovery.rename(&self.path, &backup)?;
@@ -730,6 +738,7 @@ impl SystemConfig for ResolvConfConfigurator {
                         "resolv.conf changed outside EasyTier; system DNS is no longer owned by EasyTier",
                     ));
                 }
+                recovery.sync_directories()?;
                 state.applied = Some(current);
             }
         } else {
@@ -780,7 +789,7 @@ impl SystemConfig for ResolvConfConfigurator {
         let recovery = state.recovery.as_ref().unwrap();
         let content = Self::desired_content(&original.content, cfg)?;
         let expected = state.applied.as_ref().unwrap_or(original);
-        if state.applied.is_some() {
+        let unchanged = if state.applied.is_some() {
             let record = recovery
                 .read(&self.path)?
                 .ok_or_else(|| io::Error::other("EasyTier DNS recovery record is missing"))?;
@@ -789,8 +798,22 @@ impl SystemConfig for ResolvConfConfigurator {
                     "EasyTier DNS original recovery configuration changed; preserving resolv.conf",
                 ));
             }
-        }
-        let applied = match self.replace(recovery, original, expected, content) {
+            // The first two lines identify the managed file. Compare only its
+            // resolver settings, which do not include the matching DNS zones.
+            let same_settings =
+                expected.content.splitn(3, '\n').nth(2) == content.splitn(3, '\n').nth(2);
+            (same_settings && (&record.previous == expected || &record.pending == expected))
+                .then_some(record)
+        } else {
+            None
+        };
+        let result = if let Some(record) = unchanged {
+            self.verify_replacement_target(expected, &record)
+                .map(|()| expected.clone())
+        } else {
+            self.replace(recovery, original, expected, content)
+        };
+        let applied = match result {
             Ok(applied) => applied,
             Err(error) => {
                 if let Some(replacement) = error.get_ref().and_then(|cause| cause.downcast_ref()) {
@@ -913,7 +936,20 @@ mod tests {
             configurator.original_resolv_conf()?,
             Some(original.to_owned())
         );
+        let applied_inode = fs::metadata(&path)?.ino();
+        let journal = directory
+            .path()
+            .join(RECOVERY_DIRECTORY)
+            .join("recovery.json");
+        let journal_inode = fs::metadata(&journal)?.ino();
+        let journal_contents = fs::read(&journal)?;
         let mut updated = config();
+        updated.match_domains.push("another.test.".to_owned());
+        configurator.set_dns(&updated)?;
+        assert_eq!(fs::read_to_string(&path)?, applied);
+        assert_eq!(fs::metadata(&path)?.ino(), applied_inode);
+        assert_eq!(fs::read(&journal)?, journal_contents);
+        assert_eq!(fs::metadata(&journal)?.ino(), journal_inode);
         updated.search_domains = vec!["new.test.".to_owned()];
         configurator.set_dns(&updated)?;
         assert!(fs::read_to_string(&path)?.contains("search new.test . lan.test\n"));

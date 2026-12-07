@@ -1,7 +1,4 @@
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
-use cidr::Ipv4Inet;
-use hickory_proto::op::{MessageType, OpCode};
 use hickory_proto::rr;
 use hickory_proto::rr::{LowerName, RecordType};
 use hickory_resolver::config::ResolverOpts;
@@ -16,7 +13,7 @@ use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandl
 use hickory_server::store::forwarder::ForwardConfig;
 use hickory_server::store::{forwarder::ForwardAuthority, in_memory::InMemoryAuthority};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,10 +24,7 @@ use tokio::sync::RwLockReadGuard;
 
 use crate::common::dns::get_default_resolver_config;
 
-use super::{
-    config::{GeneralConfig, Record, RunConfig},
-    records::default_soa,
-};
+use super::config::{GeneralConfig, Record, RunConfig};
 
 pub struct Server {
     server: ServerFuture<CatalogRequestHandler>,
@@ -169,6 +163,20 @@ struct CatalogRequestHandler {
     catalog: Arc<RwLock<Catalog>>,
 }
 
+impl CatalogRequestHandler {
+    fn new(catalog: Arc<RwLock<Catalog>>) -> CatalogRequestHandler {
+        // let system_conf = read_system_conf();
+        // let recursor = match system_conf {
+        //     Ok((conf, _)) => RecursorBuilder::default().build(conf),
+        //     Err(_) => RecursorBuilder::default().build(get_default_resolver_config()),
+        // }
+        // // policy is security unware, this will never return an error
+        // .unwrap();
+
+        Self { catalog }
+    }
+}
+
 #[async_trait::async_trait]
 impl RequestHandler for CatalogRequestHandler {
     async fn handle_request<R: ResponseHandler>(
@@ -176,7 +184,7 @@ impl RequestHandler for CatalogRequestHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        select_authority(&self.catalog, request, None)
+        select_authority(&self.catalog, request)
             .await
             .catalog
             .handle_request(request, response_handle)
@@ -189,11 +197,7 @@ pub(super) struct SelectedAuthority {
     pub forwarding: bool,
 }
 
-async fn select_authority(
-    catalog: &RwLock<Catalog>,
-    request: &Request,
-    local_ipv4_addresses: Option<&ArcSwap<BTreeSet<Ipv4Inet>>>,
-) -> SelectedAuthority {
+async fn select_authority(catalog: &RwLock<Catalog>, request: &Request) -> SelectedAuthority {
     let mut selected = Catalog::new();
     let mut forwarding = false;
     if let Ok(info) = request.request_info() {
@@ -205,46 +209,12 @@ async fn select_authority(
             selected.upsert(name.clone(), authorities);
         }
     }
-    if forwarding
-        && let Some(prefixes) = local_ipv4_addresses
-        && let Some(name) = local_reverse_query(request, prefixes)
-    {
-        // Keep configured authorities ahead of this fallback. The SOA at
-        // the queried name makes the negative answer specific to PTR.
-        let soa = default_soa(&name).expect("IPv4 reverse name fits the SOA names");
-        let mut authority = InMemoryAuthority::empty((&name).into(), ZoneType::Primary, false);
-        authority.upsert_mut(soa, 0);
-        selected.upsert(name, vec![Arc::new(authority)]);
-        forwarding = false;
-    }
     // Only authority selection needs the shared index. Upstream I/O must not
     // hold its lock or delay publication of a new batch.
     SelectedAuthority {
         catalog: selected,
         forwarding,
     }
-}
-
-fn local_reverse_query(
-    request: &Request,
-    prefixes: &ArcSwap<BTreeSet<Ipv4Inet>>,
-) -> Option<LowerName> {
-    if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
-        return None;
-    }
-    let info = request.request_info().ok()?;
-    if info.query.query_type() != RecordType::PTR {
-        return None;
-    }
-    let name = info.query.name().to_string();
-    let labels = name.strip_suffix(".in-addr.arpa.")?;
-    let [fourth, third, second, first] = labels.parse::<Ipv4Addr>().ok()?.octets();
-    let address = Ipv4Addr::new(first, second, third, fourth);
-    prefixes
-        .load()
-        .iter()
-        .any(|prefix| prefix.contains(&address))
-        .then(|| info.query.name().clone())
 }
 
 pub fn build_authority(origin: &rr::LowerName, records: &[Record]) -> Result<InMemoryAuthority> {
@@ -314,9 +284,7 @@ impl Server {
         }
 
         let catalog = Arc::new(RwLock::new(catalog));
-        let handler = CatalogRequestHandler {
-            catalog: catalog.clone(),
-        };
+        let handler = CatalogRequestHandler::new(catalog.clone());
         let server = ServerFuture::new(handler);
 
         Ok(Self {
@@ -451,12 +419,8 @@ impl Server {
         }
     }
 
-    pub(super) async fn select_authority(
-        &self,
-        request: &Request,
-        local_ipv4_addresses: &ArcSwap<BTreeSet<Ipv4Inet>>,
-    ) -> SelectedAuthority {
-        select_authority(&self.catalog, request, Some(local_ipv4_addresses)).await
+    pub(super) async fn select_authority(&self, request: &Request) -> SelectedAuthority {
+        select_authority(&self.catalog, request).await
     }
 
     #[cfg(test)]

@@ -218,7 +218,6 @@ hickory-client = { version = "0.25.2", optional = true }
 hickory-server = { version = "0.25.2", features = [
     "resolver",
 ], optional = true }
-resolv-conf = { version = "0.7.6", optional = true }
 
 bon.workspace = true
 derive_builder = { version = "0.20.2", optional = true }
@@ -287,6 +286,9 @@ jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 ], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+resolv-conf = { version = "0.7.6", optional = true }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"
