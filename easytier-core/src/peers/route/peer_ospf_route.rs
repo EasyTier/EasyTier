@@ -195,7 +195,7 @@ impl OspfRouteSnapshotLookup<'_> {
     fn get_avoid_relay_data(&self, peer_id: PeerId) -> bool {
         // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
         self.peer_info(peer_id)
-            .and_then(|x| x.feature_flag)
+            .and_then(|x| x.feature_flag.as_ref())
             .map(|x| x.avoid_relay_data)
             .unwrap_or_default()
     }
@@ -690,7 +690,7 @@ impl OspfRouteTable {
             route.cost_latency_first = next_hop_peer_latency_first.map(|x| x.path_len as i32);
             route.path_latency_latency_first = next_hop_peer_latency_first.map(|x| x.path_latency);
 
-            route.feature_flag = item.feature_flag;
+            route.feature_flag = item.feature_flag.clone();
 
             routes.push(route);
         }
@@ -960,7 +960,7 @@ impl SyncedRouteInfo {
     }
 
     fn mark_credential_peer(info: &mut RoutePeerInfo, is_credential_peer: bool) {
-        let mut feature_flag = info.feature_flag.unwrap_or_default();
+        let mut feature_flag = info.feature_flag.take().unwrap_or_default();
         feature_flag.is_credential_peer = is_credential_peer;
         info.feature_flag = Some(feature_flag);
     }
@@ -1322,7 +1322,7 @@ impl SyncedRouteInfo {
         self.peer_infos
             .read()
             .get(&peer_id)
-            .and_then(|x| x.feature_flag)
+            .and_then(|x| x.feature_flag.as_ref())
             .map(|x| x.avoid_relay_data)
             .unwrap_or_default()
     }
@@ -2650,7 +2650,7 @@ impl PeerRouteServiceImpl {
                     };
                     if peer_infos
                         .get(peer_id)
-                        .and_then(|info| info.feature_flag)
+                        .and_then(|info| info.feature_flag.as_ref())
                         .is_some_and(|flags| flags.avoid_relay_data)
                     {
                         return false;
@@ -3383,7 +3383,7 @@ impl PeerRouteServiceImpl {
             .peer_infos
             .read()
             .get(&dst_peer_id)
-            .and_then(|p| p.feature_flag)
+            .and_then(|p| p.feature_flag.as_ref())
             .map(|x| x.support_conn_list_sync)
             .unwrap_or(false)
             || FORCE_USE_CONN_LIST.load(Ordering::Relaxed);

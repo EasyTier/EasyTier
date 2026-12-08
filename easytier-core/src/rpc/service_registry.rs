@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use futures::future::BoxFuture;
 
 use crate::foundation::small_map_shard_amount;
 use crate::proto::common::RpcDescriptor;
@@ -74,8 +75,12 @@ impl ServiceEntry {
     }
 }
 
+/// Whether a peer may call a service, decided before the request is dispatched.
+pub type RpcGate = Box<dyn Fn(&RpcDescriptor, u32) -> BoxFuture<'static, bool> + Send + Sync>;
+
 pub struct ServiceRegistry {
     table: DashMap<ServiceKey, ServiceEntry>,
+    pub gate: std::sync::OnceLock<RpcGate>,
 }
 
 impl Default for ServiceRegistry {
@@ -88,6 +93,7 @@ impl ServiceRegistry {
     pub fn new() -> Self {
         Self {
             table: DashMap::with_shard_amount(small_map_shard_amount()),
+            gate: Default::default(),
         }
     }
 

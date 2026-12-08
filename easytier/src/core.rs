@@ -1162,7 +1162,7 @@ fn cli_command() -> clap::Command {
             }
             "encryption_algorithm" => arg(name, name).value_parser(parsed::<EncryptionAlgorithm>),
             "mtu" => arg(name, name).value_parser(parsed::<u16>),
-            "relay_network_whitelist" => arg(name, name)
+            "relay_network_whitelist" | "p2p_zones" => arg(name, name)
                 .value_delimiter(',')
                 .num_args(0..)
                 .action(clap::ArgAction::Append),

@@ -92,6 +92,7 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+  string p2p_zones = 48 [(easytier.flag) = { default: "main", form: true }];
 }
 
 
@@ -263,6 +264,7 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  string p2p_zones = 12;
 }
 
 enum SocketType {

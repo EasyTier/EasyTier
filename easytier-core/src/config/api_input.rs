@@ -99,6 +99,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.encryption_algorithm = flags.encryption_algorithm;
     result.instance_recv_bps_limit = flags.instance_recv_bps_limit;
     result.enable_private_mode = flags.private_mode;
+    result.p2p_zones = flags.p2p_zones;
 
     result.enable_relay_network_whitelist = flags
         .relay_network_whitelist
@@ -562,6 +563,7 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec_quic: self.enable_udp_fec_quic,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
+            p2p_zones: self.p2p_zones.clone(),
             ..Default::default()
         });
         Ok(cfg)

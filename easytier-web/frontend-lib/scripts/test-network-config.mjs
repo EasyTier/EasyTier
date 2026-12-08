@@ -271,6 +271,7 @@ function allFieldFixture() {
     disable_relay_data: true,
     enable_udp_broadcast_relay: true,
     socket_mark: 1234,
+    p2p_zones: 'cn,us',
   }
 }
 
