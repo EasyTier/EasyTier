@@ -265,6 +265,7 @@ mod tests {
             applied_config_revision: None,
             applied_config_revision_known: false,
             failed_instance_ids: Vec::new(),
+            config_status: None,
         }
     }
 

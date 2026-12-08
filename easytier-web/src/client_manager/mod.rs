@@ -437,6 +437,16 @@ impl ClientManager {
         }
     }
 
+    pub async fn direct_confirm_options(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+    ) -> Option<easytier::proto::api::manage::ConfigConfirmOptions> {
+        let session = self.get_session_by_machine_id(user_id, &machine_id)?;
+        let revision = format!("direct:{}", uuid::Uuid::new_v4());
+        session.data().read().await.confirm_options(revision)
+    }
+
     pub async fn get_heartbeat_requests(&self, client_url: &url::Url) -> Option<HeartbeatRequest> {
         let s = self.client_sessions.get(client_url)?.clone();
         s.data().read().await.req()

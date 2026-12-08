@@ -235,6 +235,14 @@ pub struct FeatureFlags {
         help = t!("cli.allow_auto_create_user").to_string()
     )]
     pub allow_auto_create_user: bool,
+
+    #[arg(
+        long,
+        env = "ET_CONFIG_CONFIRM_TIMEOUT_SECS",
+        default_value = "60",
+        help = t!("cli.config_confirm_timeout_secs").to_string()
+    )]
+    pub config_confirm_timeout_secs: u32,
 }
 
 impl LoggingConfigLoader for &Cli {
@@ -341,6 +349,11 @@ async fn main() {
 
     // let db = db::Db::new(":memory:").await.unwrap();
     let db = db::Db::new(cli.db).await.unwrap();
+    let confirm_secs = u64::from(cli.feature_flags.config_confirm_timeout_secs);
+    if confirm_secs != 0 && confirm_secs * 1000 <= cli.heartbeat_timeout_ms {
+        eprintln!("--config-confirm-timeout-secs must be 0 or exceed the heartbeat timeout");
+        std::process::exit(2);
+    }
     let feature_flags = Arc::new(cli.feature_flags);
     let mut webhook_config = webhook::WebhookConfig::new(
         cli.webhook.webhook_url,

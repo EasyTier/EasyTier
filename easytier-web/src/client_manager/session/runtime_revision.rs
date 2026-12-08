@@ -3,12 +3,12 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Context as _;
 use easytier::proto::{
     api::manage::{
-        DeleteNetworkInstanceRequest, DeleteNetworkInstanceResponse,
+        ConfigConfirmOptions, DeleteNetworkInstanceRequest, DeleteNetworkInstanceResponse,
         ListNetworkInstanceMetaRequest, ListNetworkInstanceRequest, NetworkConfig, NetworkMeta,
         RunNetworkInstanceRequest,
     },
     rpc_types::controller::BaseController,
-    web::HeartbeatRequest,
+    web::{HeartbeatRequest, config_status::Phase},
 };
 use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
 use tokio::sync::{RwLock, broadcast};
@@ -163,6 +163,14 @@ pub(super) async fn reconcile_network_configs_on_heartbeat(
             .await,
         );
 
+        if let Some(data) = session_data.upgrade() {
+            let pending = (round.req.config_status.as_ref())
+                .filter(|s| !mutation_fence.started && s.phase() == Phase::Pending);
+            let pushed = (pending.map(|s| &s.revision))
+                .or(round.confirm.as_ref().map(|c| &c.config_revision))
+                .filter(|_| !outcome.managed_revision_failed);
+            data.write().await.confirmable_config_revision = pushed.cloned();
+        }
         if !outcome.has_failed {
             match &round.scope {
                 ReconcileScope::Full => {
@@ -309,6 +317,7 @@ struct ReconcileRound {
     local_configs: Vec<crate::db::entity::user_running_network_configs::Model>,
     delete_instance_ids: HashSet<String>,
     target_config_revision: Option<String>,
+    confirm: Option<ConfigConfirmOptions>,
     should_apply_runtime_revision: bool,
     scope: ReconcileScope,
     runtime_config_epoch: u64,
@@ -475,6 +484,29 @@ async fn prepare_reconcile_round(
         }
     };
 
+    let base = target_config_revision
+        .clone()
+        .unwrap_or_else(|| local_config_revision(&local_configs));
+    let Some(data) = session_data.upgrade() else {
+        return RoundStatus::Stop;
+    };
+    let mut data = data.write().await;
+    let status = req.config_status.as_ref();
+    let reported = status.and_then(|s| s.revision.strip_prefix(&base)?.strip_prefix('#'));
+    data.config_retry = data
+        .config_retry
+        .max(reported.and_then(|n| n.parse().ok()).unwrap_or(0));
+    let confirm = data.confirm_options(match data.config_retry {
+        0 => base,
+        n => format!("{base}#{n}"),
+    });
+    drop(data);
+    if status.is_some_and(|s| {
+        s.phase() == Phase::RolledBack
+            && Some(&s.revision) == confirm.as_ref().map(|c| &c.config_revision)
+    }) {
+        return RoundStatus::Skip;
+    }
     RoundStatus::Ready(ReconcileRound {
         req,
         machine_id,
@@ -483,11 +515,26 @@ async fn prepare_reconcile_round(
         local_configs,
         delete_instance_ids,
         target_config_revision,
+        confirm,
         should_apply_runtime_revision,
         scope,
         runtime_config_epoch,
         runtime_config_cache_epoch,
     })
+}
+
+fn local_config_revision(
+    configs: &[crate::db::entity::user_running_network_configs::Model],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut rows: Vec<_> = configs
+        .iter()
+        .map(|c| (&c.network_instance_id, &c.source, &c.network_config))
+        .collect();
+    rows.sort();
+    let digest = Sha256::digest(serde_json::to_vec(&rows).unwrap_or_default());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("local:{hex}")
 }
 
 async fn update_direct_run_failures_if_current(
@@ -771,7 +818,7 @@ async fn cleanup_stale_web_source_instances(
                 BaseController::default(),
                 DeleteNetworkInstanceRequest {
                     inst_ids: should_delete_ids,
-                    confirm: None,
+                    confirm: round.confirm.clone(),
                 },
             )
             .await;
@@ -856,7 +903,7 @@ async fn cleanup_patch_deleted_instances(
                 inst_ids: managed_config::parse_instance_ids(
                     running_web_instance_ids.iter().cloned(),
                 ),
-                confirm: None,
+                confirm: round.confirm.clone(),
             },
         )
         .await;
@@ -1123,6 +1170,7 @@ async fn reconcile_running_web_config(
             desired_config.clone(),
             action,
             &round.req,
+            round.confirm.clone(),
         )
         .await?;
         runtime_config_cache.remember(&config.network_instance_id, observed_config);
@@ -1184,7 +1232,10 @@ async fn run_missing_network_config(
                 config: Some(desired_config),
                 overwrite: false,
                 source: source.auto_run_rpc_source() as i32,
-                confirm: None,
+                confirm: round
+                    .confirm
+                    .clone()
+                    .filter(|_| source == PersistedConfigSource::Web),
             },
         )
         .await;
@@ -1982,6 +2033,7 @@ mod tests {
             },
             runtime_config_epoch: 11,
             runtime_config_cache_epoch: 0,
+            confirm: None,
         };
         let mut mutation_fence = RuntimeMutationFence::default();
 
@@ -2490,6 +2542,7 @@ mod tests {
             scope: ReconcileScope::Full,
             runtime_config_epoch: 0,
             runtime_config_cache_epoch: 0,
+            confirm: None,
         }
     }
 
