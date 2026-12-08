@@ -73,7 +73,7 @@ use easytier::{
                 WebClientServiceClientFactory,
             },
         },
-        common::{NatType, PortForwardConfigPb, SocketType},
+        common::{NatType, PeerFeatureFlag, PortForwardConfigPb, SocketType},
         peer_rpc::{
             GetGlobalPeerMapRequest, PeerCenterRpc, PeerCenterRpcClientFactory, PeerIdentityType,
             SecureAuthLevel,
@@ -2435,6 +2435,7 @@ impl<'a> CommandHandler<'a> {
             hostname: String,
             #[tabled(display("format_proxy_cidrs"))]
             proxy_cidrs: String,
+            p2p_zones: String,
 
             next_hop_ipv4: String,
             next_hop_hostname: String,
@@ -2450,11 +2451,13 @@ impl<'a> CommandHandler<'a> {
             version: String,
         }
 
+        let zones = |flag: &Option<PeerFeatureFlag>| flag.clone().unwrap_or_default().p2p_zones;
         let build_items = |data: &RouteListData| {
             let mut items = vec![RouteTableItem {
                 ipv4: data.node_info.ipv4_addr.clone(),
                 hostname: data.node_info.hostname.clone(),
                 proxy_cidrs: data.node_info.proxy_cidrs.join(", "),
+                p2p_zones: zones(&data.node_info.feature_flag),
                 next_hop_ipv4: "-".to_string(),
                 next_hop_hostname: "Local".to_string(),
                 next_hop_lat: 0.0,
@@ -2489,6 +2492,7 @@ impl<'a> CommandHandler<'a> {
                     ipv4: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
                     hostname: route.hostname.clone(),
                     proxy_cidrs: route.proxy_cidrs.clone().join(","),
+                    p2p_zones: zones(&route.feature_flag),
                     next_hop_ipv4: if route.cost == 1 {
                         "DIRECT".to_string()
                     } else {

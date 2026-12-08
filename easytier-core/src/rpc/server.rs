@@ -221,6 +221,7 @@ impl Server {
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
     ) -> Result<Bytes> {
+        let from_peer = packet.from_peer;
         let body = if let Some(compression_info) = packet.compression_info {
             decompress_packet(
                 compression_info.algo.try_into().unwrap_or_default(),
@@ -231,7 +232,14 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        dispatch_request(
+            reg.as_ref(),
+            descriptor,
+            rpc_request,
+            tunnel_info,
+            Some(from_peer),
+        )
+        .await
     }
 
     async fn handle_rpc(

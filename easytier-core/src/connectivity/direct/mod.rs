@@ -240,23 +240,17 @@ where
     }
 
     pub fn run_as_server(&self) {
-        self.data
-            .peer_manager
-            .get_peer_rpc_mgr()
-            .rpc_server()
-            .registry()
-            .register(
-                GeneratedDirectConnectorRpcServer::new(
-                    DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
-                        self.data.host.clone(),
-                        Some(Arc::downgrade(&self.data.peer_manager)),
-                        self.data.running_listeners.clone(),
-                        self.data.options.udp_bind.context.clone(),
-                        Some(self.data.stun.clone()),
-                    ),
+        self.data.peer_manager.register_p2p_rpc_service(
+            GeneratedDirectConnectorRpcServer::new(
+                DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
+                    self.data.host.clone(),
+                    Some(Arc::downgrade(&self.data.peer_manager)),
+                    self.data.running_listeners.clone(),
+                    self.data.options.udp_bind.context.clone(),
+                    Some(self.data.stun.clone()),
                 ),
-                self.data.peer_manager.network_name(),
-            );
+            ),
+        );
     }
 
     pub fn run_as_client(&self) {

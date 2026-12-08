@@ -33,6 +33,20 @@ impl BackOff {
     }
 }
 
+/// The zones a node lists, where an empty list means the default `main` zone.
+fn zones(list: &str) -> Vec<&str> {
+    let zones: Vec<_> = list.split([',', ' ']).filter(|z| !z.is_empty()).collect();
+    if zones.is_empty() {
+        vec!["main"]
+    } else {
+        zones
+    }
+}
+
+pub fn share_p2p_zone(a: &str, b: &str) -> bool {
+    zones(a).iter().any(|zone| zones(b).contains(zone))
+}
+
 /// Whether to start automatic P2P with a peer, given the flags it advertises.
 pub fn should_p2p_with_peer(
     policy: &P2pPolicyFlags,
@@ -45,6 +59,7 @@ pub fn should_p2p_with_peer(
         && (!policy.disable_p2p || peer.need_p2p)
         && (!peer.disable_p2p || policy.need_p2p)
         && (!policy.lazy_p2p || peer.need_p2p || has_recent_traffic)
+        && share_p2p_zone(&policy.p2p_zones, &peer.p2p_zones)
 }
 
 #[cfg(test)]
@@ -64,8 +79,12 @@ mod tests {
 
     #[test]
     fn p2p_policy_cases() {
-        // Each side is a list of the flags it sets.
+        // Each side is a list of words: flags it sets, or `zones=` its zone list.
         let has = |words: &str, word: &str| words.split(' ').any(|w| w == word);
+        let zones = |words: &str| {
+            let zones = words.split(' ').find_map(|w| w.strip_prefix("zones="));
+            zones.unwrap_or_default().to_owned()
+        };
         for (local, peer, expected) in [
             ("", "", true),
             ("", "absent", true),
@@ -81,17 +100,26 @@ mod tests {
             ("need", "disable", true),
             ("disable need", "disable need", true),
             ("disable", "disable need", false),
+            ("zones=cn,us", "zones=us", true),
+            ("zones=cn,main", "", true),
+            ("zones=,", "zones=main", true),
+            ("zones=cn", "", false),
+            ("zones=cn", "absent", false),
+            ("zones=cn", "zones=us", false),
+            ("zones=cn", "need zones=us", false),
         ] {
             let policy = P2pPolicyFlags {
                 lazy_p2p: has(local, "lazy"),
                 disable_p2p: has(local, "disable"),
                 need_p2p: has(local, "need"),
+                p2p_zones: zones(local),
                 ..Default::default()
             };
             let flags = PeerFeatureFlag {
                 is_public_server: has(peer, "public"),
                 need_p2p: has(peer, "need"),
                 disable_p2p: has(peer, "disable"),
+                p2p_zones: zones(peer),
                 ..Default::default()
             };
             let flags = (!has(peer, "absent")).then_some(flags);
@@ -99,5 +127,6 @@ mod tests {
             let got = should_p2p_with_peer(&policy, flags.as_ref(), allow_public, recent);
             assert_eq!(got, expected, "local {local:?}, peer {peer:?}");
         }
+        assert!(share_p2p_zone("cn us", "us") && !share_p2p_zone("cn us", "main"));
     }
 }

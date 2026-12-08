@@ -28,6 +28,11 @@ pub trait Controller: Send + Sync + Clone + 'static {
         None
     }
 
+    fn set_from_peer_id(&mut self, _from_peer_id: Option<u32>) {}
+    fn get_from_peer_id(&self) -> Option<u32> {
+        None
+    }
+
     fn set_raw_output(&mut self, _raw_output: Bytes) {}
     fn get_raw_output(&self) -> Option<Bytes> {
         None
@@ -46,6 +51,7 @@ pub struct BaseController {
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
     pub tunnel_info: Option<TunnelInfo>,
+    pub from_peer_id: Option<u32>,
 }
 
 impl Controller for BaseController {
@@ -88,6 +94,14 @@ impl Controller for BaseController {
     fn set_tunnel_info(&mut self, tunnel_info: Option<TunnelInfo>) {
         self.tunnel_info = tunnel_info;
     }
+
+    fn get_from_peer_id(&self) -> Option<u32> {
+        self.from_peer_id
+    }
+
+    fn set_from_peer_id(&mut self, from_peer_id: Option<u32>) {
+        self.from_peer_id = from_peer_id;
+    }
 }
 
 impl Default for BaseController {
@@ -100,6 +114,7 @@ impl Default for BaseController {
                 raw_output: None,
             })),
             tunnel_info: None,
+            from_peer_id: None,
         }
     }
 }
