@@ -193,13 +193,11 @@ where
     let mut sent_any = false;
     let mut last_err = None;
     for &addr in remote_addrs {
-        for _ in 0..3 {
-            match socket.send_to(punch_packet, addr).await {
-                Ok(_) => sent_any = true,
-                Err(err) => {
-                    tracing::debug!(?err, ?addr, "cone hole punch send_to failed");
-                    last_err = Some(err);
-                }
+        match socket.send_to(punch_packet, addr).await {
+            Ok(_) => sent_any = true,
+            Err(err) => {
+                tracing::debug!(?err, ?addr, "cone hole punch send_to failed");
+                last_err = Some(err);
             }
         }
     }
@@ -393,32 +391,25 @@ where
         tid: u32,
         remote_addrs: &[SocketAddr],
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
-        // Use fresh candidate sockets per post-spray probe so failed 5-tuples
-        // (for example, an EasySym miss immediately before HardSym) are not reused
+        // Use fresh candidate sockets per probe round so failed/unreplied 5-tuples
+        // (for example, an EasySym miss or upstream NAT blackhole) are not reused
         // with stale NAT mappings or poisoned peer conntrack state.
-        let udp_array = Arc::new(UdpSocketArray::new_with_context(
-            UDP_ARRAY_SIZE_FOR_HARD_SYM,
-            self.runtime.clone(),
-            self.runtime.socket_context(),
-        ));
-        udp_array.start().await?;
-        udp_array.add_intreast_tid(tid);
-        defer! { udp_array.remove_intreast_tid(tid); }
+        for _ in 0..2 {
+            let udp_array = Arc::new(UdpSocketArray::new_with_context(
+                UDP_ARRAY_SIZE_FOR_HARD_SYM,
+                self.runtime.clone(),
+                self.runtime.socket_context(),
+            ));
+            udp_array.start().await?;
+            udp_array.add_intreast_tid(tid);
+            defer! { udp_array.remove_intreast_tid(tid); }
 
-        for _ in 0..3 {
             udp_array.send_once_with_all(packet, remote_addrs).await?;
-            for _ in 0..7 {
+            for _ in 0..12 {
                 crate::foundation::time::sleep(std::time::Duration::from_millis(50)).await;
                 if let Some(socket) = self.try_connect_punched_socket(&udp_array, tid).await? {
                     return Ok(Some(socket));
                 }
-            }
-        }
-
-        for _ in 0..6 {
-            crate::foundation::time::sleep(std::time::Duration::from_millis(50)).await;
-            if let Some(socket) = self.try_connect_punched_socket(&udp_array, tid).await? {
-                return Ok(Some(socket));
             }
         }
 
@@ -534,7 +525,7 @@ where
         udp_array.add_intreast_tid(tid);
         defer! { udp_array.remove_intreast_tid(tid); }
 
-        udp_array.send_to_addrs(&packet, &remote_addrs, 3).await?;
+        udp_array.send_once_with_all(&packet, &remote_addrs).await?;
 
         if self.punch_predictably.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some() {
             let signaling = self.signaling.clone();
@@ -1289,7 +1280,7 @@ mod tests {
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 2);
         assert_eq!(
             runtime.bind_count.load(Ordering::Relaxed),
-            4 * UDP_ARRAY_SIZE_FOR_HARD_SYM
+            8 * UDP_ARRAY_SIZE_FOR_HARD_SYM
         );
     }
 
@@ -1955,7 +1946,7 @@ mod tests {
                 let candidate = {
                     let sockets = runtime.sockets.lock().unwrap();
                     sockets
-                        .get(UDP_ARRAY_SIZE_FOR_HARD_SYM)
+                        .get(2 * UDP_ARRAY_SIZE_FOR_HARD_SYM)
                         .and_then(std::sync::Weak::upgrade)
                 };
                 if let Some(socket) = candidate
@@ -1980,7 +1971,7 @@ mod tests {
         }
         assert_eq!(
             runtime.bind_count.load(Ordering::Relaxed),
-            2 * UDP_ARRAY_SIZE_FOR_HARD_SYM
+            3 * UDP_ARRAY_SIZE_FOR_HARD_SYM
         );
 
         inject_hole_punch(&socket, hard_tid, extra_addr);
@@ -2048,6 +2039,49 @@ mod tests {
         assert_eq!(
             punched.into_connected().0.session().peer_addr().unwrap(),
             extra_addr
+        );
+    }
+
+    #[tokio::test]
+    async fn cone_punch_sends_single_hole_punch_before_syn_without_burst() {
+        let primary_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+        let extra_addr = SocketAddr::from(([198, 51, 100, 20], 30000));
+        let mut runtime = MockRuntime::new();
+        runtime.respond_only_to = Some(primary_addr);
+        let runtime = Arc::new(runtime);
+        let signaling = Arc::new(
+            RecordingSignaling::new(0)
+                .with_listener_mapped_addr(primary_addr)
+                .with_extra_listener_mapped_addrs(vec![extra_addr]),
+        );
+
+        let punch_task = tokio::spawn({
+            let runtime = runtime.clone();
+            let signaling = signaling.clone();
+            async move { punch_cone_to_cone(runtime, signaling, 2).await }
+        });
+
+        let socket = wait_first_socket_with_sent(&runtime, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let sent = socket.sent.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].1, primary_addr);
+            assert_eq!(sent[1].1, extra_addr);
+            assert!(sent.iter().all(|(pkt, _)| {
+                crate::packet::hole_punch_packet_tid(pkt, HOLE_PUNCH_PACKET_BODY_LEN).is_some()
+            }));
+        }
+
+        let punched = tokio::time::timeout(std::time::Duration::from_secs(2), punch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            punched.into_connected().0.session().peer_addr().unwrap(),
+            primary_addr
         );
     }
 }

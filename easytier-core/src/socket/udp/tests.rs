@@ -1596,6 +1596,63 @@ async fn connect_for_hole_punch_sends_syn_to_all_candidates_and_connects_extra()
 }
 
 #[tokio::test]
+async fn connect_for_hole_punch_with_tid_delays_initial_syn_and_resends_multiple_observed_addrs() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let expected_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+    let observed_addrs = [
+        SocketAddr::from(([198, 51, 100, 21], 30000)),
+        SocketAddr::from(([198, 51, 100, 22], 30000)),
+        SocketAddr::from(([198, 51, 100, 23], 30000)),
+        SocketAddr::from(([198, 51, 100, 24], 30000)),
+        SocketAddr::from(([198, 51, 100, 25], 30000)), // beyond cap (4)
+    ];
+    let tid = 77;
+
+    let mut inner = AutoSackVirtualUdpSocket::new(local_addr);
+    inner.respond_only_to = Some(observed_addrs[1]);
+    inner.drop_syn_packets = AtomicUsize::new(1);
+    let socket = Arc::new(inner);
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let connect_layer = layer.clone();
+    let connect_task = tokio::spawn(async move {
+        connect_layer
+            .connect_for_hole_punch(&[expected_addr], Some(tid))
+            .await
+    });
+
+    // Initial SYN must not be sent immediately at t=0 when hole_punch_tid is set.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(socket.sent.lock().unwrap().is_empty());
+
+    // Inject HolePunch packets from 5 distinct observed addresses.
+    {
+        let mut incoming = socket.incoming.lock().unwrap();
+        for addr in observed_addrs {
+            incoming.push_back((
+                crate::packet::new_hole_punch_packet(tid, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN)
+                    .into_bytes()
+                    .to_vec(),
+                addr,
+            ));
+        }
+    }
+    socket.incoming_notify.notify_one();
+
+    let session = tokio::time::timeout(Duration::from_secs(2), connect_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.peer_addr().unwrap(), observed_addrs[1]);
+
+    let sent = socket.sent.lock().unwrap();
+    // On resend tick, SYN is sent to all capped observed addresses (first 4) as well as expected_addr.
+    for addr in &observed_addrs[..4] {
+        assert!(sent.iter().any(|(_, dst)| dst == addr));
+    }
+}
+
+#[tokio::test]
 async fn cancelled_udp_session_connect_cleans_registered_state() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));

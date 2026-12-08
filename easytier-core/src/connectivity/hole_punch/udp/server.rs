@@ -36,9 +36,8 @@ use super::{
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
-const MAX_OBSERVED_ECHO_SOURCES: usize = 4;
-const OBSERVED_ECHO_PACKET_COUNT: usize = 3;
-const OBSERVED_ECHO_PACKET_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_OBSERVED_ECHO_SOURCES: usize = 12;
+const OBSERVED_ECHO_PACKET_COUNT: usize = 1;
 const OBSERVED_ECHO_POST_SPRAY_TIMEOUT: Duration = Duration::from_secs(4);
 const OBSERVED_ECHO_MAX_DURATION: Duration = Duration::from_secs(12);
 // Selection precedes local socket/STUN preparation. Match the listener's
@@ -853,10 +852,7 @@ where
                             observed_count = seen.len(),
                             "echoing hole-punch packets to observed peer source"
                         );
-                        for idx in 0..OBSERVED_ECHO_PACKET_COUNT {
-                            if idx > 0 {
-                                crate::foundation::time::sleep(OBSERVED_ECHO_PACKET_INTERVAL).await;
-                            }
+                        for _ in 0..OBSERVED_ECHO_PACKET_COUNT {
                             let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
                             if let Err(err) = socket.send_to(&packet.into_bytes(), addr).await {
                                 tracing::debug!(
@@ -2122,7 +2118,15 @@ mod tests {
             SocketAddr::from(([203, 0, 113, 11], 40002)),
             SocketAddr::from(([203, 0, 113, 12], 40003)),
             SocketAddr::from(([203, 0, 113, 13], 40004)),
-            SocketAddr::from(([203, 0, 113, 14], 40005)), // beyond MAX_OBSERVED_ECHO_SOURCES (4)
+            SocketAddr::from(([203, 0, 113, 14], 40005)),
+            SocketAddr::from(([203, 0, 113, 15], 40006)),
+            SocketAddr::from(([203, 0, 113, 16], 40007)),
+            SocketAddr::from(([203, 0, 113, 17], 40008)),
+            SocketAddr::from(([203, 0, 113, 18], 40009)),
+            SocketAddr::from(([203, 0, 113, 19], 40010)),
+            SocketAddr::from(([203, 0, 113, 20], 40011)),
+            SocketAddr::from(([203, 0, 113, 21], 40012)),
+            SocketAddr::from(([203, 0, 113, 22], 40013)), // beyond MAX_OBSERVED_ECHO_SOURCES (12)
         ];
         let punch_bytes = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
             .into_bytes()
@@ -2150,14 +2154,16 @@ mod tests {
         let sent = socket.sent.lock().await;
         let echoes = &sent[spray_count..];
         assert_eq!(echoes.len(), expected_echo_total);
-        for idx in [0, 2, 3, 4] {
-            let src = observed_sources[idx];
+        for (idx, src) in observed_sources.iter().enumerate() {
+            if idx == 1 || idx == 13 {
+                continue;
+            }
             assert_eq!(
-                echoes.iter().filter(|(_, addr)| *addr == src).count(),
+                echoes.iter().filter(|(_, addr)| addr == src).count(),
                 OBSERVED_ECHO_PACKET_COUNT
             );
         }
-        assert!(echoes.iter().all(|(_, addr)| *addr != observed_sources[5]));
+        assert!(echoes.iter().all(|(_, addr)| *addr != observed_sources[13]));
         drop(sent);
 
         server.stop().await;

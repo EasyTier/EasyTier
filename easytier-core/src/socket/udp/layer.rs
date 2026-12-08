@@ -255,6 +255,7 @@ where
                 &expected_addrs,
                 conn_id,
                 magic,
+                hole_punch_tid.is_some(),
                 &mut control_rx,
                 &mut sack_rx,
             )
@@ -344,7 +345,7 @@ where
         &self,
         syn_packet: &[u8],
         remote_addrs: &[SocketAddr],
-        observed_addr: Option<SocketAddr>,
+        observed_addrs: &[SocketAddr],
     ) -> io::Result<()> {
         let mut sent_any = false;
         let mut last_err = None;
@@ -357,9 +358,10 @@ where
                 }
             }
         }
-        if let Some(addr) = observed_addr
-            && !remote_addrs.contains(&addr)
-        {
+        for &addr in observed_addrs {
+            if remote_addrs.contains(&addr) {
+                continue;
+            }
             match self.socket.send_to(syn_packet, addr).await {
                 Ok(_) => sent_any = true,
                 Err(err) => {
@@ -386,14 +388,18 @@ where
         remote_addrs: &[SocketAddr],
         conn_id: u32,
         magic: u64,
+        delay_initial_syn: bool,
         control_rx: &mut mpsc::Receiver<UdpConnectControl>,
         sack_rx: &mut watch::Receiver<Option<SocketAddr>>,
     ) -> Result<SocketAddr, UdpSessionConnectError> {
+        const MAX_OBSERVED_HOLE_PUNCH_ADDRS: usize = 4;
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
-        self.send_syn_to_all(&syn_packet, remote_addrs, None)
-            .await?;
+        if !delay_initial_syn {
+            self.send_syn_to_all(&syn_packet, remote_addrs, &[])
+                .await?;
+        }
 
-        let mut observed_addr: Option<SocketAddr> = None;
+        let mut observed_addrs: Vec<SocketAddr> = Vec::new();
         let timeout = crate::foundation::time::sleep(UDP_SESSION_CONNECT_TIMEOUT);
         let resend_sleep = crate::foundation::time::sleep(UDP_SESSION_RESEND_INTERVAL);
         tokio::pin!(timeout);
@@ -418,7 +424,7 @@ where
                 }
                 _ = &mut timeout => return Err(UdpSessionConnectError::Timeout),
                 _ = &mut resend_sleep => {
-                    self.send_syn_to_all(&syn_packet, remote_addrs, observed_addr)
+                    self.send_syn_to_all(&syn_packet, remote_addrs, &observed_addrs)
                         .await?;
                     resend_sleep
                         .as_mut()
@@ -427,8 +433,11 @@ where
                 control = control_rx.recv() => {
                     match control {
                         Some(UdpConnectControl::HolePunch { recv_addr }) => {
-                            if !remote_addrs.contains(&recv_addr) {
-                                observed_addr.get_or_insert(recv_addr);
+                            if !remote_addrs.contains(&recv_addr)
+                                && !observed_addrs.contains(&recv_addr)
+                                && observed_addrs.len() < MAX_OBSERVED_HOLE_PUNCH_ADDRS
+                            {
+                                observed_addrs.push(recv_addr);
                             }
                             if let Err(err) = self.socket.send_to(&syn_packet, recv_addr).await {
                                 if remote_addrs.len() == 1 && recv_addr == remote_addrs[0] {
