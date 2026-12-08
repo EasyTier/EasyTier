@@ -1,4 +1,4 @@
-use crate::proto::common::PeerFeatureFlag;
+use crate::{config::P2pPolicyFlags, proto::common::PeerFeatureFlag};
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -33,34 +33,18 @@ impl BackOff {
     }
 }
 
-pub fn should_try_p2p_with_peer(
-    feature_flag: Option<&PeerFeatureFlag>,
+/// Whether to start automatic P2P with a peer, given the flags it advertises.
+pub fn should_p2p_with_peer(
+    policy: &P2pPolicyFlags,
+    peer: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
+    has_recent_traffic: bool,
 ) -> bool {
-    feature_flag
-        .map(|flag| {
-            (allow_public_server || !flag.is_public_server)
-                && (!local_disable_p2p || flag.need_p2p)
-                && (!flag.disable_p2p || local_need_p2p)
-        })
-        .unwrap_or(!local_disable_p2p)
-}
-
-pub fn should_background_p2p_with_peer(
-    feature_flag: Option<&PeerFeatureFlag>,
-    allow_public_server: bool,
-    lazy_p2p: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
-) -> bool {
-    should_try_p2p_with_peer(
-        feature_flag,
-        allow_public_server,
-        local_disable_p2p,
-        local_need_p2p,
-    ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
+    let peer = peer.cloned().unwrap_or_default();
+    (allow_public_server || !peer.is_public_server)
+        && (!policy.disable_p2p || peer.need_p2p)
+        && (!peer.disable_p2p || policy.need_p2p)
+        && (!policy.lazy_p2p || peer.need_p2p || has_recent_traffic)
 }
 
 #[cfg(test)]
@@ -79,134 +63,41 @@ mod tests {
     }
 
     #[test]
-    fn lazy_background_p2p_requires_need_p2p() {
-        let no_need_p2p = PeerFeatureFlag {
-            need_p2p: false,
-            ..Default::default()
-        };
-        let need_p2p = PeerFeatureFlag {
-            need_p2p: true,
-            ..Default::default()
-        };
-
-        assert!(should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
-        assert!(should_background_p2p_with_peer(
-            Some(&need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn p2p_policy_respects_public_server_setting() {
-        let public_server = PeerFeatureFlag {
-            is_public_server: true,
-            ..Default::default()
-        };
-
-        assert!(!should_try_p2p_with_peer(
-            Some(&public_server),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&public_server),
-            true,
-            false,
-            false
-        ));
-        assert!(!should_background_p2p_with_peer(
-            Some(&public_server),
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(should_background_p2p_with_peer(
-            Some(&public_server),
-            true,
-            false,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn disable_p2p_only_allows_need_p2p_exceptions() {
-        let normal_peer = PeerFeatureFlag::default();
-        let need_peer = PeerFeatureFlag {
-            need_p2p: true,
-            ..Default::default()
-        };
-        let disable_peer = PeerFeatureFlag {
-            disable_p2p: true,
-            ..Default::default()
-        };
-        let disable_need_peer = PeerFeatureFlag {
-            disable_p2p: true,
-            need_p2p: true,
-            ..Default::default()
-        };
-
-        assert!(should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(None, false, false, false));
-        assert!(!should_try_p2p_with_peer(None, false, true, false));
-        assert!(!should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&need_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
-            false,
-            true
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_need_peer),
-            false,
-            true,
-            true
-        ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_need_peer),
-            false,
-            true,
-            false
-        ));
+    fn p2p_policy_cases() {
+        // Each side is a list of the flags it sets.
+        let has = |words: &str, word: &str| words.split(' ').any(|w| w == word);
+        for (local, peer, expected) in [
+            ("", "", true),
+            ("", "absent", true),
+            ("lazy", "", false),
+            ("lazy recent", "", true),
+            ("lazy", "need", true),
+            ("recent", "public", false),
+            ("allow_public", "public", true),
+            ("disable", "absent", false),
+            ("disable", "", false),
+            ("disable", "need", true),
+            ("", "disable", false),
+            ("need", "disable", true),
+            ("disable need", "disable need", true),
+            ("disable", "disable need", false),
+        ] {
+            let policy = P2pPolicyFlags {
+                lazy_p2p: has(local, "lazy"),
+                disable_p2p: has(local, "disable"),
+                need_p2p: has(local, "need"),
+                ..Default::default()
+            };
+            let flags = PeerFeatureFlag {
+                is_public_server: has(peer, "public"),
+                need_p2p: has(peer, "need"),
+                disable_p2p: has(peer, "disable"),
+                ..Default::default()
+            };
+            let flags = (!has(peer, "absent")).then_some(flags);
+            let (allow_public, recent) = (has(local, "allow_public"), has(local, "recent"));
+            let got = should_p2p_with_peer(&policy, flags.as_ref(), allow_public, recent);
+            assert_eq!(got, expected, "local {local:?}, peer {peer:?}");
+        }
     }
 }
