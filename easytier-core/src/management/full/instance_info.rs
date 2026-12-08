@@ -69,6 +69,7 @@ where
             // Client private keys are returned only by the explicit portal RPC.
             vpn_portal_cfg: None,
             peer_id: node.peer_id,
+            feature_flag: Some(node.feature_flags),
         }),
         events: instance.management_events(),
         routes,
