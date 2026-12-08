@@ -170,6 +170,7 @@ message MyNodeInfo {
   optional string vpn_portal_cfg = 7 [deprecated = true];
   uint32 peer_id = 8;
   common.Ipv6Inet virtual_ipv6 = 9;
+  common.PeerFeatureFlag feature_flag = 10;
 }
 
 message NetworkInstanceRunningInfo {

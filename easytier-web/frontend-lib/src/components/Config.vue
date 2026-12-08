@@ -104,21 +104,18 @@ function searchInetSuggestions(e: { query: string }) {
   }
 }
 
-const exitNodesSuggestions = ref([''])
+// Free-text chip inputs offer what was typed as the one suggestion to add.
+const typedSuggestions = ref([''])
 
-function searchExitNodesSuggestions(e: { query: string }) {
-  const ret = []
-  ret.push(e.query)
-  exitNodesSuggestions.value = ret
+function searchTypedSuggestions(e: { query: string }) {
+  typedSuggestions.value = [e.query]
 }
 
-const whitelistSuggestions = ref([''])
-
-function searchWhitelistSuggestions(e: { query: string }) {
-  const ret = []
-  ret.push(e.query)
-  whitelistSuggestions.value = ret
-}
+// Zones are chips in the form and one comma-separated flag in the config.
+const p2pZones = computed({
+  get: () => curNetwork.value.p2p_zones?.split(/[\s,]+/).filter(Boolean) ?? [],
+  set: (zones: string[]) => { curNetwork.value.p2p_zones = zones.join(',') || undefined },
+})
 
 interface BoolFlag {
   field: keyof NetworkConfig
@@ -465,6 +462,17 @@ function removeVpnPortalClient(index: number) {
                 </div>
               </div>
 
+              <div class="flex flex-row gap-x-9 flex-wrap w-full">
+                <div class="flex flex-col gap-2 grow p-fluid">
+                  <div class="flex">
+                    <label for="p2p_zones">{{ t('p2p_zones') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('p2p_zones_help')"></span>
+                  </div>
+                  <AutoComplete id="p2p_zones" v-model="p2pZones" :placeholder="t('chips_placeholder', ['main'])"
+                    class="w-full" multiple fluid :suggestions="typedSuggestions" @complete="searchTypedSuggestions" />
+                </div>
+              </div>
+
               <div class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
                   <div class="flex">
@@ -502,7 +510,7 @@ function removeVpnPortalClient(index: number) {
                     <div class="min-w-64 w-full">
                       <AutoComplete id="relay_network_whitelist" v-model="curNetwork.relay_network_whitelist"
                         :placeholder="t('relay_network_whitelist')" class="w-full" multiple fluid
-                        :suggestions="whitelistSuggestions" @complete="searchWhitelistSuggestions" />
+                        :suggestions="typedSuggestions" @complete="searchTypedSuggestions" />
                     </div>
                   </div>
                 </div>
@@ -551,7 +559,7 @@ function removeVpnPortalClient(index: number) {
                   </div>
                   <AutoComplete id="exit_nodes" v-model="curNetwork.exit_nodes"
                     :placeholder="t('chips_placeholder', ['192.168.8.8'])" class="w-full" multiple fluid
-                    :suggestions="exitNodesSuggestions" @complete="searchExitNodesSuggestions" />
+                    :suggestions="typedSuggestions" @complete="searchTypedSuggestions" />
                 </div>
               </div>
 

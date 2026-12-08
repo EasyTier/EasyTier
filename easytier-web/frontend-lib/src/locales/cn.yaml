@@ -229,6 +229,8 @@ relay_all_peer_rpc_help: |
   这可以帮助白名单外网络中的对等节点建立P2P连接。
 
 need_p2p: 需要 P2P
+p2p_zones: P2P 区域
+p2p_zones_help: 以逗号分隔的区域（默认 main）。只有共享区域的节点之间才会自动建立 P2P。
 need_p2p_help: 即使其他节点启用了 lazy p2p，也要求它们主动与当前节点建立 P2P 连接。
 
 multi_thread: 启用多线程
