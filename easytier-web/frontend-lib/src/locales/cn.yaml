@@ -586,6 +586,7 @@ web:
     ttl_24h: 1 天
     ttl_7d: 7 天
     ttl_30d: 30 天
+    ttl_never: 永不过期
     credential_reusable_hint: 取消勾选则同一凭证同时只允许一台设备在线
     credential_secret_hint: "凭证密钥（已保存，可随时在凭证列表中查看）："
     join_command: 临时设备加入命令

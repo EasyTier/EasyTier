@@ -586,6 +586,7 @@ web:
     ttl_24h: 1 day
     ttl_7d: 7 days
     ttl_30d: 30 days
+    ttl_never: Never expires
     credential_reusable_hint: "Unchecked means only one device may use the credential at a time"
     credential_secret_hint: "Credential secret (saved and always visible in the credential list):"
     join_command: Temporary device join command

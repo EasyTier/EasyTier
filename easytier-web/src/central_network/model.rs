@@ -104,6 +104,16 @@ pub struct NetworkMemberIntent {
     pub acl_group_secret: Option<String>,
 }
 
+/// Sentinel `expiry_unix` stored in intent and sent to core for credentials
+/// without an expiration time. Matches `easytier-core`'s attached-peer sentinel
+/// so existing core nodes treat the credential as permanently valid without
+/// wire or database schema changes.
+pub const CREDENTIAL_NO_EXPIRY_UNIX: i64 = i64::MAX;
+
+pub fn api_expiry_unix(expiry_unix: i64) -> Option<i64> {
+    (expiry_unix != CREDENTIAL_NO_EXPIRY_UNIX).then_some(expiry_unix)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkCredentialIntent {
     pub id: String,
