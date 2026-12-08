@@ -25,6 +25,15 @@ fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Ur
         .parse_urls(mapped_listeners)
 }
 
+// The API keeps the address and port apart, so an IPv6 address arrives without brackets.
+fn port_forward_socket_addr(ip: &str, port: u32) -> Result<SocketAddr, anyhow::Error> {
+    let ip = ip
+        .strip_prefix('[')
+        .and_then(|ip| ip.strip_suffix(']'))
+        .unwrap_or(ip);
+    Ok(SocketAddr::new(ip.parse()?, u16::try_from(port)?))
+}
+
 pub fn add_proxy_network_to_config(
     proxy_network: &str,
     cfg: &TomlConfigLoader,
@@ -367,10 +376,8 @@ impl NetworkConfigExt for NetworkConfig {
                     .iter()
                     .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
+                        let bind_addr = port_forward_socket_addr(&pf.bind_ip, pf.bind_port);
+                        let dst_addr = port_forward_socket_addr(&pf.dst_ip, pf.dst_port);
 
                         match (bind_addr, dst_addr) {
                             (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
@@ -916,6 +923,48 @@ records = [
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ipv6_port_forwards_survive_api_and_toml_round_trips() {
+        let original = TomlConfigLoader::new_from_str(
+            r#"
+            [[port_forward]]
+            bind_addr = "[::]:8080"
+            dst_addr = "[fd00::2]:80"
+            proto = "tcp"
+
+            [[port_forward]]
+            bind_addr = "0.0.0.0:5353"
+            dst_addr = "[fd00::3]:53"
+            proto = "udp"
+            "#,
+        )
+        .unwrap();
+        let network = NetworkConfig::new_from_config(&original).unwrap();
+        assert_eq!(network.port_forwards[0].bind_ip, "::");
+
+        let restored = network.gen_config().unwrap();
+        assert_eq!(restored.get_port_forwards(), original.get_port_forwards());
+    }
+
+    #[test]
+    fn port_forward_api_addresses_accept_brackets_and_reject_bad_ports() {
+        let forward = |bind_ip: &str, bind_port| manage::PortForwardConfig {
+            bind_ip: bind_ip.to_owned(),
+            bind_port,
+            dst_ip: "10.0.0.2".to_owned(),
+            dst_port: 80,
+            proto: "tcp".to_owned(),
+        };
+        let input = NetworkConfig {
+            port_forwards: vec![forward("[::1]", 8080), forward("::1", 65536)],
+            ..standalone_config()
+        };
+
+        let forwards = input.gen_config().unwrap().get_port_forwards();
+        assert_eq!(forwards.len(), 1);
+        assert_eq!(forwards[0].bind_addr, "[::1]:8080".parse().unwrap());
     }
 
     #[test]
