@@ -11,10 +11,9 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(
-                r#"
+        super::exec_ddl(
+            manager,
+            r#"
                 CREATE TABLE networks (
                     user_id INTEGER NOT NULL,
                     id TEXT NOT NULL,
@@ -111,8 +110,8 @@ impl MigrationTrait for Migration {
                     ON network_members(user_id, network_id, credential_id)
                     WHERE credential_id IS NOT NULL;
                 "#,
-            )
-            .await?;
+        )
+        .await?;
         Ok(())
     }
 

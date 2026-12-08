@@ -11,10 +11,9 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(
-                r#"
+        super::exec_ddl(
+            manager,
+            r#"
                 CREATE TABLE devices (
                     user_id INTEGER NOT NULL,
                     machine_id TEXT NOT NULL,
@@ -53,8 +52,8 @@ impl MigrationTrait for Migration {
                 CREATE INDEX idx_blocked_devices_user_last_attempt
                     ON blocked_devices(user_id, last_attempt_time DESC);
                 "#,
-            )
-            .await?;
+        )
+        .await?;
         Ok(())
     }
 

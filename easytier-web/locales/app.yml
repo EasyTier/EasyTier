@@ -2,8 +2,8 @@ _version: 2
 
 cli:
   db:
-    en: "path to the sqlite3 database file, used to save all the data"
-    zh-CN: "sqlite3 数据库文件路径, 用于保存所有数据"
+    en: "SQLite database file path or PostgreSQL connection URL (postgres:// or postgresql://), used to save all the data"
+    zh-CN: "SQLite 数据库文件路径或 PostgreSQL 连接 URL（postgres:// 或 postgresql://），用于保存所有数据"
   console_log_level:
     en: "The log level for the console logger. Possible values: trace, debug, info, warn, error"
     zh-CN: "控制台日志级别。可能的值：trace, debug, info, warn, error"

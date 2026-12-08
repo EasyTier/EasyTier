@@ -284,7 +284,7 @@ impl MigrationTrait for Migration {
                     .column((Groups::Table, Groups::Id))
                     .column((Permissions::Table, Permissions::Id))
                     .from(Groups::Table)
-                    .full_outer_join(Permissions::Table, all![])
+                    .from(Permissions::Table)
                     .cond_where(any![
                         // users have devices permission
                         Expr::col((Groups::Table, Groups::Name))
@@ -307,7 +307,7 @@ impl MigrationTrait for Migration {
                     .column((Users::Table, Users::Id))
                     .column((Groups::Table, Groups::Id))
                     .from(Users::Table)
-                    .full_outer_join(Groups::Table, all![])
+                    .from(Groups::Table)
                     .cond_where(
                         Expr::col(Users::Username)
                             .eq("user")
@@ -327,7 +327,7 @@ impl MigrationTrait for Migration {
                     .column((Users::Table, Users::Id))
                     .column((Groups::Table, Groups::Id))
                     .from(Users::Table)
-                    .full_outer_join(Groups::Table, all![])
+                    .from(Groups::Table)
                     .cond_where(
                         Expr::col(Users::Username)
                             .eq("admin")
@@ -345,19 +345,26 @@ impl MigrationTrait for Migration {
     // Define how to rollback this migration: Drop the Bakery table.
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .drop_table(Table::drop().table(Users::Table).to_owned())
-            .await?;
-        manager
-            .drop_table(Table::drop().table(Groups::Table).to_owned())
-            .await?;
-        manager
-            .drop_table(Table::drop().table(Permissions::Table).to_owned())
+            .drop_table(
+                Table::drop()
+                    .table(UserRunningNetworkConfigs::Table)
+                    .to_owned(),
+            )
             .await?;
         manager
             .drop_table(Table::drop().table(UsersGroups::Table).to_owned())
             .await?;
         manager
             .drop_table(Table::drop().table(GroupsPermissions::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Permissions::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Groups::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
             .await?;
         Ok(())
     }

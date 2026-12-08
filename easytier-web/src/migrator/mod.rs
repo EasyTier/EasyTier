@@ -12,6 +12,28 @@ mod m20261001_000010_member_ip_allocation;
 
 pub struct Migrator;
 
+pub(super) async fn exec_ddl(manager: &SchemaManager<'_>, sql: &str) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+    if db.get_database_backend() != sea_orm_migration::sea_orm::DbBackend::Postgres {
+        db.execute_unprepared(sql).await?;
+        return Ok(());
+    }
+    let mut pg_sql = sql
+        .replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        .replace("_time TEXT", "_time TIMESTAMPTZ")
+        .replace("expiry_unix INTEGER", "expiry_unix BIGINT");
+    for col in ["secure_mode", "allow_relay", "reusable"] {
+        pg_sql = pg_sql
+            .replace(
+                &format!("{col} INTEGER NOT NULL DEFAULT 0"),
+                &format!("{col} BOOLEAN NOT NULL DEFAULT FALSE"),
+            )
+            .replace(&format!("CHECK ({col} IN (0, 1))"), "");
+    }
+    db.execute_unprepared(&pg_sql).await?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {

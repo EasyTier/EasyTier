@@ -1,4 +1,4 @@
-use sea_orm_migration::prelude::*;
+use sea_orm_migration::{prelude::*, sea_orm::DbBackend};
 
 pub struct Migration;
 
@@ -12,6 +12,14 @@ impl MigrationName for Migration {
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
+        if db.get_database_backend() == DbBackend::Postgres {
+            db.execute_unprepared(
+                "ALTER TABLE user_running_network_configs DROP CONSTRAINT IF EXISTS user_running_network_configs_network_instance_id_key;
+                 CREATE UNIQUE INDEX idx_user_running_network_configs_scope_inst ON user_running_network_configs(user_id, device_id, network_instance_id);",
+            )
+            .await?;
+            return Ok(());
+        }
 
         db.execute_unprepared(
             r#"
@@ -67,6 +75,14 @@ impl MigrationTrait for Migration {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
+        if db.get_database_backend() == DbBackend::Postgres {
+            db.execute_unprepared(
+                "DROP INDEX IF EXISTS idx_user_running_network_configs_scope_inst;
+                 ALTER TABLE user_running_network_configs ADD CONSTRAINT user_running_network_configs_network_instance_id_key UNIQUE (network_instance_id);",
+            )
+            .await?;
+            return Ok(());
+        }
 
         db.execute_unprepared(
             r#"

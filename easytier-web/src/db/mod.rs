@@ -3,19 +3,23 @@ mod central_intent;
 mod devices;
 #[allow(unused_imports)]
 pub mod entity;
+pub(crate) mod sql;
 
 pub(crate) use central_intent::{CentralIntentError, CentralOwnedRuntimeConfig};
 pub use devices::DeviceHeartbeatRecord;
+pub use sql::DbSessionStore;
+pub(crate) use sql::is_unique_violation;
 
+use self::sql as sqlx;
+use ::sqlx::{Sqlite, migrate::MigrateDatabase as _, types::chrono};
 use easytier::common::config::{ConfigSource, NetworkConfig};
 use easytier_core::management::remote_client::{ListNetworkProps, Storage};
 use entity::user_running_network_configs;
 use sea_orm::{
     ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, QueryFilter as _, Set,
-    SqlxSqliteConnector, TransactionTrait as _, sea_query::OnConflict,
+    TransactionTrait as _, sea_query::OnConflict,
 };
 use sea_orm_migration::MigratorTrait as _;
-use sqlx::{Sqlite, SqlitePool, migrate::MigrateDatabase as _, types::chrono};
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -73,7 +77,7 @@ fn sqlx_db_error(error: sqlx::Error) -> DbErr {
 }
 
 async fn read_managed_config_revision(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sql::Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
 ) -> Result<Option<String>, DbErr> {
@@ -92,7 +96,7 @@ async fn read_managed_config_revision(
 }
 
 async fn clear_managed_config_revision(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sql::Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
 ) -> Result<(), DbErr> {
@@ -111,7 +115,7 @@ async fn clear_managed_config_revision(
 }
 
 async fn write_managed_config_revision(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sql::Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
     config_revision: &str,
@@ -139,7 +143,7 @@ async fn write_managed_config_revision(
 }
 
 async fn read_config_source(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sql::Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
     instance_id: Uuid,
@@ -160,7 +164,7 @@ async fn read_config_source(
 }
 
 async fn upsert_network_config(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sql::Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
     instance_id: Uuid,
@@ -230,47 +234,60 @@ fn restrict_database_file_permissions(_db_path: &str) -> anyhow::Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct Db {
-    db_path: String,
-    db: SqlitePool,
+    db: sql::DbPool,
     orm_db: DatabaseConnection,
 }
 
 impl Db {
     pub async fn new<T: ToString>(db_path: T) -> anyhow::Result<Self> {
-        let db = Self::prepare_db(db_path.to_string().as_str()).await?;
-        let orm_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(db.clone());
+        let db = Self::prepare_db(&db_path.to_string()).await?;
+        let orm_db = db.orm_connection();
         migrator::Migrator::up(&orm_db, None).await?;
-
-        Ok(Self {
-            db_path: db_path.to_string(),
-            db,
-            orm_db,
-        })
+        Ok(Self { db, orm_db })
     }
 
     pub async fn memory_db() -> Self {
         Self::new(":memory:").await.unwrap()
     }
 
-    #[tracing::instrument(ret)]
-    async fn prepare_db(db_path: &str) -> anyhow::Result<SqlitePool> {
+    #[tracing::instrument(skip(db_path), fields(db = %sql::redacted_db_url(db_path)))]
+    async fn prepare_db(db_path: &str) -> anyhow::Result<sql::DbPool> {
+        if sql::is_postgres_url(db_path) {
+            let pool = ::sqlx::postgres::PgPoolOptions::new()
+                .max_connections(16)
+                .connect(db_path)
+                .await?;
+            return Ok(sql::DbPool::Postgres(pool));
+        }
         if !Sqlite::database_exists(db_path).await.unwrap_or(false) {
             tracing::info!("Database not found, creating a new one");
             Sqlite::create_database(db_path).await?;
         }
         restrict_database_file_permissions(db_path)?;
 
-        let db = sqlx::pool::PoolOptions::new()
+        let db = ::sqlx::pool::PoolOptions::new()
             .max_lifetime(None)
             .idle_timeout(None)
             .connect(db_path)
             .await?;
 
-        Ok(db)
+        Ok(sql::DbPool::Sqlite(db))
     }
 
-    pub fn inner(&self) -> SqlitePool {
-        self.db.clone()
+    pub fn session_store(&self) -> DbSessionStore {
+        self.db.session_store()
+    }
+
+    pub(crate) fn pool(&self) -> &sql::DbPool {
+        &self.db
+    }
+
+    #[cfg(test)]
+    pub fn inner(&self) -> ::sqlx::SqlitePool {
+        match &self.db {
+            sql::DbPool::Sqlite(pool) => pool.clone(),
+            sql::DbPool::Postgres(_) => panic!("Db::inner() is only available for SQLite"),
+        }
     }
 
     pub fn orm_db(&self) -> &DatabaseConnection {

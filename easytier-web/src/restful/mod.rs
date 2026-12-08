@@ -26,7 +26,6 @@ use tokio_util::task::AbortOnDropHandle;
 use tower_sessions::Expiry;
 use tower_sessions::cookie::time::Duration;
 use tower_sessions::cookie::{Key, SameSite};
-use tower_sessions_sqlx_store::SqliteStore;
 use users::{AuthSession, Backend};
 
 use crate::FeatureFlags;
@@ -291,7 +290,7 @@ impl RestfulServer {
         //
         // This uses `tower-sessions` to establish a layer that will provide the session
         // as a request extension.
-        let session_store = SqliteStore::new(self.db.inner());
+        let session_store = self.db.session_store();
         session_store.migrate().await?;
 
         let delete_task = AbortOnDropHandle::new(tokio::task::spawn(
