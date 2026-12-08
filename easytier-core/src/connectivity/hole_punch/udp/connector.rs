@@ -121,6 +121,15 @@ where
     R: UdpHolePunchRuntime,
 {
     fn new(parts: Arc<UdpHolePunchConnectorParts<P, S, T, R>>) -> Arc<Self> {
+        let try_cone_before_sym = parts.try_cone_before_sym.load(Ordering::Relaxed);
+        let sym_to_cone_client = UdpSymToConePunchClient::new(
+            parts.runtime.clone(),
+            parts.signaling.clone(),
+            parts.stun.clone(),
+        );
+        if try_cone_before_sym {
+            sym_to_cone_client.set_try_direct_connect(false);
+        }
         Arc::new(Self {
             peer_source: parts.peer_source.clone(),
             signaling: parts.signaling.clone(),
@@ -129,14 +138,8 @@ where
             stun: parts.stun.clone(),
             sym_punch_lock: parts.sym_punch_lock.clone(),
             blacklist: UdpHolePunchBlacklist::new(),
-            try_cone_before_sym: Arc::new(AtomicBool::new(
-                parts.try_cone_before_sym.load(Ordering::Relaxed),
-            )),
-            sym_to_cone_client: UdpSymToConePunchClient::new(
-                parts.runtime.clone(),
-                parts.signaling.clone(),
-                parts.stun.clone(),
-            ),
+            try_cone_before_sym: Arc::new(AtomicBool::new(try_cone_before_sym)),
+            sym_to_cone_client,
             both_easy_sym_client: UdpBothEasySymPunchClient::new(
                 parts.runtime.clone(),
                 parts.signaling.clone(),

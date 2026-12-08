@@ -244,6 +244,10 @@ where
         }
     }
 
+    pub fn set_try_direct_connect(&self, enabled: bool) {
+        self.try_direct_connect.store(enabled, Ordering::Relaxed);
+    }
+
     pub async fn clear_udp_array(&self) {
         let mut wlocked = self.udp_array.write().await;
         wlocked.take();
@@ -439,7 +443,7 @@ where
         let remote_mapped_addr = resp.listener_mapped_addr;
         let remote_addrs = collect_remote_listener_addrs(&resp);
 
-        if self.try_direct_connect.load(Ordering::Relaxed) {
+        if round == 0 && self.try_direct_connect.load(Ordering::Relaxed) {
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
@@ -749,16 +753,6 @@ mod tests {
         proto::common::{NatType, StunInfo},
         socket::udp::{UdpSessionSocket as _, VirtualUdpSocket},
     };
-
-    impl<R, S> UdpSymToConePunchClient<R, S>
-    where
-        R: UdpHolePunchRuntime,
-        S: UdpHolePunchSignaling + 'static,
-    {
-        fn set_try_direct_connect(&self, enabled: bool) {
-            self.try_direct_connect.store(enabled, Ordering::Relaxed);
-        }
-    }
 
     struct MockSocket {
         local_addr: SocketAddr,
@@ -1809,7 +1803,7 @@ mod tests {
         let mut last_port_idx = 0;
         let punched = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            client.do_hole_punching(2, 1, &mut last_port_idx, NatType::Symmetric.into()),
+            client.do_hole_punching(2, 0, &mut last_port_idx, NatType::Symmetric.into()),
         )
         .await
         .unwrap()
@@ -1820,6 +1814,38 @@ mod tests {
             extra_addr
         );
         assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn sym_to_cone_skips_direct_connect_after_first_round() {
+        let primary_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+        let extra_addr = SocketAddr::from(([198, 51, 100, 20], 30000));
+        let mut runtime = MockRuntime::new();
+        runtime.respond_only_to = Some(extra_addr);
+        let runtime = Arc::new(runtime);
+        let signaling = Arc::new(
+            RecordingSignaling::new(77)
+                .with_listener_mapped_addr(primary_addr)
+                .with_extra_listener_mapped_addrs(vec![extra_addr])
+                .with_supports_sym_observed_echo(true),
+        );
+        let client = UdpSymToConePunchClient::new(
+            runtime.clone(),
+            signaling.clone(),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+
+        let mut last_port_idx = 0;
+        let result = client
+            .do_hole_punching(2, 1, &mut last_port_idx, NatType::Symmetric.into())
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(signaling.hard_requests.lock().await.len(), 1);
+        assert_eq!(
+            runtime.bind_count.load(Ordering::Relaxed),
+            2 * UDP_ARRAY_SIZE_FOR_HARD_SYM
+        );
     }
 
     #[tokio::test]
