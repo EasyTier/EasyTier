@@ -304,6 +304,7 @@ impl NetworkApi {
                 payload.config,
                 payload.save,
                 RuntimeConfigSource::Web,
+                None,
             )
             .await;
         client_mgr
@@ -695,6 +696,7 @@ impl NetworkApi {
                 payload.config,
                 payload.save,
                 source,
+                None,
             )
             .await;
         client_mgr

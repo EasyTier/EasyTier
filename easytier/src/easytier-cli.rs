@@ -1640,6 +1640,7 @@ impl<'a> CommandHandler<'a> {
         let request = PatchConfigRequest {
             instance: Some(self.instance_selector.clone()),
             patch: Some(patch),
+            confirm: None,
         };
         let client = self.get_config_client().await?;
         client
@@ -3445,6 +3446,7 @@ impl<'a> CommandHandler<'a> {
                         dns: Some(dns.clone()),
                         ..Default::default()
                     }),
+                    confirm: None,
                 },
             )
             .await?;

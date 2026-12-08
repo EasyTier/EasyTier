@@ -483,6 +483,7 @@ async fn run_web_source_instance(
                 config: Some(config),
                 overwrite,
                 source: RpcConfigSource::Web as i32,
+                confirm: None,
             },
         )
         .await?;
@@ -661,6 +662,7 @@ pub(super) async fn apply_web_source_runtime_reconcile(
                     PatchConfigRequest {
                         instance: Some(instance_identifier(inst_id)?),
                         patch: Some(*patch),
+                        confirm: None,
                     },
                 )
                 .await?;

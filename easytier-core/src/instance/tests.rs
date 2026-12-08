@@ -806,6 +806,7 @@ network_secret = "network-secret"
                     ..Default::default()
                 }),
                 instance: Some(selector()),
+                confirm: None,
             },
         )
         .await
@@ -845,6 +846,7 @@ network_secret = "network-secret"
                     ..Default::default()
                 }),
                 instance: Some(selector()),
+                confirm: None,
             },
         )
         .await
@@ -1963,6 +1965,7 @@ virtual_ip = "10.82.0.2/24"
                 BaseController::default(),
                 DeleteNetworkInstanceRequest {
                     inst_ids: vec![instance_id.into()],
+                    confirm: None,
                 },
             )
             .await
@@ -2107,6 +2110,7 @@ virtual_ip = "10.82.0.2/24"
                 BaseController::default(),
                 DeleteNetworkInstanceRequest {
                     inst_ids: vec![created],
+                    confirm: None,
                 },
             )
             .await

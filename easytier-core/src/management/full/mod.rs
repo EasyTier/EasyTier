@@ -6,6 +6,7 @@ mod application_rpc;
 pub mod application_snapshot;
 #[cfg(feature = "management")]
 mod compiled;
+mod config_confirm;
 mod config_patch;
 mod instance_info;
 #[cfg(feature = "management")]
@@ -50,8 +51,8 @@ pub use logger_rpc::{
     LoggerControl, LoggerManagementRpc, UnsupportedLoggerControl, log_level_name, parse_log_level,
 };
 pub use process_rpc::{
-    ConfigFileStorage, InstanceMutationHooks, InstanceMutationResult, ProcessManagement,
-    ProcessManagementRpc, UnsupportedConfigFileStorage,
+    ConfigFileStorage, ConfirmWindow, InstanceMutationHooks, InstanceMutationResult,
+    ProcessManagement, ProcessManagementRpc, UnsupportedConfigFileStorage,
 };
 #[cfg(target_os = "wasi")]
 pub(crate) use web_client::WebClientBackend;

@@ -96,6 +96,7 @@ impl HeartbeatPolicy {
         HeartbeatResponse {
             heartbeat_interval_ms: Some(self.interval.as_millis() as u32),
             heartbeat_timeout_ms: Some(self.timeout.as_millis() as u32),
+            ..Default::default()
         }
     }
 
@@ -2062,6 +2063,7 @@ mod tests {
             drifted,
             false,
             ConfigSource::Web,
+            None,
         )
         .await
         .unwrap();

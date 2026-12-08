@@ -513,6 +513,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             config: Some(config),
             overwrite: true,
             source: config_source_to_rpc(source.to_runtime_source()),
+            confirm: None,
         };
         match self.control.start(request).await {
             Ok(id) => self.post_run_network_instance_hook(app, &id).await,
@@ -812,6 +813,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
                         config: Some(config),
                         overwrite: false,
                         source: config_source_to_rpc(source.to_runtime_source()),
+                        confirm: None,
                     })
                     .await;
                 let running_id = match result {

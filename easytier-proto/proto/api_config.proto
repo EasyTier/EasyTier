@@ -85,6 +85,7 @@ message ExitNodePatch {
 message PatchConfigRequest {
   InstanceConfigPatch patch = 1;
   api.instance.InstanceIdentifier instance = 2;
+  api.manage.ConfigConfirmOptions confirm = 3;
 }
 
 message PatchConfigResponse {}
