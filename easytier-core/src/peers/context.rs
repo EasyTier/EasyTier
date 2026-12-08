@@ -30,7 +30,7 @@ use crate::{
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
-    foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         conn::fec::PeerConnFecMetrics,
@@ -720,6 +720,12 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    /// Counts sends that this network's peer connections reject because
+    /// their ordinary send queue is full.
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        None
+    }
+
     fn recv_limiter(
         &self,
         _network_name: &str,
@@ -1014,6 +1020,13 @@ impl PeerContext for CorePeerContext {
         Some(PeerConnFecMetrics::new(
             &self.stats_manager,
             self.network_name(),
+        ))
+    }
+
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        Some(self.stats_manager.get_counter(
+            MetricName::PeerSendQueueFull,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
         ))
     }
 
