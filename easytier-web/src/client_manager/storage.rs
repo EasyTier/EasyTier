@@ -212,13 +212,10 @@ impl Storage {
         let Some(state) = self.current_managed_runtime_state(user_id, machine_id) else {
             return false;
         };
-        let mut state = state.lock().expect("managed runtime state lock poisoned");
-        state.applied_config_revision = None;
-        state.applied_config_revision_known = true;
-        state.known_runtime_base_revision = None;
-        state.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-        state.runtime_config_epoch = state.runtime_config_epoch.wrapping_add(1);
-        state.runtime_config_cache_epoch = state.runtime_config_cache_epoch.wrapping_add(1);
+        state
+            .lock()
+            .expect("managed runtime state lock poisoned")
+            .invalidate();
         true
     }
 

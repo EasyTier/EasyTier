@@ -117,6 +117,18 @@ pub(super) struct ManagedRuntimeState {
     pub(super) runtime_config_cache_epoch: u64,
 }
 
+impl ManagedRuntimeState {
+    /// Forgets what the core runs so the next round fully reconciles it.
+    pub(super) fn invalidate(&mut self) {
+        self.applied_config_revision = None;
+        self.applied_config_revision_known = true;
+        self.known_runtime_base_revision = None;
+        self.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
+        self.runtime_config_epoch = self.runtime_config_epoch.wrapping_add(1);
+        self.runtime_config_cache_epoch = self.runtime_config_cache_epoch.wrapping_add(1);
+    }
+}
+
 pub(super) type SharedManagedRuntimeState = Arc<Mutex<ManagedRuntimeState>>;
 
 impl SessionAuthState {
@@ -575,13 +587,7 @@ impl SessionRpcService {
             (previous.support_dns_config_patch == Some(true))
                 != (req.support_dns_config_patch == Some(true))
         }) {
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
+            data.managed_runtime().invalidate();
         }
         data.req = Some(req);
         data.req
@@ -1134,14 +1140,7 @@ impl Session {
             if data.storage_token.is_none() {
                 return;
             }
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
-            drop(runtime);
+            data.managed_runtime().invalidate();
             data.req.as_ref().map(|_| data.notifier.clone())
         };
         if let Some(notifier) = notify {

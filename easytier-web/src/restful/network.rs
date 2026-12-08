@@ -521,18 +521,11 @@ impl NetworkApi {
                 Some(session) => session.get_heartbeat_req().await,
                 None => Some(HeartbeatRequest {
                     machine_id: Some(machine_id.into()),
-                    inst_id: None,
-                    user_token: String::new(),
                     easytier_version: device.easytier_version.clone(),
                     report_time: device.last_seen_time.to_rfc3339(),
                     hostname: device.hostname.clone(),
-                    running_network_instances: Vec::new(),
                     device_os: serde_json::from_str(&device.device_os).ok(),
-                    support_config_source: false,
-                    failed_network_instances: Vec::new(),
-                    support_heartbeat_policy: false,
-                    support_manual_routes_patch: false,
-                    support_dns_config_patch: None,
+                    ..Default::default()
                 }),
             };
             machines.push(ListMachineItem {
