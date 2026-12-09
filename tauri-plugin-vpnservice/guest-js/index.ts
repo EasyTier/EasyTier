@@ -18,6 +18,8 @@ export interface StartVpnRequest {
   ipv4Addrs?: string[];
   routes?: string[];
   dns?: string;
+  dnsServers?: string[];
+  searchDomains?: string[];
   disallowedApplications?: string[];
   mtu?: number;
 }
@@ -28,6 +30,8 @@ export interface VpnStatusResponse {
   ipv4Addrs?: string[];
   routes?: string[];
   dns?: string;
+  dnsServers?: string[];
+  searchDomains?: string[];
 }
 
 export type VpnTileAction = 'start' | 'stop';

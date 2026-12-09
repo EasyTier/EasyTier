@@ -33,8 +33,11 @@ chrono = { workspace = true, features = ["clock"] }
 cidr = { workspace = true, features = ["serde"] }
 crossbeam-utils.workspace = true
 dashmap.workspace = true
+derive_more.workspace = true
+educe.workspace = true
 bon.workspace = true
-hickory-proto = { version = "0.25.2", default-features = false, features = ["text-parsing"] }
+hickory-net.workspace = true
+hickory-proto = { workspace = true, features = ["std", "serde"] }
 easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 guarden.workspace = true
@@ -170,6 +173,7 @@ proxy-smoltcp-stack = [
     "smoltcp/socket-tcp",
     "smoltcp/socket-udp",
     "smoltcp/proto-ipv6",
+    "smoltcp/auto-icmp-echo-reply",
     "smoltcp/async",
 ]
 wasm-host-tunnel = []

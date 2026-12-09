@@ -778,6 +778,34 @@ describe('mobile VPN reconciliation', () => {
     expect(mocks.stopVpn).not.toHaveBeenCalled()
     expect(mocks.startVpn).not.toHaveBeenCalled()
   })
+
+  it('forwards multiple DNS servers and search domains to VpnService', async () => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    setReadyIpv6('A', 'fd12::7')
+    const configWithMultiDns: MobileTunConfig = {
+      instance_ids: ['A'],
+      addresses: ['10.0.0.1/24', 'fd12::7/64'],
+      routes: ['10.0.0.0/24', '100.100.100.101/32', 'fd00::53/128', 'fd12::/64'],
+      dns: '100.100.100.101',
+      dns_servers: ['100.100.100.101', 'fd00::53'],
+      search_domains: ['et.net'],
+      match_domains: ['et.net', 'corp.internal'],
+      rejected: [],
+    }
+    mocks.getMobileTunConfig.mockResolvedValue(configWithMultiDns)
+    mocks.setTunFd.mockResolvedValue(configWithMultiDns)
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+
+    expect(mocks.startVpn).toHaveBeenCalledOnce()
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      dns: '100.100.100.101',
+      dnsServers: ['100.100.100.101', 'fd00::53'],
+      searchDomains: ['et.net'],
+    }))
+  })
 })
 
 describe('mobile VPN tile action delivery', () => {

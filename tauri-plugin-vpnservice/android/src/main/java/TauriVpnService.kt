@@ -24,11 +24,15 @@ class TauriVpnService : VpnService() {
         @JvmField var ipv4Addrs: Array<String> = emptyArray()
         @JvmField var routes: Array<String> = emptyArray()
         @JvmField var dns: String? = null
+        @JvmField var dnsServers: Array<String> = emptyArray()
+        @JvmField var searchDomains: Array<String> = emptyArray()
 
         const val IPV4_ADDR = "IPV4_ADDR"
         const val IPV4_ADDRS = "IPV4_ADDRS"
         const val ROUTES = "ROUTES"
         const val DNS = "DNS"
+        const val DNS_SERVERS = "DNS_SERVERS"
+        const val SEARCH_DOMAINS = "SEARCH_DOMAINS"
         const val DISALLOWED_APPLICATIONS = "DISALLOWED_APPLICATIONS"
         const val MTU = "MTU"
 
@@ -51,7 +55,14 @@ class TauriVpnService : VpnService() {
         startVpnForegroundService()
         ipv4Addr = ipv4Addrs.firstOrNull()
         routes = args?.getStringArray(ROUTES) ?: emptyArray()
-        dns = args?.getString(DNS)
+        dnsServers = getDnsServers(args)
+        dns = dnsServers.firstOrNull()
+        searchDomains = args?.getStringArray(SEARCH_DOMAINS)
+            ?.map { it.trim().trimEnd('.') }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            ?.toTypedArray()
+            ?: emptyArray()
 
         vpnInterface = createVpnInterface(args)
         println("vpn created ${vpnInterface.fd}")
@@ -103,6 +114,8 @@ class TauriVpnService : VpnService() {
         ipv4Addrs = emptyArray()
         routes = emptyArray()
         dns = null
+        dnsServers = emptyArray()
+        searchDomains = emptyArray()
     }
 
     private fun startVpnForegroundService() {
@@ -183,6 +196,20 @@ class TauriVpnService : VpnService() {
         return listOfNotNull(args?.getString(IPV4_ADDR)?.takeIf { it.isNotBlank() }).toTypedArray()
     }
 
+    private fun getDnsServers(args: Bundle?): Array<String> {
+        val servers = args
+            ?.getStringArray(DNS_SERVERS)
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            ?.toTypedArray()
+            ?: emptyArray()
+        if (servers.isNotEmpty()) {
+            return servers
+        }
+        return listOfNotNull(args?.getString(DNS)?.trim()?.takeIf { it.isNotEmpty() }).toTypedArray()
+    }
+
     private fun createVpnInterface(args: Bundle?): ParcelFileDescriptor {
         var builder = Builder()
                 .setSession("TauriVpnService")
@@ -190,12 +217,18 @@ class TauriVpnService : VpnService() {
         
         var mtu = args?.getInt(MTU) ?: 1500
         var ipv4Addrs = getIpv4Addrs(args)
-        var dns: String? = args?.getString(DNS)
+        var dnsServers = getDnsServers(args)
+        var searchDomains = args?.getStringArray(SEARCH_DOMAINS)
+            ?.map { it.trim().trimEnd('.') }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            ?.toTypedArray()
+            ?: emptyArray()
         var routes = args?.getStringArray(ROUTES) ?: emptyArray()
         var disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
 
-        println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dns:" +
-            "$dns, routes: ${java.util.Arrays.toString(routes)}," +
+        println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dnsServers:" +
+            "${java.util.Arrays.toString(dnsServers)}, searchDomains: ${java.util.Arrays.toString(searchDomains)}, routes: ${java.util.Arrays.toString(routes)}," +
             "disallowedApplications:  ${java.util.Arrays.toString(disallowedApplications)}")
 
         for (ipv4Addr in ipv4Addrs) {
@@ -206,7 +239,12 @@ class TauriVpnService : VpnService() {
         builder.allowFamily(AF_INET6)
 
         builder.setMtu(mtu)
-        dns?.let { builder.addDnsServer(it) }
+        for (server in dnsServers) {
+            builder.addDnsServer(server)
+        }
+        for (domain in searchDomains) {
+            builder.addSearchDomain(domain)
+        }
 
         for (route in routes) {
             val ipParts = route.split("/")
