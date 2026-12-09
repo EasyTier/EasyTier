@@ -98,6 +98,9 @@ export interface MobileTunConfig {
   addresses: string[]
   routes: string[]
   dns?: string | null
+  dns_servers?: string[]
+  search_domains?: string[]
+  match_domains?: string[]
   rejected: { instance_id: string, error: string }[]
 }
 

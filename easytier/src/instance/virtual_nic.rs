@@ -901,15 +901,6 @@ pub enum NicBackend {
 }
 
 impl NicBackend {
-    pub(crate) async fn shared_ipv4_addresses(
-        &self,
-    ) -> Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>> {
-        match self {
-            Self::Dedicated(_) => None,
-            Self::Shared(member) => Some(member.ipv4_addresses().await),
-        }
-    }
-
     pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error> {
         match self {
             Self::Dedicated(nic) => nic.lock().await.create_dev().await,
@@ -1057,6 +1048,22 @@ impl NicBackend {
         }
     }
 
+    #[cfg(mobile)]
+    pub async fn add_dns_route(&self, ip: std::net::IpAddr) -> Result<(), Error> {
+        match self {
+            Self::Dedicated(_) => Ok(()),
+            Self::Shared(member) => member.add_dns_route(ip).await,
+        }
+    }
+
+    #[cfg(mobile)]
+    pub async fn remove_dns_route(&self, ip: std::net::IpAddr) -> Result<(), Error> {
+        match self {
+            Self::Dedicated(_) => Ok(()),
+            Self::Shared(member) => member.remove_dns_route(ip).await,
+        }
+    }
+
     pub async fn add_ipv6(&self, ip: Ipv6Addr, cidr: i32) -> Result<(), Error> {
         match self {
             Self::Dedicated(nic) => nic.lock().await.add_ipv6(ip, cidr).await,
@@ -1095,13 +1102,6 @@ impl NicCtx {
         let dev_name = flags.dev_name;
 
         VirtualNicConfig::new(dev_name, mtu, global_ctx.net_ns.clone())
-    }
-
-    pub(crate) fn shared_route_backend_for_dns(&self) -> Option<NicBackend> {
-        match self.backend {
-            NicBackend::Dedicated(_) => None,
-            NicBackend::Shared(_) => Some(self.backend.clone()),
-        }
     }
 
     fn new_with_backend(
@@ -1163,6 +1163,34 @@ impl NicCtx {
 
     pub async fn ifname(&self) -> Option<String> {
         self.backend.ifname().await
+    }
+
+    pub(crate) async fn apply_dns_ip(&self, ip: std::net::IpAddr) -> Result<(), Error> {
+        #[cfg(not(mobile))]
+        match ip {
+            std::net::IpAddr::V4(v4) => self.backend.add_ip(v4, 32).await?,
+            std::net::IpAddr::V6(v6) => self.backend.add_ipv6(v6, 128).await?,
+        }
+        #[cfg(mobile)]
+        self.backend.add_dns_route(ip).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_dns_ip(&self, ip: std::net::IpAddr) -> Result<(), Error> {
+        #[cfg(not(mobile))]
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                self.backend.remove_ip(Some(Ipv4Inet::new_host(v4))).await?;
+            }
+            std::net::IpAddr::V6(v6) => {
+                self.backend
+                    .remove_ipv6(Some(Ipv6Inet::new_host(v6)))
+                    .await?;
+            }
+        }
+        #[cfg(mobile)]
+        self.backend.remove_dns_route(ip).await?;
+        Ok(())
     }
 
     pub(crate) async fn shutdown(&mut self) {

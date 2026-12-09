@@ -54,3 +54,14 @@ network = "my_easytier_network"
 
 # 延迟优先 (可选)
 # latency_first = false
+
+# DNS 配置 (可选；启用后通过 VpnService + smoltcp 劫持虚拟 DNS 地址)
+# [dns]
+# disabled = false
+# domain = "et.net"
+# addresses = ["100.100.100.101"]
+#
+# [[dns.zone]]
+# origin = "svc.et.net"
+# export = true
+# records = [{ name = "@", type = "A", value = "10.144.144.1" }]

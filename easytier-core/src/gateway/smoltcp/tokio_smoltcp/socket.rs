@@ -98,7 +98,7 @@ pub struct TcpStream {
 
 impl TcpStream {
     /// Release the application stream while the reactor finishes TCP teardown.
-    pub(crate) fn close(self, keep_alive: impl Send + 'static) {
+    pub fn close(self, keep_alive: impl Send + 'static) {
         self.reactor.close_tcp(
             self.handle,
             Box::new(keep_alive),

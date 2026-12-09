@@ -25,6 +25,8 @@ class EasyTierVpnService : VpnService() {
         // 获取传入的参数
         val ipv4Address = intent?.getStringExtra("ipv4_address")
         val proxyCidrs = intent?.getStringArrayListExtra("proxy_cidrs") ?: arrayListOf()
+        val dnsServers = intent?.getStringArrayListExtra("dns_servers") ?: arrayListOf("100.100.100.101")
+        val searchDomains = intent?.getStringArrayListExtra("search_domains") ?: arrayListOf("et.net")
         instanceName = intent?.getStringExtra("instance_name")
 
         if (ipv4Address == null || instanceName == null) {
@@ -35,12 +37,12 @@ class EasyTierVpnService : VpnService() {
 
         Log.i(
                 TAG,
-                "启动 VPN Service - IPv4: $ipv4Address, Proxy CIDRs: $proxyCidrs, Instance: $instanceName"
+                "启动 VPN Service - IPv4: $ipv4Address, Proxy CIDRs: $proxyCidrs, DNS: $dnsServers, SearchDomains: $searchDomains, Instance: $instanceName"
         )
 
         thread {
             try {
-                setupVpnInterface(ipv4Address, proxyCidrs)
+                setupVpnInterface(ipv4Address, proxyCidrs, dnsServers, searchDomains)
             } catch (t: Throwable) {
                 Log.e(TAG, "VPN 设置失败", t)
                 stopSelf()
@@ -50,7 +52,12 @@ class EasyTierVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun setupVpnInterface(ipv4Address: String, proxyCidrs: List<String>) {
+    private fun setupVpnInterface(
+            ipv4Address: String,
+            proxyCidrs: List<String>,
+            dnsServers: List<String>,
+            searchDomains: List<String>,
+    ) {
         try {
             // 解析 IPv4 地址和网络长度
             val (ip, networkLength) = parseIpv4Address(ipv4Address)
@@ -59,9 +66,22 @@ class EasyTierVpnService : VpnService() {
             val builder = Builder()
             builder.setSession("EasyTier VPN")
                     .addAddress(ip, networkLength)
-                    .addDnsServer("223.5.5.5")
-                    .addDnsServer("114.114.114.114")
                     .addDisallowedApplication("com.easytier.easytiervpn")
+
+            dnsServers.forEach { server ->
+                val clean = server.trim()
+                if (clean.isNotEmpty()) {
+                    builder.addDnsServer(clean)
+                    val prefix = if (clean.contains(":")) 128 else 32
+                    builder.addRoute(clean, prefix)
+                }
+            }
+            searchDomains.forEach { domain ->
+                val clean = domain.trim().trimEnd('.')
+                if (clean.isNotEmpty()) {
+                    builder.addSearchDomain(clean)
+                }
+            }
 
             // 2. 添加路由表 - 为每个 proxy CIDR 添加路由
             proxyCidrs.forEach { cidr ->

@@ -78,7 +78,7 @@ fn replacing_member_claims_releases_previous_addresses() {
 }
 
 #[test]
-fn only_magic_dns_routes_can_overlap_between_members() {
+fn only_dns_routes_can_overlap_between_members() {
     let address_claims = SharedIfConfigClaims {
         ipv4_addresses: BTreeSet::from(["100.100.100.101/32".parse().unwrap()]),
         ..Default::default()
@@ -87,12 +87,30 @@ fn only_magic_dns_routes_can_overlap_between_members() {
         ipv4_routes: BTreeSet::from([route("100.100.100.101/32")]),
         ..Default::default()
     };
+    let dns_v4_claims = SharedIfConfigClaims {
+        dns_ipv4_routes: BTreeSet::from(["100.100.100.101".parse().unwrap()]),
+        ..Default::default()
+    };
+    let dns_v6_claims = SharedIfConfigClaims {
+        dns_ipv6_routes: BTreeSet::from(["fd00::53".parse().unwrap()]),
+        ..Default::default()
+    };
+    let v6_address_claims = SharedIfConfigClaims {
+        ipv6_addresses: BTreeSet::from(["fd00::53/128".parse().unwrap()]),
+        ..Default::default()
+    };
 
     for (first, second, allowed) in [
-        (&route_claims, &route_claims, true),
+        (&dns_v4_claims, &dns_v4_claims, true),
+        (&dns_v6_claims, &dns_v6_claims, true),
+        (&route_claims, &route_claims, false),
         (&address_claims, &address_claims, false),
-        (&address_claims, &route_claims, false),
-        (&route_claims, &address_claims, false),
+        (&address_claims, &dns_v4_claims, false),
+        (&dns_v4_claims, &address_claims, false),
+        (&route_claims, &dns_v4_claims, false),
+        (&dns_v4_claims, &route_claims, false),
+        (&v6_address_claims, &dns_v6_claims, false),
+        (&dns_v6_claims, &v6_address_claims, false),
     ] {
         let mut ifcfg = SharedIfConfig::default();
         ifcfg.apply_member_claims(member_id(1), first.clone());

@@ -251,6 +251,7 @@ async fn mobile_claims_do_not_configure_the_os_interface() {
         )]),
         ipv6_routes: BTreeSet::from([SharedIpv6Route::new("fd00:2::".parse().unwrap(), 64, None)]),
         mtu: Some(1300),
+        ..Default::default()
     };
     for claims in [claims, SharedIfConfigClaims::default()] {
         nic.apply_member_claims(MEMBER, claims.clone(), false)

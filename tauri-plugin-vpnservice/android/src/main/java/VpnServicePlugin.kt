@@ -30,6 +30,8 @@ class StartVpnArgs {
     var ipv4Addrs: Array<String> = emptyArray()
     var routes: Array<String> = emptyArray()
     var dns: String? = null
+    var dnsServers: Array<String> = emptyArray()
+    var searchDomains: Array<String> = emptyArray()
     var disallowedApplications: Array<String> = emptyArray()
     var mtu: Int? = null
 }
@@ -140,6 +142,8 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 intent.putExtra(TauriVpnService.IPV4_ADDRS, args.ipv4Addrs)
                 intent.putExtra(TauriVpnService.ROUTES, args.routes)
                 intent.putExtra(TauriVpnService.DNS, args.dns)
+                intent.putExtra(TauriVpnService.DNS_SERVERS, args.dnsServers)
+                intent.putExtra(TauriVpnService.SEARCH_DOMAINS, args.searchDomains)
                 intent.putExtra(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
                 intent.putExtra(TauriVpnService.MTU, args.mtu)
 
@@ -172,6 +176,8 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("ipv4Addrs", JSONArray(TauriVpnService.ipv4Addrs))
         ret.put("routes", JSONArray(TauriVpnService.routes))
         ret.put("dns", TauriVpnService.dns)
+        ret.put("dnsServers", JSONArray(TauriVpnService.dnsServers))
+        ret.put("searchDomains", JSONArray(TauriVpnService.searchDomains))
         invoke.resolve(ret)
     }
 
