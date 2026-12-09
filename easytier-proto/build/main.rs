@@ -1,4 +1,5 @@
 mod flags;
+mod repeated;
 mod rpc;
 
 use crate::rpc::ServiceGenerator;
@@ -128,6 +129,7 @@ fn main() -> anyhow::Result<()> {
     let proto_files = [
         "proto/core_peer.proto",
         "proto/core_config.proto",
+        "proto/dns.proto",
         "proto/error.proto",
         "proto/tests.proto",
         "proto/api_instance.proto",
@@ -135,7 +137,6 @@ fn main() -> anyhow::Result<()> {
         "proto/api_config.proto",
         "proto/api_manage.proto",
         "proto/web.proto",
-        "proto/magic_dns.proto",
         "proto/acl.proto",
     ];
 
@@ -177,17 +178,6 @@ fn main() -> anyhow::Result<()> {
             "#[strum(ascii_case_insensitive)]",
         )
         .field_attribute(".common.CompressionAlgoPb.Invalid", "#[strum(disabled)]");
-
-    let repeated_types = [
-        ".common.RepeatedString",
-        ".core_config.RepeatedDnsZoneConfigRaw",
-        ".core_config.RepeatedDnsRecordRaw",
-    ];
-    for ty in repeated_types {
-        config
-            .type_attribute(ty, "#[derive(serde::Serialize, serde::Deserialize)]")
-            .type_attribute(ty, "#[serde(transparent)]");
-    }
 
     let mut descriptor_set = config.load_fds(&proto_files, &["proto/"])?;
     // What protoc wrote (this set carries every file, imports included), read
@@ -241,17 +231,36 @@ fn main() -> anyhow::Result<()> {
         config.disable_comments([".common.FlagsPatch"]);
     }
 
+    // Protobuf spells a repeated field as a bare `Vec`, which cannot tell an
+    // absent list from an empty one, so presence travels in a `Repeated*`
+    // wrapper. Those wrappers serialize as transparent arrays; one whose items
+    // are an enum gets generated impls that use the enum's names.
+    let repeated = repeated::wrappers(&descriptor_set);
+    for wrapper in &repeated {
+        config.type_attribute(&wrapper.message, "#[derive(derive_more::From)]");
+        if !wrapper.is_enum() {
+            config
+                .type_attribute(
+                    &wrapper.message,
+                    "#[derive(serde::Serialize, serde::Deserialize)]",
+                )
+                .type_attribute(&wrapper.message, "#[serde(transparent)]");
+        }
+    }
+    let pbjson_excluded: Vec<&str> = repeated.iter().map(|it| it.message.as_str()).collect();
+
     let descriptors = prost::Message::encode_to_vec(&descriptor_set);
 
     config.file_descriptor_set_path(out.join("file_descriptor_set.bin"));
     config.compile_protos(&proto_files_reflect, &["proto/"])?;
     config.compile_fds(descriptor_set)?;
     flags::write(&annotated, &out)?;
+    repeated::write(&repeated, &out)?;
 
     pbjson_build::Builder::new()
         .register_descriptors(&descriptors)?
         .preserve_proto_field_names()
-        .exclude(repeated_types)
+        .exclude(pbjson_excluded)
         .btree_map(["."])
         .build(&["."])?;
 

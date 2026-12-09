@@ -6,7 +6,7 @@ use easytier_proto::api::config::{
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
 };
 use easytier_proto::common::FlagsPatch;
-use optionize::Optionized as _;
+use optionize::Upgrade as _;
 
 use crate::{
     config::{
@@ -262,19 +262,12 @@ fn patch_dns(
     candidate: &TomlConfig,
     patch: &easytier_proto::core_config::DnsConfigRaw,
 ) -> anyhow::Result<()> {
-    if patch.zone.is_none() && patch.domain.is_none() {
+    if *patch == easytier_proto::core_config::DnsConfigRaw::default() {
         return Ok(());
     }
 
-    let mut dns = candidate.get_dns().unwrap_or_default();
-    if let Some(zones) = &patch.zone {
-        dns.zone = Some(zones.clone());
-    }
-    if let Some(domain) = &patch.domain {
-        dns.domain = Some(domain.clone());
-    }
-    crate::config::dns::compile_dns(&dns)?;
-    candidate.set_dns(Some(dns));
+    let updated = candidate.get_dns().unwrap_or_default().update(patch.clone())?;
+    candidate.set_dns(Some(updated));
     Ok(())
 }
 
@@ -790,50 +783,59 @@ mod dns_tests {
 
     #[test]
     fn dns_patch_preserves_omissions_and_replaces_complete_zone_list() {
-        use easytier_proto::core_config::DnsConfigRaw;
+        use crate::config::dns::DnsConfig;
+        use easytier_proto::core_config::{
+            DnsConfigRaw, DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw,
+        };
 
         let absent = TomlConfig::default();
         patch_dns(&absent, &DnsConfigRaw::default()).unwrap();
         assert!(absent.get_dns().is_none());
 
         let config = TomlConfig::new_from_str(
-            "[dns]\ndomain = 'mesh.test'\n[[dns.zone]]\norigin = 'records.test'\nrecords = [{name = 'host', type = 'A', value = '10.0.0.1'}]",
+            "[dns]\ndomain = 'mesh.test'\n[[dns.zone]]\norigin = 'records.test'\nrecords = [{ name = 'host', type = 'A', value = '10.0.0.1' }]",
         )
         .unwrap();
-        let original = config.get_dns().unwrap();
+        let original = config.get_dns().unwrap().into_raw();
         patch_dns(&config, &DnsConfigRaw::default()).unwrap();
-        assert_eq!(config.get_dns(), Some(original.clone()));
+        assert_eq!(
+            config.get_dns().map(DnsConfig::into_raw),
+            Some(original.clone())
+        );
         patch_dns(
             &config,
             &DnsConfigRaw {
                 domain: Some("new.test".to_owned()),
-                zone: None,
+                ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(config.get_dns().unwrap().zone, original.zone);
-        let replacement = easytier_proto::core_config::DnsZoneConfigRaw {
-            origin: "new-origin.test".to_owned(),
+        assert_eq!(config.get_dns().unwrap().into_raw().zone, original.zone);
+        let replacement = DnsZoneConfigRaw {
+            origin: Some("new-origin.test".to_owned()),
             ..Default::default()
         };
         patch_dns(
             &config,
             &DnsConfigRaw {
-                domain: None,
                 zone: Some(vec![replacement.clone()].into()),
+                ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(config.get_dns().unwrap().zone.unwrap().items, [replacement]);
+        assert_eq!(
+            config.get_dns().unwrap().into_raw().zone.unwrap().items,
+            [replacement]
+        );
         patch_dns(
             &config,
             &DnsConfigRaw {
-                domain: None,
                 zone: Some(Default::default()),
+                ..Default::default()
             },
         )
         .unwrap();
-        let cleared = config.get_dns().unwrap();
+        let cleared = config.get_dns().unwrap().into_raw();
         assert_eq!(cleared.domain.as_deref(), Some("new.test"));
         assert!(cleared.zone.as_ref().unwrap().items.is_empty());
         for domain in ["", "."] {
@@ -842,27 +844,29 @@ mod dns_tests {
                     &config,
                     &DnsConfigRaw {
                         domain: Some(domain.to_owned()),
-                        zone: None,
+                        ..Default::default()
                     }
                 )
                 .is_err()
             );
-            assert_eq!(config.get_dns(), Some(cleared.clone()));
+            assert_eq!(
+                config.get_dns().map(DnsConfig::into_raw),
+                Some(cleared.clone())
+            );
         }
         assert!(
             patch_dns(
                 &config,
                 &DnsConfigRaw {
-                    domain: None,
                     zone: Some(
-                        vec![easytier_proto::core_config::DnsZoneConfigRaw {
-                            origin: "bad.test".to_owned(),
+                        vec![DnsZoneConfigRaw {
+                            origin: Some("bad.test".to_owned()),
                             records: Some(
-                                vec![easytier_proto::core_config::DnsRecordRaw {
-                                    name: "host".to_owned(),
-                                    r#type: easytier_proto::core_config::DnsRecordType::A as i32,
+                                vec![DnsRecordRaw {
+                                    name: "bad name".to_owned(),
+                                    r#type: DnsRecordType::A as i32,
+                                    ttl: None,
                                     value: Some("not-an-ip".to_owned()),
-                                    ..Default::default()
                                 }]
                                 .into(),
                             ),
@@ -870,10 +874,11 @@ mod dns_tests {
                         }]
                         .into()
                     ),
+                    ..Default::default()
                 }
             )
             .is_err()
         );
-        assert_eq!(config.get_dns(), Some(cleared));
+        assert_eq!(config.get_dns().map(DnsConfig::into_raw), Some(cleared));
     }
 }

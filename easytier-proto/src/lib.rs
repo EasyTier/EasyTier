@@ -12,9 +12,9 @@ pub mod core_config;
 #[cfg(feature = "core")]
 pub mod core_peer;
 #[cfg(feature = "core")]
+pub mod dns;
+#[cfg(feature = "core")]
 pub mod error;
-#[cfg(all(feature = "api", feature = "magic-dns"))]
-pub mod magic_dns;
 #[cfg(feature = "core")]
 pub mod peer_rpc;
 #[cfg(feature = "api")]
@@ -25,7 +25,10 @@ pub mod utils;
 pub mod web;
 
 #[cfg(feature = "core")]
-pub use utils::{CollectionExt, MessageModel, RepeatedMessageModel};
+pub use utils::{CollectionExt, TransientDigest};
+
+#[cfg(feature = "core")]
+include!(concat!(env!("OUT_DIR"), "/repeated.rs"));
 
 pub const DESCRIPTOR_POOL_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/file_descriptor_set.bin"));

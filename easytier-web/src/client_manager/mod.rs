@@ -1124,6 +1124,7 @@ mod tests {
             .unwrap();
     }
 
+    #[allow(deprecated)]
     fn assert_updated_runtime_config(updated: &NetworkConfig, instance_id: uuid::Uuid) {
         assert_eq!(
             updated.instance_id.as_deref(),
@@ -1212,6 +1213,7 @@ mod tests {
         })
     }
 
+    #[allow(deprecated)]
     fn updated_managed_network_config(inst_id: uuid::Uuid) -> serde_json::Value {
         serde_json::to_value(NetworkConfig {
             instance_id: Some(inst_id.to_string()),
@@ -1489,7 +1491,7 @@ mod tests {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             dns: Some(easytier::proto::core_config::DnsConfigRaw {
                 domain: Some("retained.test".to_owned()),
-                zone: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
