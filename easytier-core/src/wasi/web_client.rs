@@ -54,8 +54,12 @@ pub(super) const WEB_CLIENT_DOMAIN: u64 = u64::MAX;
 
 type WasiConnectorHost = ConnectorHost<WasiHostSocketBackend, WasiHostConnectorEnvironmentIo>;
 
+fn supports_hosted_protocol(protocol: &str) -> bool {
+    matches!(protocol, "tcp" | "udp")
+}
+
 fn supports_hosted_tunnel_url(value: &str) -> bool {
-    Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "tcp" | "udp"))
+    Url::parse(value).is_ok_and(|url| supports_hosted_protocol(url.scheme()))
 }
 
 fn hosted_network_config(config: &NetworkConfig) -> NetworkConfig {
@@ -107,6 +111,12 @@ fn hosted_network_config(config: &NetworkConfig) -> NetworkConfig {
             .filter(|url| supports_hosted_tunnel_url(url))
             .cloned()
             .collect(),
+        default_protocol: config
+            .default_protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|protocol| supports_hosted_protocol(protocol))
+            .map(str::to_owned),
         latency_first: config.latency_first,
         disable_ipv6: config.disable_ipv6,
         disable_p2p: config.disable_p2p,
@@ -441,6 +451,7 @@ mod tests {
                 ..Default::default()
             }),
             enable_private_mode: Some(true),
+            default_protocol: Some("udp".to_owned()),
             disable_relay_data: Some(true),
             prefer_peer_relay: Some(true),
             proxy_cidrs: vec!["10.88.0.0/24".to_owned()],
@@ -475,6 +486,7 @@ mod tests {
         assert_eq!(hosted.peers, original.peers[..1]);
         assert_eq!(hosted.secure_mode, original.secure_mode);
         assert_eq!(hosted.enable_private_mode, Some(true));
+        assert_eq!(hosted.default_protocol.as_deref(), Some("udp"));
         assert_eq!(hosted.disable_relay_data, Some(true));
         assert_eq!(hosted.prefer_peer_relay, Some(true));
         assert_eq!(hosted.proxy_cidrs, original.proxy_cidrs);
@@ -484,6 +496,17 @@ mod tests {
         assert_eq!(hosted.data_compress_algo, None);
         assert_eq!(hosted.credential_file, None);
         assert_eq!(original.listener_urls.len(), 2);
+    }
+
+    #[test]
+    fn hosted_config_drops_unsupported_default_protocol() {
+        for (raw, expected) in [(" tcp ", Some("tcp")), ("wg", None)] {
+            let hosted = hosted_network_config(&NetworkConfig {
+                default_protocol: Some(raw.to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(hosted.default_protocol.as_deref(), expected);
+        }
     }
 
     #[test]
