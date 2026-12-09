@@ -8,6 +8,7 @@ import { NetworkConfig as NetworkConfigPb } from '../src/generated/proto/api_man
 import { Flags as FlagsPb } from '../src/generated/proto/common'
 import {
   DEFAULT_NETWORK_CONFIG,
+  LISTENER_PROTOCOLS,
   normalizeNetworkConfig,
   toBackendNetworkConfig,
   type NetworkConfig,
@@ -250,6 +251,26 @@ const UrlListInputStub = defineComponent({
   },
 })
 
+const SelectStub = defineComponent({
+  name: 'Select',
+  props: {
+    modelValue: String,
+    options: Array,
+    id: String,
+    inputId: String,
+  },
+  emits: ['update:modelValue'],
+  setup(props, { attrs, emit }) {
+    return () => h('select', {
+      ...attrs,
+      id: props.inputId ?? props.id,
+      value: props.modelValue ?? '',
+      'data-stub': 'select',
+      onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value),
+    }, (props.options ?? []).map((option) => h('option', { value: option as string }, option as string)))
+  },
+})
+
 const SelectButtonStub = defineComponent({
   name: 'SelectButton',
   props: {
@@ -335,6 +356,7 @@ function makeConfig(): NetworkConfig {
       }],
     },
     listener_urls: ['tcp://0.0.0.0:12010'],
+    default_protocol: 'udp',
     dev_name: 'tun-test',
     mtu: 1280,
     instance_recv_bps_limit: '9007199254740993',
@@ -381,6 +403,7 @@ function mountConfig(config: NetworkConfig = makeConfig()) {
         MultiSelect: MultiSelectStub,
         Panel: PanelStub,
         Password: PasswordStub,
+        Select: SelectStub,
         SelectButton: SelectButtonStub,
         ToggleButton: ToggleButtonStub,
         UrlListInput: UrlListInputStub,
@@ -418,6 +441,7 @@ describe('Config.vue network config projection', () => {
     expect(input(wrapper, '#hostname').value).toBe('host-a')
     expect(input(wrapper, '#subnet-proxy').value).toBe('10.10.0.0/16,172.16.1.0/24')
     expect(input(wrapper, '#vpn_portal_wireguard_listen').value).toBe('0.0.0.0:22023')
+    expect(wrapper.find<HTMLSelectElement>('#default_protocol').element.value).toBe('udp')
     expect(input(wrapper, '#dev_name').value).toBe('tun-test')
     expect(input(wrapper, '#mtu').value).toBe('1280')
     expect(input(wrapper, '#instance_recv_bps_limit').value).toBe('9007199254740993')
@@ -449,6 +473,7 @@ describe('Config.vue network config projection', () => {
     await setInput(wrapper, '#subnet-proxy', '10.7.0.0/16,172.17.0.0/16')
     await setInput(wrapper, '#vpn_portal_wireguard_listen', '[::]:23000')
     await setInput(wrapper, 'input[data-add-label="add_listener_url"]', 'tcp://0.0.0.0:13010')
+    await wrapper.find('#default_protocol').setValue('quic')
     await setInput(wrapper, '#dev_name', 'tun-edited')
     await setInput(wrapper, '#mtu', '1260')
     await setInput(wrapper, '#instance_recv_bps_limit', '9007199254740993')
@@ -485,6 +510,7 @@ describe('Config.vue network config projection', () => {
         }],
       },
       listener_urls: ['tcp://0.0.0.0:13010'],
+      default_protocol: 'quic',
       dev_name: 'tun-edited',
       mtu: 1260,
       instance_recv_bps_limit: '9007199254740993',
@@ -509,6 +535,7 @@ describe('Config.vue network config projection', () => {
       network_secret: 'secret-edited',
       peer_urls: ['tcp://peer-x:11010', 'udp://peer-y:11010'],
       listener_urls: ['tcp://0.0.0.0:13010'],
+      default_protocol: 'quic',
       mtu: 1260,
       instance_recv_bps_limit: '9007199254740993',
       vpn_portal_config: {
@@ -545,6 +572,27 @@ describe('Config.vue network config projection', () => {
     // Toggling states the value, which is how a flag gets turned off.
     await wrapper.find('#bind_device').setValue(false)
     expect(curNetwork.bind_device).toBe(false)
+  })
+
+  it('displays core default protocol without mutating unset config and preserves custom values', async () => {
+    const unset = mountConfig(DEFAULT_NETWORK_CONFIG())
+    await nextTick()
+    const select = unset.wrapper.find<HTMLSelectElement>('#default_protocol')
+    expect(select.element.value).toBe('tcp')
+    expect(unset.curNetwork.default_protocol).toBeUndefined()
+    expect(toBackendNetworkConfig(unset.curNetwork).default_protocol).toBeUndefined()
+    expect(Array.from(select.element.options, (option) => option.value)).toEqual(Object.keys(LISTENER_PROTOCOLS))
+
+    await select.setValue('udp')
+    expect(unset.curNetwork.default_protocol).toBe('udp')
+    expect(toBackendNetworkConfig(unset.curNetwork).default_protocol).toBe('udp')
+
+    const custom = mountConfig({ ...DEFAULT_NETWORK_CONFIG(), default_protocol: 'custom-proto' })
+    await nextTick()
+    const customSelect = custom.wrapper.find<HTMLSelectElement>('#default_protocol')
+    expect(customSelect.element.value).toBe('custom-proto')
+    expect(Array.from(customSelect.element.options, (option) => option.value))
+      .toEqual(['custom-proto', ...Object.keys(LISTENER_PROTOCOLS)])
   })
 
   it('round-trips every visible boolean config control into backend JSON', async () => {
