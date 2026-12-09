@@ -1275,10 +1275,6 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
-    #[cfg(target_os = "linux")]
-    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
-        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
-    }
 
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?

@@ -548,7 +548,7 @@ impl NicPipelineEntry {
 }
 
 #[derive(Clone)]
-pub(crate) struct PipelineRegistrationGuard {
+pub struct PipelineRegistrationGuard {
     active: Arc<AtomicBool>,
     unregister: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1490,10 +1490,6 @@ impl PeerManagerCore {
 
     pub fn network_name(&self) -> &str {
         &self.network_name
-    }
-
-    pub(crate) fn dns_route_identity(&self) -> (String, Option<crate::proto::common::Ipv4Inet>) {
-        (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
@@ -4407,15 +4403,6 @@ mod tests {
         assert_eq!(snapshot.version, env!("CARGO_PKG_VERSION"));
         assert!(snapshot.public_ipv6_addr.is_none());
         assert!(snapshot.ipv6_public_addr_prefix.is_none());
-
-        let dns_identity = core.dns_route_identity();
-        assert_eq!(
-            dns_identity,
-            (
-                "portable-node".to_owned(),
-                Some("10.20.0.91/16".parse::<cidr::Ipv4Inet>().unwrap().into()),
-            )
-        );
     }
 
     #[tokio::test]

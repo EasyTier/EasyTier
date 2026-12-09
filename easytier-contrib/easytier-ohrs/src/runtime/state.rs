@@ -403,6 +403,7 @@ pub fn runtime_instance_from_running_info(
         .unwrap_or(false);
     let tun_required =
         info.running && !no_tun_configured && (info.dev_name != "no_tun" || tun_attached);
+    #[allow(deprecated)]
     let magic_dns_enabled = config.as_ref().is_some_and(|config| {
         config.enable_magic_dns.unwrap_or(false)
             || config
@@ -470,6 +471,7 @@ pub fn runtime_instance_from_config_snapshot(
         running,
         tun_required,
         tun_attached,
+        #[allow(deprecated)]
         magic_dns_enabled: config.enable_magic_dns.unwrap_or(false)
             || config
                 .dns
