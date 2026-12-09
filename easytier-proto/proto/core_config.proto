@@ -61,14 +61,21 @@ message TrafficConfig {
 message DnsConfigRaw {
   RepeatedDnsZoneConfigRaw zone = 1;
   optional string domain = 2;
+  optional bool disabled = 3;
+  optional string name = 4;
+  common.RepeatedString addresses = 5;
+  common.RepeatedString listeners = 6;
 }
 
 message RepeatedDnsZoneConfigRaw { repeated DnsZoneConfigRaw items = 1; }
 
 message DnsZoneConfigRaw {
-  string origin = 1;
+  optional string origin = 1;
   optional uint32 ttl = 2;
   RepeatedDnsRecordRaw records = 3;
+  common.RepeatedString forwarders = 4;
+  RepeatedDnsResponseCode fallthrough = 5;
+  optional bool export = 6;
 }
 
 message RepeatedDnsRecordRaw { repeated DnsRecordRaw items = 1; }
@@ -107,3 +114,30 @@ message DnsRecordRaw {
   reserved 5;
   reserved "txt";
 }
+
+// Standard DNS RCODE values (RFC 1035 / RFC 6895) a zone may fall through on.
+enum DnsResponseCode {
+  NoError = 0;
+  FormErr = 1;
+  ServFail = 2;
+  NXDomain = 3;
+  NotImp = 4;
+  Refused = 5;
+  YXDomain = 6;
+  YXRRSet = 7;
+  NXRRSet = 8;
+  NotAuth = 9;
+  NotZone = 10;
+  BADVERS = 16;
+  BADKEY = 17;
+  BADTIME = 18;
+  BADMODE = 19;
+  BADNAME = 20;
+  BADALG = 21;
+  BADTRUNC = 22;
+  BADCOOKIE = 23;
+  // Fall through to the forwarders on any response code.
+  Any = -1;
+}
+
+message RepeatedDnsResponseCode { repeated DnsResponseCode items = 1; }

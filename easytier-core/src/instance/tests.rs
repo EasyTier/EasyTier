@@ -1125,7 +1125,13 @@ source = "web"
 
         assert_eq!(instance.toml_config().unwrap().get_hostname(), "after");
         assert_eq!(
-            instance.toml_config().unwrap().get_dns().unwrap().domain,
+            instance
+                .toml_config()
+                .unwrap()
+                .get_dns()
+                .unwrap()
+                .into_raw()
+                .domain,
             Some("saved.test".to_owned())
         );
         {

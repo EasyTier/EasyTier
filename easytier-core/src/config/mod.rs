@@ -4,6 +4,7 @@
 pub mod api;
 #[cfg(any(feature = "web-client", feature = "browser-config"))]
 pub mod api_input;
+pub mod base;
 #[cfg(all(
     feature = "browser-config",
     target_arch = "wasm32",
@@ -18,6 +19,7 @@ pub mod peers;
 pub mod runtime;
 pub mod toml;
 
+pub use base::ConfigBase;
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
@@ -54,7 +56,7 @@ use std::{
 use anyhow::Context as _;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use easytier_proto::{CollectionExt, common as common_pb, core_config as pb};
-use optionize::Optionizable;
+use optionize::{Downgrade, Load};
 use serde::{Deserialize, Serialize};
 use url::Url;
 

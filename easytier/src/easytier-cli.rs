@@ -342,6 +342,10 @@ struct DnsFile {
 fn parse_dns_file(contents: &str) -> Result<easytier_proto::core_config::DnsConfigRaw, Error> {
     let file: DnsFile = toml::from_str(contents)
         .context("expected a DNS-only TOML file containing [dns] and/or [[dns.zone]]")?;
+    let dns = easytier_core::config::dns::DnsConfig::try_from(file.dns.clone())?;
+    for zone in dns.zones.iter() {
+        easytier::dns::zone::Zone::try_from(zone.raw()).context("dns.zone")?;
+    }
     Ok(file.dns)
 }
 
@@ -904,7 +908,7 @@ records = [
 "#,
         )
         .unwrap();
-        easytier_core::config::dns::compile_dns(&patch).unwrap();
+        easytier_core::config::dns::DnsConfig::try_from(patch.clone()).unwrap();
         let records = patch.zone.unwrap().items.remove(0).records.unwrap().items;
         assert_eq!(
             records[0].r#type,
@@ -916,6 +920,16 @@ records = [
         );
         assert!(parse_dns_file("hostname = 'unrelated'\n[dns]\nzone = []").is_err());
         assert!(parse_dns_file("").is_err());
+        // Zone data is validated by the same parser the DNS server uses.
+        assert!(
+            parse_dns_file(
+                r#"[[dns.zone]]
+origin = "bad.test"
+records = [{ name = "host", type = "A", value = "not-an-ip" }]
+"#
+            )
+            .is_err()
+        );
     }
 
     const CREDENTIAL_FINGERPRINT: &str =
@@ -3506,9 +3520,10 @@ impl<'a> CommandHandler<'a> {
             .config
             .and_then(|config| config.dns)
             .unwrap_or_default();
+        use optionize::Retain as _;
+        let mut unsaved = dns;
         anyhow::ensure!(
-            (dns.domain.is_none() || dns.domain == saved.domain)
-                && (dns.zone.is_none() || dns.zone == saved.zone),
+            !unsaved.retain(&saved),
             "core did not retain the requested DNS patch; check its version and configuration"
         );
         Ok(())
@@ -4074,7 +4089,7 @@ async fn main() -> Result<(), Error> {
                 handler
                     .handle_dns_patch(easytier_proto::core_config::DnsConfigRaw {
                         zone: Some(Default::default()),
-                        domain: None,
+                        ..Default::default()
                     })
                     .await?;
             }
