@@ -5779,3 +5779,278 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     }
     drop_insts(insts).await;
 }
+
+#[cfg(feature = "magic-dns")]
+async fn check_dns_record_in_netns(
+    net_ns: &NetNS,
+    server_addr: std::net::SocketAddr,
+    domain: &str,
+    expected_ip: &str,
+) {
+    use std::str::FromStr;
+    use std::time::Instant;
+
+    use easytier_core::socket::{NetNamespace, SocketContext};
+    use hickory_net::client::{Client, ClientHandle};
+    use hickory_net::udp::UdpClientStream;
+    use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
+
+    use crate::common::dns::RuntimeDnsIoProvider;
+
+    let expected = expected_ip.parse::<std::net::Ipv4Addr>().unwrap();
+    let name = Name::from_str(domain).unwrap();
+    let context = SocketContext::default().with_netns(net_ns.name().map(NetNamespace::new));
+    let provider = RuntimeDnsIoProvider::from_socket_context(&context);
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    loop {
+        let stream = UdpClientStream::builder(server_addr, provider.clone()).build();
+        let (mut client, background) = Client::<RuntimeDnsIoProvider>::from_sender(stream);
+        let background_task = tokio::spawn(background);
+
+        let query_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.query(name.clone(), DNSClass::IN, RecordType::A),
+        )
+        .await;
+
+        background_task.abort();
+        let _ = background_task.await;
+
+        let attempt_err = match query_result {
+            Ok(Ok(response)) => {
+                if response.answers.len() == 1
+                    && let Some(resp) = response.answers.first()
+                    && let RData::A(a) = &resp.data
+                    && a.0 == expected
+                {
+                    return;
+                }
+                format!("unexpected response: {:?}", response.answers)
+            }
+            Ok(Err(e)) => format!("DNS query failed for domain '{domain}': {e}"),
+            Err(_) => format!("DNS query timed out for domain '{domain}'"),
+        };
+
+        if Instant::now() >= deadline {
+            panic!(
+                "DNS query failed unexpectedly for domain '{domain}' after retries: {attempt_err}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(feature = "magic-dns")]
+#[tokio::test]
+#[serial_test::serial]
+pub async fn three_node_dns_export() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    use easytier_proto::core_config::{DnsConfigRaw, RepeatedDnsZoneConfigRaw};
+    use hickory_proto::rr::LowerName;
+
+    let network = prepare_linux_namespaces();
+    let insts = init_three_node_ex(
+        &network,
+        "tcp",
+        |cfg| {
+            let inst_name = cfg.get_inst_name();
+            let origin = LowerName::from_str(&format!("{inst_name}.com.")).unwrap();
+            let ipv4 = match inst_name.as_str() {
+                "inst1" => "10.144.144.1".parse().ok(),
+                "inst2" => "10.144.144.2".parse().ok(),
+                "inst3" => "10.144.144.3".parse().ok(),
+                _ => None,
+            };
+            let listener_port = match inst_name.as_str() {
+                "inst1" => 5351,
+                "inst2" => 5352,
+                "inst3" => 5353,
+                _ => 5350,
+            };
+            let dns_config = DnsConfigRaw {
+                name: Some(inst_name),
+                zone: Some(RepeatedDnsZoneConfigRaw {
+                    items: vec![easytier_proto::core_config::DnsZoneConfigRaw {
+                        origin: Some(origin.to_string()),
+                        records: Some(
+                            ipv4.into_iter()
+                                .map(|ip: Ipv4Addr| easytier_proto::core_config::DnsRecordRaw {
+                                    name: "@".to_owned(),
+                                    r#type: easytier_proto::core_config::DnsRecordType::A as i32,
+                                    ttl: None,
+                                    value: Some(ip.to_string()),
+                                })
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                        export: Some(true),
+                        ..Default::default()
+                    }],
+                }),
+                listeners: Some(easytier_proto::common::RepeatedString {
+                    items: vec![format!("udp://127.0.0.1:{listener_port}")],
+                }),
+                ..Default::default()
+            };
+
+            cfg.set_dns(Some(dns_config.try_into().unwrap()));
+            cfg
+        },
+        false,
+    )
+    .await;
+
+    let ns1 = &insts[0].get_global_ctx().net_ns;
+    let ns2 = &insts[1].get_global_ctx().net_ns;
+    let ns3 = &insts[2].get_global_ctx().net_ns;
+
+    let addr1 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5351);
+    let addr2 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5352);
+    let addr3 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5353);
+    let tun_dns = SocketAddr::new(Ipv4Addr::new(100, 100, 100, 101).into(), 53);
+
+    check_dns_record_in_netns(ns1, addr1, "inst2.com.", "10.144.144.2").await;
+    check_dns_record_in_netns(ns1, tun_dns, "inst3.com.", "10.144.144.3").await;
+
+    check_dns_record_in_netns(ns2, addr2, "inst1.com.", "10.144.144.1").await;
+    check_dns_record_in_netns(ns2, tun_dns, "inst3.com.", "10.144.144.3").await;
+
+    check_dns_record_in_netns(ns3, addr3, "inst1.com.", "10.144.144.1").await;
+    check_dns_record_in_netns(ns3, tun_dns, "inst2.com.", "10.144.144.2").await;
+
+    drop_insts(insts).await;
+}
+
+#[cfg(feature = "magic-dns")]
+#[tokio::test]
+#[serial_test::serial]
+pub async fn three_node_dns_export_chain() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    use easytier_proto::core_config::{DnsConfigRaw, RepeatedDnsZoneConfigRaw};
+    use hickory_proto::rr::LowerName;
+
+    let network = prepare_linux_namespaces();
+    let process = CoreProcessRuntime::new();
+
+    let cfg_cb = |cfg: TomlConfigLoader| {
+        let inst_name = cfg.get_inst_name();
+        let origin = LowerName::from_str(&format!("{inst_name}.com.")).unwrap();
+        let ipv4 = match inst_name.as_str() {
+            "inst1" => "10.144.144.1".parse().ok(),
+            "inst2" => "10.144.144.2".parse().ok(),
+            "inst3" => "10.144.144.3".parse().ok(),
+            _ => None,
+        };
+        let listener_port = match inst_name.as_str() {
+            "inst1" => 5351,
+            "inst2" => 5352,
+            "inst3" => 5353,
+            _ => 5350,
+        };
+        let dns_config = DnsConfigRaw {
+            name: Some(inst_name),
+            zone: Some(RepeatedDnsZoneConfigRaw {
+                items: vec![easytier_proto::core_config::DnsZoneConfigRaw {
+                    origin: Some(origin.to_string()),
+                    records: Some(
+                        ipv4.into_iter()
+                            .map(|ip: Ipv4Addr| easytier_proto::core_config::DnsRecordRaw {
+                                name: "@".to_owned(),
+                                r#type: easytier_proto::core_config::DnsRecordType::A as i32,
+                                ttl: None,
+                                value: Some(ip.to_string()),
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                    export: Some(true),
+                    ..Default::default()
+                }],
+            }),
+            listeners: Some(easytier_proto::common::RepeatedString {
+                items: vec![format!("udp://127.0.0.1:{listener_port}")],
+            }),
+            ..Default::default()
+        };
+
+        cfg.set_dns(Some(dns_config.try_into().unwrap()));
+
+        let mut flags = cfg.get_flags();
+        flags.disable_p2p = true;
+        cfg.set_flags(flags);
+
+        cfg
+    };
+
+    let mut inst1 = Instance::new_with_process_runtime(
+        cfg_cb(get_inst_config(
+            "inst1",
+            Some(network.namespace("net_a")),
+            "10.144.144.1",
+            "fd00::1/64",
+        )),
+        process.clone(),
+    );
+    let mut inst2 = Instance::new_with_process_runtime(
+        cfg_cb(get_inst_config(
+            "inst2",
+            Some(network.namespace("net_b")),
+            "10.144.144.2",
+            "fd00::2/64",
+        )),
+        process.clone(),
+    );
+    let mut inst3 = Instance::new_with_process_runtime(
+        cfg_cb(get_inst_config(
+            "inst3",
+            Some(network.namespace("net_c")),
+            "10.144.144.3",
+            "fd00::3/64",
+        )),
+        process,
+    );
+
+    inst1.run().await.unwrap();
+    inst2.run().await.unwrap();
+    inst3.run().await.unwrap();
+
+    inst1.add_connector_url("tcp://10.1.1.2:11010".parse().unwrap());
+    inst2.add_connector_url(inst3.ring_listener_url());
+
+    wait_for_condition(
+        || async { inst2.get_core_instance().route_snapshots().await.len() == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_condition(
+        || async { inst1.get_core_instance().route_snapshots().await.len() == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let insts = vec![inst1, inst2, inst3];
+    let ns1 = &insts[0].get_global_ctx().net_ns;
+    let ns2 = &insts[1].get_global_ctx().net_ns;
+    let ns3 = &insts[2].get_global_ctx().net_ns;
+
+    let addr1 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5351);
+    let addr2 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5352);
+    let addr3 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5353);
+
+    check_dns_record_in_netns(ns1, addr1, "inst2.com.", "10.144.144.2").await;
+    check_dns_record_in_netns(ns1, addr1, "inst3.com.", "10.144.144.3").await;
+
+    check_dns_record_in_netns(ns2, addr2, "inst1.com.", "10.144.144.1").await;
+    check_dns_record_in_netns(ns2, addr2, "inst3.com.", "10.144.144.3").await;
+
+    check_dns_record_in_netns(ns3, addr3, "inst1.com.", "10.144.144.1").await;
+    check_dns_record_in_netns(ns3, addr3, "inst2.com.", "10.144.144.2").await;
+
+    drop_insts(insts).await;
+}
