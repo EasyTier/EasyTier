@@ -179,6 +179,7 @@ pub struct MemberInfo {
     pub runtime_virtual_ipv4: Option<String>,
     pub version: Option<String>,
     pub error_msg: Option<String>,
+    pub config_status: Option<easytier::proto::web::ConfigStatus>,
     pub has_override: bool,
     pub proxy_cidrs: Vec<String>,
     pub temporary: bool,
@@ -929,10 +930,17 @@ impl CentralNetworkService {
         let network_id = intent.id;
         let device_id = Uuid::parse_str(&member.device_id)
             .map_err(|_| CentralNetworkServiceError::Database("invalid stored device id".into()))?;
-        let online = self
+        let session = self
             .client_manager
-            .get_session_by_machine_id(user_id, &device_id)
-            .is_some();
+            .get_session_by_machine_id(user_id, &device_id);
+        let online = session.is_some();
+        let config_status = match session {
+            Some(session) => session
+                .get_heartbeat_req()
+                .await
+                .and_then(|req| req.config_status),
+            None => None,
+        };
         let mut running = None;
         let mut runtime_virtual_ipv4 = None;
         let mut error_msg = None;
@@ -980,6 +988,7 @@ impl CentralNetworkService {
             runtime_virtual_ipv4,
             version: device.map(|device| device.easytier_version.clone()),
             error_msg,
+            config_status,
             has_override: member.config_override.is_some(),
             proxy_cidrs: member
                 .config_override

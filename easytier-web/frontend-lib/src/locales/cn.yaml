@@ -468,6 +468,15 @@ web:
     unknown_location: 未知位置
     central_networks: 所属网络
 
+  config_status:
+    pending: 等待确认，未确认将回滚
+    applied: 已应用
+    rolled_back: 已回滚
+    rolled_back_stopped: 已回滚，节点未运行
+    confirm_timeout: 新配置未在时限内确认
+    process_restarted_before_confirm: 确认前进程重启
+    startup_failed: 新配置启动失败
+
   device_management:
     edit_network: 编辑网络
     export_config: 导出配置

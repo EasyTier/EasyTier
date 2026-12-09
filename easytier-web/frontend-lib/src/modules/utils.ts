@@ -101,6 +101,15 @@ export interface DeviceInfo {
     networks?: Array<DeviceNetwork>;
     online?: boolean;
     last_seen?: string;
+    config_status?: ConfigStatus;
+}
+
+export interface ConfigStatus {
+    revision?: string;
+    phase?: 'PENDING' | 'APPLIED' | 'ROLLED_BACK';
+    reason?: 'startup_failed' | 'confirm_timeout' | 'process_restarted_before_confirm';
+    message?: string;
+    applied_at?: string;
 }
 
 export function buildDeviceInfo(device: any): DeviceInfo {
@@ -118,6 +127,7 @@ export function buildDeviceInfo(device: any): DeviceInfo {
         networks: device.networks ?? [],
         online: device.online ?? false,
         last_seen: device.last_seen,
+        config_status: device.info?.config_status,
     };
 
     return dev_info;

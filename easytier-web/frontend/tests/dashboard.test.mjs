@@ -541,6 +541,30 @@ test('editing an automatic member address keeps automatic assignment', async t =
     assert.equal(state.writes.find(write => write.method === 'PATCH').payload.virtual_ipv4, '');
 });
 
+test('config status marks pending and recently applied devices and retries a rollback', async t => {
+    const { page, state } = await open(t, '/h/deviceList', {}, state => {
+        state.machines[0].info.config_status = { revision: 'central:a', phase: 'ROLLED_BACK', reason: 'startup_failed', message: 'port 11010 is in use' };
+        state.machines[1].info.config_status = { revision: 'central:b', phase: 'PENDING' };
+        const appliedAt = minutes => ({ revision: 'central:c', phase: 'APPLIED', applied_at: String(Math.floor(Date.now() / 1000) - minutes * 60) });
+        state.machines[2].info.config_status = appliedAt(2);
+        state.machines[3].info.config_status = appliedAt(11);
+        state.members[0].config_status = state.machines[0].info.config_status;
+    });
+    const table = page.locator('.desktop-list');
+    await table.locator('tbody > tr').filter({ hasText: 'Build server' }).locator('.pi-spinner').waitFor();
+    assert.deepEqual(await table.locator('tbody > tr').filter({ has: page.locator('.pi-check-circle') }).allTextContents()
+        .then(rows => rows.map(row => row.includes('Office workstation'))), [true]);
+    await table.getByRole('button', { name: 'Rolled back', exact: true }).click();
+    await page.getByText('port 11010 is in use').waitFor();
+    const retried = page.waitForRequest(request => request.url().endsWith(`/machines/${id(1)}/config-retry`) && request.method() === 'POST');
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await retried;
+    await page.getByRole('button', { name: 'Retry', exact: true }).waitFor({ state: 'detached' });
+    assert.ok(page.url().endsWith('/h/deviceList'));
+    await page.goto(`${base}/#/h/networks/network-0`);
+    await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Rolled back', exact: true }).waitFor();
+});
+
 test('member editing, adding and removal keep existing request semantics', async t => {
     const { page, state } = await open(t, '/h/networks/network-0');
     await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
