@@ -765,6 +765,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         quic_port: None,
         noise_static_pubkey: Vec::new(),
         trusted_credential_pubkeys: Vec::new(),
+        dns: Vec::new(),
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
     }
@@ -830,6 +831,20 @@ pub fn new_updated_self_route_peer_info(
             context.trusted_credential_pubkeys(network_secret)
         } else {
             Vec::new()
+        },
+
+        dns: {
+            use easytier_proto::utils::TransientDigest as _;
+            let export = context.dns_export_config();
+            if export
+                .zones
+                .as_ref()
+                .is_none_or(|zones| zones.items.is_empty())
+            {
+                Vec::new()
+            } else {
+                export.digest().to_vec()
+            }
         },
 
         ..Default::default()
@@ -1368,8 +1383,8 @@ impl SyncedRouteInfo {
         dst_peer_id: PeerId,
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
-    ) -> Result<(), Error> {
-        let mut need_inc_version = false;
+    ) -> Result<Vec<PeerId>, Error> {
+        let mut updated = Vec::new();
         for (idx, route_info) in peer_infos.iter().enumerate() {
             let mut route_info = route_info.clone();
             let raw_route_info = &raw_peer_infos[idx];
@@ -1396,16 +1411,16 @@ impl SyncedRouteInfo {
                 .get_mut(&route_info.peer_id)
                 .is_none_or(|old| route_info.version > old.version)
             {
-                self.raw_peer_infos
-                    .insert(route_info.peer_id, raw_route_info.clone());
-                guard.insert(route_info.peer_id, route_info);
-                need_inc_version = true;
+                let peer_id = route_info.peer_id;
+                self.raw_peer_infos.insert(peer_id, raw_route_info.clone());
+                guard.insert(peer_id, route_info);
+                updated.push(peer_id);
             }
         }
-        if need_inc_version {
+        if !updated.is_empty() {
             self.version.inc();
         }
-        Ok(())
+        Ok(updated)
     }
 
     fn update_conn_info_one_peer(
@@ -3254,6 +3269,10 @@ impl PeerRouteServiceImpl {
         }
         if my_peer_info_updated {
             self.update_peer_info_last_update();
+            self.context
+                .issue_event(crate::peers::context::PeerEvent::PeerInfoUpdated(vec![
+                    self.my_peer_id,
+                ]));
         }
         my_peer_info_updated
             || my_conn_info_updated
@@ -3283,6 +3302,10 @@ impl PeerRouteServiceImpl {
         }
         if my_peer_info_updated {
             self.update_peer_info_last_update();
+            self.context
+                .issue_event(crate::peers::context::PeerEvent::PeerInfoUpdated(vec![
+                    self.my_peer_id,
+                ]));
         }
 
         my_peer_info_updated || !untrusted.is_empty() || public_ipv6_state_updated
@@ -4119,6 +4142,7 @@ impl RouteSessionManager {
         let mut need_update_route_table = false;
         let mut untrusted_peers = Vec::new();
         let mut accepted_conn_info = None;
+        let mut updated_peers = Vec::new();
 
         if let Some(peer_infos) = &peer_infos {
             // Step 9b: credential peers can only propagate their own route info
@@ -4142,7 +4166,7 @@ impl RouteSessionManager {
                     .network_identity()
                     .network_secret
                     .is_none();
-                service_impl.synced_route_info.update_peer_infos(
+                updated_peers = service_impl.synced_route_info.update_peer_infos(
                     my_peer_id,
                     service_impl.my_peer_route_id,
                     from_peer_id,
@@ -4196,6 +4220,14 @@ impl RouteSessionManager {
             {
                 public_ipv6_service.handle_route_change();
             }
+        }
+
+        if !updated_peers.is_empty() {
+            service_impl
+                .context
+                .issue_event(crate::peers::context::PeerEvent::PeerInfoUpdated(
+                    updated_peers,
+                ));
         }
 
         tracing::debug!(
