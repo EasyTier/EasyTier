@@ -493,7 +493,7 @@ test('a late member configuration response cannot overwrite the next member', as
         if (route.request().method() !== 'GET') return route.fallback();
         const first = route.request().url().endsWith(firstPath);
         if (first) await firstResponse;
-        await route.fulfill({ json: { hostname: first ? 'configuration-a' : 'configuration-b' } });
+        await route.fulfill({ json: { dev_name: first ? 'configuration-a' : 'configuration-b' } });
     });
     const firstRequested = page.waitForRequest(request => request.url().endsWith(firstPath));
     await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
@@ -503,18 +503,18 @@ test('a late member configuration response cannot overwrite the next member', as
     await page.getByRole('row').filter({ hasText: 'Build server' }).getByRole('button', { name: 'Edit Member' }).click();
     await page.getByRole('dialog').getByRole('tab', { name: 'Advanced Config' }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Advanced Settings', exact: true }).click();
-    await page.locator('#hostname').waitFor();
-    assert.equal(await page.locator('#hostname').inputValue(), 'configuration-b');
+    await page.locator('#dev_name').waitFor();
+    assert.equal(await page.locator('#dev_name').inputValue(), 'configuration-b');
     const lateResponse = page.waitForResponse(response => response.url().endsWith(firstPath));
     releaseFirst();
     await (await lateResponse).finished();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal(await page.locator('#hostname').inputValue(), 'configuration-b');
+    assert.equal(await page.locator('#dev_name').inputValue(), 'configuration-b');
     await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'detached' });
     const saved = state.writes.find(write => write.method === 'PUT' && write.path.endsWith('/config'));
     assert.equal(saved.path, `/networks/network-0/members/${id(2)}/config`);
-    assert.equal(saved.payload.config.hostname, 'configuration-b');
+    assert.equal(saved.payload.config.dev_name, 'configuration-b');
 });
 
 test('settings wait for gateway discovery before exposing the save action', async t => {

@@ -11,6 +11,11 @@ initial_nodes_help: |
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
 initial_node_placeholder: "Example: node.example.com"
+initial_nodes_override_help: "Leave empty to inherit the network's initial nodes. Adding URLs overrides the network default for this member only."
+initial_nodes_inherited: Inherited
+initial_nodes_overridden: Overridden
+initial_nodes_use_network_default: Use network default
+initial_nodes_inherited_standalone: This network has no initial nodes configured (standalone mode).
 virtual_ipv4: Virtual IPv4
 virtual_ipv4_dhcp: DHCP
 network_name: Network Name
@@ -80,6 +85,7 @@ detail: Detail
 add_new_network: New Network
 add_peer_url: Add Peer
 add_initial_node: Add Initial Node
+override_initial_nodes: Override Initial Nodes
 add_listener_url: Add Listener
 add_mapped_listener: Add Mapped Listener
 del_cur_network: Delete Current Network
@@ -551,7 +557,6 @@ web:
     gateway_followed: The initial-node list keeps only the console gateway; member configs follow the gateway URL automatically
     advanced_config: Advanced Config
     has_override: This member has an advanced override
-    identity_ignored: Network name and secret are owned by the network settings; those edits are ignored
     reset_default: Reset to Default
     config_reset: Member reset to default compilation
     proxy_cidr_hint: Real subnets this member routes into the mesh; click a detected subnet below to add it

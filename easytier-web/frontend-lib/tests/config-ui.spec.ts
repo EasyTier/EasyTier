@@ -284,6 +284,17 @@ const ButtonStub = defineComponent({
   },
 })
 
+const TagStub = defineComponent({
+  name: 'Tag',
+  props: { value: String, severity: String },
+  setup(props) {
+    return () => h('span', {
+      'data-stub': 'tag',
+      'data-severity': props.severity,
+    }, props.value)
+  },
+})
+
 const DialogStub = defineComponent({
   name: 'Dialog',
   props: {
@@ -356,12 +367,16 @@ function makeConfig(): NetworkConfig {
   }
 }
 
-function mountConfig(config: NetworkConfig = makeConfig()) {
+function mountConfig(
+  config: NetworkConfig = makeConfig(),
+  extraProps: { mode?: 'standalone' | 'member-override'; inheritedPeers?: string[] } = {},
+) {
   const curNetwork = reactive(config) as NetworkConfig
   const wrapper = mount(Config, {
     props: {
       curNetwork,
       hostname: 'host-from-prop',
+      ...extraProps,
     },
     global: {
       directives: {
@@ -382,6 +397,7 @@ function mountConfig(config: NetworkConfig = makeConfig()) {
         Panel: PanelStub,
         Password: PasswordStub,
         SelectButton: SelectButtonStub,
+        Tag: TagStub,
         ToggleButton: ToggleButtonStub,
         UrlListInput: UrlListInputStub,
       },
@@ -665,5 +681,71 @@ describe('Config.vue network config projection', () => {
 
     expect(wrapper.emitted('runNetwork')?.[0]).toEqual([curNetwork])
     expect((wrapper.emitted('runNetwork')?.[0][0] as NetworkConfig).network_name).toBe('mesh-running')
+  })
+
+  it('supports member-override mode without changing standalone mode', async () => {
+    const standalone = mountConfig()
+    await nextTick()
+    expect(
+      standalone.wrapper.findAll('section[data-stub="panel"]').map((panel) => panel.attributes('data-header')),
+    ).toEqual(['basic_settings', 'advanced_settings', 'port_forwards', 'acl.title'])
+    expect(standalone.wrapper.find('span[data-stub="tag"]').exists()).toBe(false)
+    expect(standalone.wrapper.find('#vpn_portal_client_name_0').exists()).toBe(false)
+    expect(standalone.wrapper.find('button[data-label="run_network"]').exists()).toBe(true)
+
+    const config = makeConfig()
+    config.peer_urls = []
+    config.peers = []
+    const { curNetwork, wrapper } = mountConfig(config, {
+      mode: 'member-override',
+      inheritedPeers: ['tcp://gw.example:11010'],
+    })
+    await nextTick()
+
+    expect(
+      wrapper.findAll('section[data-stub="panel"]').map((panel) => panel.attributes('data-header')),
+    ).toEqual(['initial_nodes', 'advanced_settings', 'port_forwards'])
+    for (const selector of [
+      '#virtual_ip',
+      '#virtual_ip_auto',
+      '#network_name',
+      '#network_secret',
+      '#secure_mode',
+      '#credential_secret',
+      '#hostname',
+      'button[data-label="run_network"]',
+    ]) {
+      expect(wrapper.find(selector).exists()).toBe(false)
+    }
+    expect(wrapper.findComponent(AclManagerStub).exists()).toBe(false)
+    expect(input(wrapper, '#vpn_portal_client_name_0').value).toBe('phone-a')
+
+    const statusTag = () => wrapper.find('span[data-stub="tag"]')
+    expect(statusTag().text()).toBe('initial_nodes_inherited')
+    expect(wrapper.find('[data-testid="inherited-peers-preview"]').text()).toContain('tcp://gw.example:11010')
+    expect(wrapper.find('#initial_nodes').attributes('data-add-label')).toBe('override_initial_nodes')
+
+    await setInput(wrapper, '#initial_nodes', 'faketcp://edge.example:22023')
+    expect(statusTag().text()).toBe('initial_nodes_overridden')
+    expect(wrapper.find('[data-testid="inherited-peers-preview"]').exists()).toBe(false)
+    expect(wrapper.find('#initial_nodes').attributes('data-add-label')).toBe('add_initial_node')
+    expect(toBackendNetworkConfig(curNetwork)).toMatchObject({
+      peer_urls: ['faketcp://edge.example:22023'],
+      peers: [{ uri: 'faketcp://edge.example:22023' }],
+    })
+
+    await wrapper.find('button[data-label="initial_nodes_use_network_default"]').trigger('click')
+    await nextTick()
+    expect(toBackendNetworkConfig(curNetwork).peer_urls ?? []).toEqual([])
+    expect(statusTag().text()).toBe('initial_nodes_inherited')
+
+    const empty = mountConfig(normalizeNetworkConfig(DEFAULT_NETWORK_CONFIG()), {
+      mode: 'member-override',
+      inheritedPeers: [],
+    })
+    await nextTick()
+    expect(empty.wrapper.find('[data-testid="inherited-peers-preview"]').text()).toContain(
+      'initial_nodes_inherited_standalone',
+    )
   })
 })
