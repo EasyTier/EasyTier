@@ -51,6 +51,7 @@ pub(crate) enum PeerEvent {
     PeerRemoved(PeerId),
     PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
     PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
+    PeerInfoUpdated(Vec<PeerId>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub ospf_update_my_foreign_network_interval_sec: u64,
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
+    pub dns: crate::config::dns::DnsConfig,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +135,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            dns,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -191,6 +194,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            dns,
         }
     }
 
@@ -619,6 +623,17 @@ pub(crate) trait PeerContext: Send + Sync {
         String::new()
     }
 
+    fn dns_config(&self) -> crate::config::dns::DnsConfig {
+        Default::default()
+    }
+
+    fn dns_export_config(&self) -> crate::config::dns::DnsExportConfig {
+        let ipv4 = self.ipv4().map(|ip| ip.address());
+        let ipv6 = self.ipv6().map(|ip| vec![ip.address()]).unwrap_or_default();
+        self.dns_config()
+            .export_config(&self.hostname(), ipv4, ipv6)
+    }
+
     fn feature_flags(&self) -> PeerFeatureFlag {
         PeerFeatureFlag::default()
     }
@@ -854,6 +869,10 @@ impl PeerContext for CorePeerContext {
             .unwrap_or_default()
     }
 
+    fn dns_config(&self) -> crate::config::dns::DnsConfig {
+        self.snapshot().dns.clone()
+    }
+
     fn feature_flags(&self) -> PeerFeatureFlag {
         let snapshot = self.snapshot();
         let mut flags = snapshot.runtime.feature_flags;
@@ -1046,20 +1065,29 @@ impl PeerContext for CorePeerContext {
     }
 
     fn issue_event(&self, event: PeerEvent) {
-        let context_event = match &event {
-            PeerEvent::PeerAdded(peer_id) => PeerContextEvent::PeerAdded(*peer_id),
-            PeerEvent::PeerRemoved(peer_id) => PeerContextEvent::PeerRemoved(*peer_id),
-            PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
-            PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
-        };
-        let _ = self.peer_events.send(context_event);
-        let event = match event {
-            PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
-            PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
-            PeerEvent::PeerConnAdded(info) => CoreEvent::PeerConnAdded(info),
-            PeerEvent::PeerConnRemoved(info) => CoreEvent::PeerConnRemoved(info),
-        };
-        self.events.emit(event);
+        match event {
+            PeerEvent::PeerAdded(peer_id) => {
+                let _ = self.peer_events.send(PeerContextEvent::PeerAdded(peer_id));
+                self.events.emit(CoreEvent::PeerAdded(peer_id));
+            }
+            PeerEvent::PeerRemoved(peer_id) => {
+                let _ = self
+                    .peer_events
+                    .send(PeerContextEvent::PeerRemoved(peer_id));
+                self.events.emit(CoreEvent::PeerRemoved(peer_id));
+            }
+            PeerEvent::PeerConnAdded(info) => {
+                let _ = self.peer_events.send(PeerContextEvent::PeerConnAdded);
+                self.events.emit(CoreEvent::PeerConnAdded(info));
+            }
+            PeerEvent::PeerConnRemoved(info) => {
+                let _ = self.peer_events.send(PeerContextEvent::PeerConnRemoved);
+                self.events.emit(CoreEvent::PeerConnRemoved(info));
+            }
+            PeerEvent::PeerInfoUpdated(peer_ids) => {
+                self.events.emit(CoreEvent::PeerInfoUpdated(peer_ids));
+            }
+        }
     }
 
     fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
@@ -1169,6 +1197,7 @@ pub(crate) mod tests {
             ospf_update_my_foreign_network_interval_sec: 17,
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
+            dns: Default::default(),
         }
     }
 
