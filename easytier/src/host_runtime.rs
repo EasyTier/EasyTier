@@ -47,7 +47,7 @@ pub(crate) fn native_host_runtime() -> Arc<NativeHostRuntime> {
         .get_or_init(|| {
             Arc::new(NativeHostRuntime {
                 udp_sockets: RuntimeUdpSocketFactory::new(),
-                dns: RuntimeDnsResolver::new(),
+                dns: RuntimeDnsResolver::default(),
             })
         })
         .clone()
