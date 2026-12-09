@@ -10,10 +10,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    MagicDnsRuntime,
-    tun_common::{NativeDhcpHost, TunNicState},
-};
+use super::tun_common::{NativeDhcpHost, TunNicState};
 use crate::{
     common::{error::Error, global_ctx::ArcGlobalCtx},
     instance::{shared_virtual_nic::ArcSharedVirtualNicRegistry, virtual_nic::NicCtx},
@@ -47,6 +44,11 @@ impl NativeTunRuntime {
         receiver: HostPacketReceiver,
     ) -> anyhow::Result<()> {
         self.nic.install_receiver(receiver)
+    }
+
+    #[cfg(feature = "magic-dns")]
+    pub(super) fn dns_handle(&self) -> super::DnsTunHandle {
+        super::DnsTunHandle::new(self.nic.clone())
     }
 
     fn report_static_ip_cancelled(output: &mut Option<oneshot::Sender<Result<(), Error>>>) {
@@ -109,19 +111,7 @@ impl NativeTunRuntime {
                     continue;
                 }
 
-                let magic_dns = if let Some(ip) = ipv4 {
-                    let shared_route_backend = nic.shared_route_backend_for_dns();
-                    MagicDnsRuntime::start(
-                        global_ctx.clone(),
-                        packet_plane.clone(),
-                        nic.ifname().await,
-                        ip,
-                        shared_route_backend,
-                    )
-                } else {
-                    MagicDnsRuntime::default()
-                };
-                nic_state.install(nic, magic_dns).await;
+                nic_state.install(nic).await;
                 if let Some(output) = output.take() {
                     let _ = output.send(Ok(()));
                 }
