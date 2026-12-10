@@ -1,22 +1,15 @@
-use std::{
-    net::SocketAddr,
-    pin::Pin,
-    sync::Arc,
-    task::{Context as TaskContext, Poll},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use kcp_sys::{
-    endpoint::{ConnId, KcpEndpoint, KcpPacketReceiver},
+    endpoint::{KcpEndpoint, KcpPacketReceiver},
     ffi_safe::KcpConfig,
     packet_def::KcpPacket,
     stream::KcpStream,
 };
 use prost::Message;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Mutex,
     task::{JoinHandle, JoinSet},
 };
@@ -42,82 +35,6 @@ fn create_kcp_endpoint() -> KcpEndpoint {
         cfg
     }));
     kcp_endpoint
-}
-
-/// Propagates a full close as a reset instead of leaving the peer half-open.
-struct KcpProxyStream {
-    inner: KcpStream,
-    endpoint: Arc<KcpEndpoint>,
-    conn_id: ConnId,
-    read_eof: bool,
-    write_shutdown: bool,
-}
-
-impl KcpProxyStream {
-    fn new(inner: KcpStream, endpoint: Arc<KcpEndpoint>) -> Self {
-        Self {
-            conn_id: inner.conn_id(),
-            inner,
-            endpoint,
-            read_eof: false,
-            write_shutdown: false,
-        }
-    }
-}
-
-impl AsyncRead for KcpProxyStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let remaining = buf.remaining();
-        let ret = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if remaining > 0 && buf.remaining() == remaining && matches!(ret, Poll::Ready(Ok(()))) {
-            self.read_eof = true;
-        }
-        ret
-    }
-}
-
-impl AsyncWrite for KcpProxyStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let ret = Pin::new(&mut self.inner).poll_shutdown(cx);
-        if matches!(ret, Poll::Ready(Ok(()))) {
-            self.write_shutdown = true;
-        }
-        ret
-    }
-}
-
-impl Drop for KcpProxyStream {
-    fn drop(&mut self) {
-        if self.read_eof && self.write_shutdown {
-            return;
-        }
-        let endpoint = self.endpoint.clone();
-        let conn_id = self.conn_id;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                endpoint.reset_connection(conn_id).await;
-            });
-        }
-    }
 }
 
 #[tracing::instrument]
@@ -152,7 +69,7 @@ async fn connect_kcp_source(
     dst_peer_id: u32,
     src: SocketAddr,
     dst: SocketAddr,
-) -> anyhow::Result<KcpProxyStream> {
+) -> anyhow::Result<KcpStream> {
     let conn_data = KcpConnData {
         src: Some(src.into()),
         dst: Some(dst.into()),
@@ -171,9 +88,7 @@ async fn connect_kcp_source(
                     )
                     .await?;
 
-                let stream = KcpStream::new(&kcp_endpoint, conn_id)
-                    .context("failed to create kcp stream")?;
-                Ok::<_, anyhow::Error>(KcpProxyStream::new(stream, kcp_endpoint))
+                KcpStream::new(&kcp_endpoint, conn_id).context("failed to create kcp stream")
             }
         })
         .hedge(Duration::from_millis(200))
@@ -249,11 +164,10 @@ impl KcpProxyDst {
         }
     }
 
-    #[tracing::instrument(ret, skip(destination_ingress, kcp_endpoint))]
+    #[tracing::instrument(ret, skip(destination_ingress))]
     async fn handle_one_in_stream(
         kcp_stream: KcpStream,
         destination_ingress: WrappedTransportDestinationIngress,
-        kcp_endpoint: Arc<KcpEndpoint>,
     ) -> anyhow::Result<()> {
         let mut conn_data = kcp_stream.conn_data().clone();
         let parsed_conn_data = KcpConnData::decode(&mut conn_data)
@@ -272,7 +186,7 @@ impl KcpProxyDst {
                 src: src_socket,
                 dst: dst_socket,
                 initial_acl_packet_size: conn_data.len(),
-                stream: Box::new(KcpProxyStream::new(kcp_stream, kcp_endpoint)),
+                stream: Box::new(kcp_stream),
             })
             .await
     }
@@ -301,14 +215,8 @@ impl KcpProxyDst {
                         };
 
                         let destination_ingress = destination_ingress.clone();
-                        let kcp_endpoint = kcp_endpoint.clone();
                         streams.spawn(async move {
-                            let _ = Self::handle_one_in_stream(
-                                stream,
-                                destination_ingress,
-                                kcp_endpoint,
-                            )
-                            .await;
+                            let _ = Self::handle_one_in_stream(stream, destination_ingress).await;
                         });
                     }
                     _ = streams.join_next(), if !streams.is_empty() => {}
@@ -456,133 +364,5 @@ impl WrappedTransportEngine for KcpProxyService {
             active.stop().await;
         }
         state.take();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn endpoint_pair() -> (Arc<KcpEndpoint>, Arc<KcpEndpoint>, JoinSet<()>) {
-        let mut client = create_kcp_endpoint();
-        client.run().await;
-        let client_input = client.input_sender();
-        let mut client_output = client.output_receiver().unwrap();
-        let client = Arc::new(client);
-
-        let mut server = create_kcp_endpoint();
-        server.run().await;
-        let server_input = server.input_sender();
-        let mut server_output = server.output_receiver().unwrap();
-        let server = Arc::new(server);
-
-        let mut tasks = JoinSet::new();
-        tasks.spawn(async move {
-            while let Some(packet) = client_output.recv().await {
-                if server_input.send(packet).await.is_err() {
-                    break;
-                }
-            }
-        });
-        tasks.spawn(async move {
-            while let Some(packet) = server_output.recv().await {
-                if client_input.send(packet).await.is_err() {
-                    break;
-                }
-            }
-        });
-        (client, server, tasks)
-    }
-
-    async fn connected_streams() -> (KcpProxyStream, KcpProxyStream, JoinSet<()>) {
-        let (client, server, tasks) = endpoint_pair().await;
-        let (connected, accepted) = tokio::join!(
-            client.connect(Duration::from_secs(1), 1, 2, Bytes::new()),
-            server.accept()
-        );
-        let id = connected.unwrap();
-        assert_eq!(id, accepted.unwrap());
-        let client = KcpProxyStream::new(KcpStream::new(&client, id).unwrap(), client);
-        let server = KcpProxyStream::new(KcpStream::new(&server, id).unwrap(), server);
-        (client, server, tasks)
-    }
-
-    #[tokio::test]
-    async fn dropping_incomplete_stream_resets_the_peer() {
-        let (client, mut server, _tasks) = connected_streams().await;
-        drop(client);
-
-        let error = tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-    }
-
-    #[tokio::test]
-    async fn completed_half_close_preserves_the_response() {
-        let (mut client, mut server, _tasks) = connected_streams().await;
-        client.shutdown().await.unwrap();
-        assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
-
-        server.write_all(b"response").await.unwrap();
-        server.shutdown().await.unwrap();
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        assert_eq!(response, b"response");
-
-        assert!(client.read_eof && client.write_shutdown);
-        assert!(server.read_eof && server.write_shutdown);
-    }
-
-    #[tokio::test]
-    async fn dropping_stream_with_unread_data_reclaims_both_endpoints() {
-        let (client, mut server, _tasks) = connected_streams().await;
-        let id = client.conn_id;
-        let client_endpoint = client.endpoint.clone();
-        let server_endpoint = server.endpoint.clone();
-
-        // Leave the response queued on the client side, then discard it.
-        server.write_all(b"queued response").await.unwrap();
-        drop(client);
-
-        let error = tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        drop(server);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while client_endpoint.conn_data(&id).is_some()
-                || server_endpoint.conn_data(&id).is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("reset connection state was not reclaimed");
-    }
-
-    #[tokio::test]
-    async fn dropping_both_ends_concurrently_reclaims_both_endpoints() {
-        let (client, server, _tasks) = connected_streams().await;
-        let id = client.conn_id;
-        let client_endpoint = client.endpoint.clone();
-        let server_endpoint = server.endpoint.clone();
-
-        drop(client);
-        drop(server);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while client_endpoint.conn_data(&id).is_some()
-                || server_endpoint.conn_data(&id).is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("concurrently reset connection state was not reclaimed");
     }
 }

@@ -298,9 +298,21 @@ where
             .await?;
         entry.set_state(TcpNatEntryState::Connected);
 
-        plan.acl_handler
-            .copy_bidirection_with_acl(accepted.stream.stream, destination)
-            .await
+        let source = accepted.stream.stream;
+        match accepted.transport {
+            // A KCP source resets an abandoned response only after the peer has
+            // acknowledged its whole request; deliver it before closing.
+            WrappedTransportKind::Kcp => {
+                plan.acl_handler
+                    .copy_bidirection_with_acl_finishing_request(source, destination)
+                    .await
+            }
+            WrappedTransportKind::Quic => {
+                plan.acl_handler
+                    .copy_bidirection_with_acl(source, destination)
+                    .await
+            }
+        }
     }
 
     fn remove_entry(&self, id: uuid::Uuid) {

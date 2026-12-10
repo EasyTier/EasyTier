@@ -5085,7 +5085,7 @@ dependencies = [
 [[package]]
 name = "kcp-sys"
 version = "0.1.0"
-source = "git+https://github.com/prnake/kcp-sys?rev=ef652f0ef6f9da597c9953afa48595bcf1c5bcef#ef652f0ef6f9da597c9953afa48595bcf1c5bcef"
+source = "git+https://github.com/EasyTier/kcp-sys?rev=a3096d50d61e967d35b042bf4fd81de8b7e4cdc9#a3096d50d61e967d35b042bf4fd81de8b7e4cdc9"
 dependencies = [
  "anyhow",
  "auto_impl",
