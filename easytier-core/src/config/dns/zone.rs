@@ -167,7 +167,7 @@ impl TryFrom<DnsZoneConfigRaw> for ZoneConfig {
         // Let hickory validate the record data: the rendered zone is exactly
         // what the runtime parses, so no presentation-format rules are
         // duplicated here.
-        Parser::new(&parsed.to_string(), None, None)
+        Parser::new(parsed.to_string(), None, None)
             .parse()
             .map_err(|error| anyhow!("records: failed to parse zone data: {error}"))?;
 

@@ -266,7 +266,10 @@ fn patch_dns(
         return Ok(());
     }
 
-    let updated = candidate.get_dns().unwrap_or_default().update(patch.clone())?;
+    let updated = candidate
+        .get_dns()
+        .unwrap_or_default()
+        .update(patch.clone())?;
     candidate.set_dns(Some(updated));
     Ok(())
 }

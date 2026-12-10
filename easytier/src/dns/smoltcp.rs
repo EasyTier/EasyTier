@@ -19,7 +19,7 @@ use hickory_net::xfer::Protocol;
 #[cfg(mobile)]
 use hickory_server::Server;
 #[cfg(mobile)]
-use hickory_server::server::{Tcp, Udp};
+use hickory_server::server::{RequestHandler, Tcp, Udp};
 #[cfg(test)]
 use tokio::sync::mpsc;
 
@@ -163,6 +163,11 @@ impl DnsTcpListener for SmolTcpListener {
 }
 
 /// The hijack stack with hickory's socket types: what the DNS server binds.
+#[cfg(test)]
+type IngressSender = mpsc::Sender<io::Result<Vec<u8>>>;
+#[cfg(test)]
+type EgressReceiver = mpsc::Receiver<Vec<u8>>;
+
 pub(crate) struct DnsSmoltcpStack(HijackStack);
 
 impl DnsSmoltcpStack {
@@ -170,11 +175,7 @@ impl DnsSmoltcpStack {
     pub(crate) fn new_channel(
         ips: &HashSet<IpAddr>,
         mtu: usize,
-    ) -> (
-        Self,
-        mpsc::Sender<io::Result<Vec<u8>>>,
-        mpsc::Receiver<Vec<u8>>,
-    ) {
+    ) -> (Self, IngressSender, EgressReceiver) {
         let (stack, ingress, egress) = HijackStack::new_channel(ips, mtu);
         (Self(stack), ingress, egress)
     }
@@ -198,9 +199,9 @@ impl DnsSmoltcpStack {
     /// Binds every endpoint on this stack and registers it with the hickory
     /// server, returning the endpoints that were bound.
     #[cfg(mobile)]
-    pub(crate) async fn bind(
+    pub(crate) async fn bind<T: RequestHandler>(
         &self,
-        server: &mut Server,
+        server: &mut Server<T>,
         endpoints: impl IntoIterator<Item = NameServerAddr>,
         tcp_timeout: Duration,
     ) -> HashSet<NameServerAddr> {
@@ -571,8 +572,8 @@ mod tests {
             ip_v6_repr.emit(&mut ip_pkt);
             let mut icmp_pkt = smol::wire::Icmpv6Packet::new_unchecked(ip_pkt.payload_mut());
             icmp_v6_repr.emit(
-                &CLIENT_V6.into(),
-                &DNS_V6.into(),
+                &CLIENT_V6,
+                &DNS_V6,
                 &mut icmp_pkt,
                 &smol::phy::ChecksumCapabilities::default(),
             );

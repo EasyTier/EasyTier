@@ -8,8 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use anyhow::{Context as _, ensure};
 use crate::config::ConfigBase;
+use anyhow::{Context as _, ensure};
 use easytier_proto::common::RepeatedString;
 use easytier_proto::core_config::{DnsConfigRaw, RepeatedDnsZoneConfigRaw};
 use easytier_proto::dns::GetExportConfigResponse;
@@ -229,7 +229,7 @@ ttl = 60
 export = true
 records = [
     { name = "@", type = "A", value = "10.20.30.40" },
-    { name = "www", type = "CNAME", value = "@" },
+    { name = "www", type = "CNAME", value = "svc.mesh.test." },
 ]
 forwarders = ["1.1.1.1", "tcp://8.8.8.8:53"]
 fallthrough = ["NXDomain", "ServFail"]

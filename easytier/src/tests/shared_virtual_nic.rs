@@ -11,8 +11,7 @@ use crate::{
         netns::{NetNS, ROOT_NETNS_NAME},
     },
     instance::{
-        shared_virtual_nic::ArcSharedVirtualNicRegistry,
-        test_instance::TestInstance as Instance,
+        shared_virtual_nic::ArcSharedVirtualNicRegistry, test_instance::TestInstance as Instance,
     },
     tunnel::common::tests::wait_for_condition,
 };

@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, instrument};
 
 use crate::common::global_ctx::ArcGlobalCtx;
-use easytier_core::config::dns::NameServerAddr;
 use crate::dns::node_mgr::DnsNodeMgr;
 #[cfg(all(feature = "tun", not(mobile)))]
 use crate::dns::system;
@@ -32,6 +31,7 @@ use crate::proto::dns::DnsNodeMgrRpcServer;
 use crate::proto::rpc::standalone::{RuntimeRpcListener, StandAloneServer};
 use crate::tunnel::common::{BindDev, bind};
 use crate::utils::task::CancellableTask;
+use easytier_core::config::dns::NameServerAddr;
 use hickory_net::xfer::Protocol;
 
 #[derive(Clone)]

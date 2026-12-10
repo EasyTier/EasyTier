@@ -229,7 +229,7 @@ impl DnsNodeRuntime {
             heartbeat.clone()
         } else {
             HeartbeatRequest {
-                id: heartbeat.id.clone(),
+                id: heartbeat.id,
                 digest: heartbeat.digest.clone(),
                 snapshot: None,
             }
@@ -367,8 +367,10 @@ mod tests {
             .and_then(|listener| listener.local_addr())
             .expect("failed to reserve a loopback port")
             .port();
-        let instance =
-            TestInstance::new_with_process_runtime(TomlConfig::default(), CoreProcessRuntime::new());
+        let instance = TestInstance::new_with_process_runtime(
+            TomlConfig::default(),
+            CoreProcessRuntime::new(),
+        );
         let packet_plane = instance.get_core_instance().packet_plane();
         let global_ctx = instance.get_global_ctx();
         let runtime = DnsNodeRuntime {

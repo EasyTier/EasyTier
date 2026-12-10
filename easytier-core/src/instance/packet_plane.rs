@@ -8,10 +8,7 @@ use crate::{
 };
 
 #[cfg(feature = "proxy-packet")]
-use crate::peers::{
-    BoxNicPacketFilter, PacketRecvChan,
-    peer_manager::PipelineRegistrationGuard,
-};
+use crate::peers::{BoxNicPacketFilter, PacketRecvChan, peer_manager::PipelineRegistrationGuard};
 
 #[cfg(feature = "proxy-packet")]
 use crate::foundation::stats::{LabelSet, LabelType, MetricName};

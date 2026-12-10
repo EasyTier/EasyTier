@@ -251,7 +251,9 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
             .with_context(self.context.socket_context())
             .with_local_addr(Some(local_addr));
         Box::pin(async move {
-            let socket = create_udp_socket(&options).await.map_err(io::Error::other)?;
+            let socket = create_udp_socket(&options)
+                .await
+                .map_err(io::Error::other)?;
             socket.connect(server_addr).await?;
             Ok(socket)
         })
@@ -276,7 +278,9 @@ impl RuntimeDnsResolver {
         let provider = RuntimeDnsIoProvider::new(context);
         let mut builder = Resolver::builder_with_config(config, provider);
         *builder.options_mut() = options;
-        builder.build().expect("failed to build contextual DNS resolver")
+        builder
+            .build()
+            .expect("failed to build contextual DNS resolver")
     }
 
     #[cfg(feature = "dns-resolver")]
@@ -393,7 +397,7 @@ impl DnsRecordResolver for RuntimeDnsResolver {
     async fn resolve_txt(&self, query: DnsQuery) -> anyhow::Result<String> {
         let context = RuntimeDnsIoContext::from_socket_context(&query.context);
         if context.is_process_default() {
-            return Ok(resolve_txt_record(&query.host).await?);
+            return resolve_txt_record(&query.host).await;
         }
 
         let resolver = Self::contextual_resolver(context);
