@@ -42,6 +42,8 @@ pub struct BaseControllerRawData {
 
 #[derive(Debug, Clone)]
 pub struct BaseController {
+    /// Source of an incoming peer RPC, taken from its existing envelope.
+    pub from_peer: Option<u32>,
     pub timeout_ms: i32,
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
@@ -94,6 +96,7 @@ impl Default for BaseController {
     fn default() -> Self {
         Self {
             timeout_ms: 5000,
+            from_peer: None,
             trace_id: 0,
             raw_data: Arc::new(Mutex::new(BaseControllerRawData {
                 raw_input: None,

@@ -11,6 +11,7 @@ use std::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use futures::{FutureExt, future::ready};
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
@@ -414,12 +415,7 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
     let peer_id = peer_conn.get_peer_id();
-    if matches!(
-        peer_map.path_mode(peer_id).await,
-        Ok(Some(PeerPathMode::ForceRelay))
-    ) {
-        return Err(Error::PeerNoConnectionError(peer_id));
-    }
+    peer_map.check_direct_connection(peer_id).await?;
     peer_map.add_new_peer_conn(peer_conn).await?;
     Ok(peer_id)
 }
@@ -2090,9 +2086,10 @@ impl PeerConnectionAdmission {
         );
         let mut reserved_peer_id_network_name = None;
         let handshake_ret = conn
-            .do_handshake_as_server_ext(|peer, network_name: &str| {
+            .do_handshake_as_server_ext(|peer, network_name, remote_peer_id| {
                 if network_name == self.context.network_identity().network_name {
-                    return Ok(());
+                    // A successful reply makes legacy peers install the direct connection.
+                    return self.peers.check_direct_connection(remote_peer_id).left_future();
                 }
 
                 let mut peer_id = self
@@ -2117,7 +2114,7 @@ impl PeerConnectionAdmission {
                     peer.get_my_peer_id(), peer_id
                 );
 
-                Ok(())
+                ready(Ok(())).right_future()
             })
             .await;
 

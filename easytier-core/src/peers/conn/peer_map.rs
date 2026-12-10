@@ -299,6 +299,16 @@ impl PeerMap {
         }
     }
 
+    pub(crate) async fn check_direct_connection(&self, peer_id: PeerId) -> Result<(), Error> {
+        if matches!(
+            self.path_mode(peer_id).await,
+            Ok(Some(PeerPathMode::ForceRelay))
+        ) {
+            return Err(Error::PeerNoConnectionError(peer_id));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn allows_direct_data(&self, peer_id: PeerId) -> bool {
         matches!(self.path_mode(peer_id).await, Ok(mode) if mode != Some(PeerPathMode::ForceRelay))
     }
@@ -605,7 +615,7 @@ mod tests {
             let mut server = PeerConn::new(peer_id, context.clone(), right, sessions.clone());
             let (left, right) = tokio::join!(
                 client.do_handshake_as_client(),
-                server.do_handshake_as_server_ext(|_, _| Ok(())),
+                server.do_handshake_as_server_ext(|_, _, _| async { Ok(()) }),
             );
             left.unwrap();
             right.unwrap();

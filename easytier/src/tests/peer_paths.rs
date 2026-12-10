@@ -27,6 +27,15 @@ struct Node {
 
 impl Node {
     async fn start(last_octet: u8, toml: &str, tcp_listener: bool) -> Self {
+        Self::start_with_tcp_punch(last_octet, toml, tcp_listener, false).await
+    }
+
+    async fn start_with_tcp_punch(
+        last_octet: u8,
+        toml: &str,
+        tcp_listener: bool,
+        tcp_punch: bool,
+    ) -> Self {
         let ip = Ipv4Addr::new(192, 0, 2, last_octet);
         let config = TomlConfigLoader::new_from_str(toml).unwrap();
         config.set_ipv4(Some(format!("{ip}/24").parse().unwrap()));
@@ -37,7 +46,7 @@ impl Node {
         });
         let mut flags = config.get_flags();
         flags.bind_device = false;
-        flags.disable_tcp_hole_punching = true;
+        flags.disable_tcp_hole_punching = !tcp_punch;
         flags.disable_udp_hole_punching = true;
         flags.disable_upnp = true;
         flags.enable_ipv6 = false;
@@ -174,10 +183,15 @@ async fn per_peer_p2p_outage_and_recovery(#[case] list: &str, #[case] allow_rela
 
 #[tokio::test]
 async fn per_peer_force_relay_rejects_reverse_connections() {
-    let mut a = Node::start(
+    use crate::proto::{
+        peer_rpc::{TcpHolePunchRpc, TcpHolePunchRpcClientFactory},
+        rpc_types::controller::BaseController,
+    };
+    let mut a = Node::start_with_tcp_punch(
         1,
         "force_relay_peers = ['192.0.2.2']\nforce_p2p_peers = ['192.0.2.3']\n[flags]\nlazy_p2p = true\np2p_only = true",
         false,
+        true,
     )
     .await;
     let mut b = Node::start(2, "[flags]\nneed_p2p = true", false).await;
@@ -188,7 +202,35 @@ async fn per_peer_force_relay_rejects_reverse_connections() {
     b.connect(&relay).await.unwrap();
     a.wait_route(&b, 2).await;
     b.wait_route(&a, 2).await;
-    assert!(b.connect(&a).await.is_err());
+    let (client, server) = create_ring_tunnel_pair();
+    let (dialed, accepted) = tokio::join!(
+        b.core.peer_manager().add_client_tunnel(client),
+        a.core.peer_manager().add_tunnel_as_server(server),
+    );
+    assert!(accepted.is_err());
+    assert!(
+        dialed.is_err(),
+        "the rejected peer saw a successful handshake"
+    );
+    let caller = b.core.peer_manager();
+    let rpc = caller
+        .get_peer_rpc_mgr()
+        .rpc_client()
+        .scoped_client::<TcpHolePunchRpcClientFactory<BaseController>>(
+            b.core.peer_id(),
+            a.core.peer_id(),
+            caller.network_name().to_owned(),
+        );
+    let error = rpc
+        .exchange_mapped_addr(Default::default(), Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("peer has no connection: {}", b.core.peer_id())),
+        "{error}"
+    );
     expect_path(&a, &mut b, &relay, true).await;
     expect_path(&b, &mut a, &relay, true).await;
     assert!(!a.core.connected_peers().await.contains(&b.core.peer_id()));

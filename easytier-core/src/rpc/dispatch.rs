@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::{
     foundation::time::timeout,
     proto::{
-        common::{RpcDescriptor, RpcRequest, TunnelInfo},
+        common::{RpcDescriptor, RpcRequest},
         rpc_types::{
             controller::{BaseController, Controller as _},
             error::Result,
@@ -19,14 +19,14 @@ pub(crate) async fn dispatch_request(
     registry: &ServiceRegistry,
     descriptor: RpcDescriptor,
     request: RpcRequest,
-    tunnel_info: Option<TunnelInfo>,
+    controller: BaseController,
 ) -> Result<Bytes> {
     dispatch_payload(
         registry,
         descriptor,
         Bytes::from(request.request),
         Some(Duration::from_millis(request.timeout_ms as u64)),
-        tunnel_info,
+        controller,
     )
     .await
 }
@@ -36,11 +36,9 @@ pub(crate) async fn dispatch_payload(
     descriptor: RpcDescriptor,
     raw_request: Bytes,
     timeout_duration: Option<Duration>,
-    tunnel_info: Option<TunnelInfo>,
+    mut controller: BaseController,
 ) -> Result<Bytes> {
-    let mut controller = BaseController::default();
     controller.set_raw_input(raw_request.clone());
-    controller.set_tunnel_info(tunnel_info);
     let call = registry.call_method(descriptor, controller.clone(), raw_request);
     let response = match timeout_duration {
         Some(duration) => timeout(duration, call).await??,

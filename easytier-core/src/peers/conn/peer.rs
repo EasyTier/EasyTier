@@ -448,7 +448,7 @@ mod tests {
         let mut server = PeerConn::new(2, context, right, sessions);
         let (left, right) = tokio::join!(
             client.do_handshake_as_client(),
-            server.do_handshake_as_server_ext(|_, _| Ok(())),
+            server.do_handshake_as_server_ext(|_, _, _| async { Ok(()) }),
         );
         left.unwrap();
         right.unwrap();

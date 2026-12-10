@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, Ipv6Addr},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use quanta::Instant;
 use crate::{
     config::{P2pPolicyFlags, PeerId, peers::PeerPathMode},
     foundation::task::ExternalTaskSignal,
-    peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
+    peers::{PeerConnectionOrigin, conn::peer_map::PeerMap, peer_manager::PeerManagerCore},
     proto::{
         common::NatType,
         core_peer::peer::Route,
@@ -17,7 +17,9 @@ use crate::{
             TcpHolePunchRpc, TcpHolePunchRpcClientFactory, UdpHolePunchRpc,
             UdpHolePunchRpcClientFactory,
         },
-        rpc_types::{controller::BaseController, handler::Handler},
+        rpc_types::{
+            controller::BaseController, descriptor::ServiceDescriptor, error, handler::Handler,
+        },
     },
     tunnel::Tunnel,
 };
@@ -193,6 +195,35 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
     }
 }
 
+#[derive(Clone)]
+struct HolePunchRequestHandler<H> {
+    service: H,
+    peers: Weak<PeerMap>,
+}
+
+#[async_trait]
+impl<H: Handler<Controller = BaseController>> Handler for HolePunchRequestHandler<H> {
+    type Descriptor = H::Descriptor;
+    type Controller = BaseController;
+
+    async fn call(
+        &self,
+        ctrl: BaseController,
+        method: <H::Descriptor as ServiceDescriptor>::Method,
+        input: bytes::Bytes,
+    ) -> error::Result<bytes::Bytes> {
+        if let Some(caller) = ctrl.from_peer {
+            self.peers
+                .upgrade()
+                .ok_or(error::Error::Shutdown)?
+                .check_direct_connection(caller)
+                .await
+                .map_err(anyhow::Error::from)?;
+        }
+        self.service.call(ctrl, method, input).await
+    }
+}
+
 #[async_trait]
 impl HolePunchRpcRegistry for PeerManagerCore {
     fn register_rpc_service<H>(&self, service: H)
@@ -202,7 +233,13 @@ impl HolePunchRpcRegistry for PeerManagerCore {
         PeerManagerCore::get_peer_rpc_mgr(self)
             .rpc_server()
             .registry()
-            .register(service, PeerManagerCore::network_name(self));
+            .register(
+                HolePunchRequestHandler {
+                    service,
+                    peers: Arc::downgrade(&self.get_peer_map()),
+                },
+                PeerManagerCore::network_name(self),
+            );
     }
 
     fn unregister_rpc_service<H>(&self, service: H)

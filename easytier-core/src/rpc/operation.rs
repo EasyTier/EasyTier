@@ -124,7 +124,7 @@ impl RpcOperationSession {
                         request
                             .timeout_ms
                             .map(std::time::Duration::from_millis),
-                        None,
+                        Default::default(),
                     )
                     .await
                 } => {
