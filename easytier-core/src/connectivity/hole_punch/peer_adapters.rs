@@ -30,11 +30,18 @@ use super::{
 };
 
 impl PeerManagerCore {
-    pub(crate) async fn p2p_candidate_routes(&self, allow_public_server: bool) -> Vec<Route> {
+    pub(crate) async fn p2p_candidate_routes(
+        &self,
+        allow_public_server: bool,
+        eligible: impl Fn(PeerId) -> bool,
+    ) -> Vec<Route> {
         let flags = self.p2p_policy_flags();
         let now = Instant::now();
         let mut candidates = Vec::new();
         for route in self.list_route_snapshots().await {
+            if route.peer_id == self.my_peer_id() || !eligible(route.peer_id) {
+                continue;
+            }
             let mode = route
                 .ipv4_addr
                 .and_then(|inet| inet.address)
@@ -68,7 +75,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let peer_map = self.get_peer_map();
-        self.p2p_candidate_routes(false)
+        self.p2p_candidate_routes(false, |id| !peer_map.has_peer(id))
             .await
             .into_iter()
             .filter_map(|route| {
@@ -83,7 +90,6 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
-                    has_direct_connection: peer_map.has_peer(route.peer_id),
                 })
             })
             .collect()
@@ -148,10 +154,6 @@ impl HolePunchTunnelSink for PeerManagerCore {
 
 #[async_trait]
 impl TcpHolePunchPeerSource for PeerManagerCore {
-    fn local_peer_id(&self) -> PeerId {
-        PeerManagerCore::my_peer_id(self)
-    }
-
     fn tcp_hole_punching_disabled(&self) -> bool {
         PeerManagerCore::tcp_hole_punching_disabled(self)
     }
@@ -162,7 +164,7 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
         let peer_map = self.get_peer_map();
-        self.p2p_candidate_routes(false)
+        self.p2p_candidate_routes(false, |id| !peer_map.has_peer(id))
             .await
             .into_iter()
             .map(|route| TcpPunchCandidate {
@@ -173,7 +175,6 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .map(|info| info.tcp_nat_type)
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
-                has_direct_connection: peer_map.has_peer(route.peer_id),
             })
             .collect()
     }

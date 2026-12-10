@@ -2352,17 +2352,7 @@ impl PeerMaintenanceTasks {
         let context = self.context.clone();
         tasks.lock().await.spawn(async move {
             loop {
-                if context.has_forced_peer_paths() {
-                    for peer_id in peer_map.list_peers() {
-                        if matches!(
-                            peer_map.path_mode(peer_id).await,
-                            Ok(Some(PeerPathMode::ForceRelay))
-                        ) {
-                            let _ = peer_map.close_peer(peer_id).await;
-                        }
-                    }
-                }
-                peer_map.clean_peer_without_conn().await;
+                peer_map.clean_peers(context.has_forced_peer_paths()).await;
                 crate::foundation::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
@@ -3110,7 +3100,7 @@ impl PeerPacketRouter {
         tracing::trace!("start_peer_recv");
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
             let (ret, ingress) = envelope.into_parts();
-            if self.context.has_forced_peer_paths()
+            if self.context.has_peer_path_modes()
                 && is_relay_data_zc_packet(&ret)
                 && let Some((neighbor, _)) = ingress.peer_connection()
                 && !self.foreign_client.has_next_hop(neighbor)
@@ -3691,9 +3681,18 @@ pub(crate) async fn send_msg_internal(
             let hop = selected_gateway(peers, foreign_network_client, dst_peer_id, mode)
                 .await
                 .ok_or(Error::PeerNoConnectionError(dst_peer_id))?;
+            let mut msg = msg;
             if hop == dst_peer_id {
-                tracing::trace!(target: "easytier_core::peers::path", dst_peer_id, ?mode, "sending business packet directly");
-                return peers.send_msg_directly(msg, dst_peer_id).await;
+                if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+                    let Some(unsent) = peer.try_send_msg(msg).await? else {
+                        tracing::trace!(target: "easytier_core::peers::path", dst_peer_id, ?mode, "sending business packet directly");
+                        return Ok(());
+                    };
+                    msg = unsent;
+                }
+                if mode == PeerPathMode::ForceP2p {
+                    return Err(Error::PeerNoConnectionError(dst_peer_id));
+                }
             }
             return relay_peer_map
                 .send_msg(msg, dst_peer_id, NextHopPolicy::Relay)

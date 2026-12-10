@@ -411,17 +411,21 @@ impl PeerMap {
     }
 
     pub async fn clean_peer_without_conn(&self) {
-        let mut to_remove = vec![];
+        self.clean_peers(false).await;
+    }
 
+    pub(crate) async fn clean_peers(&self, enforce_forced_paths: bool) {
         for peer_id in self.list_peers() {
             let conns = self.list_peer_conns(peer_id).await;
-            if conns.is_none() || conns.as_ref().unwrap().is_empty() {
-                to_remove.push(peer_id);
+            if conns.is_none_or(|conns| conns.is_empty())
+                || (enforce_forced_paths
+                    && matches!(
+                        self.path_mode(peer_id).await,
+                        Ok(Some(PeerPathMode::ForceRelay))
+                    ))
+            {
+                self.close_peer(peer_id).await.unwrap();
             }
-        }
-
-        for peer_id in to_remove {
-            self.close_peer(peer_id).await.unwrap();
         }
     }
 
@@ -636,7 +640,12 @@ mod tests {
                     protocol: 6,
                 }),
             ] {
-                for p2p_only in [true, false] {
+                for (p2p_only, mode) in [
+                    (true, None),
+                    (false, None),
+                    (true, Some(PeerPathMode::ForceP2p)),
+                    (false, Some(PeerPathMode::PreferP2p)),
+                ] {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
                     packet.flow_key = flow_key;
@@ -649,6 +658,7 @@ mod tests {
                         2,
                         crate::peers::context::PeerPacketPolicy {
                             p2p_only,
+                            mode,
                             ..Default::default()
                         },
                     )

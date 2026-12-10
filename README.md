@@ -160,19 +160,12 @@ prefer_relay_peers = ["192.0.2.14"]
 | `--prefer-p2p-peers` | Actively seek a direct connection and send through it when available. Relay during an outage. |
 | `--prefer-relay-peers` | Send through an available relay even when directly connected. Otherwise seek and use a direct connection. |
 
-Each option accepts comma-separated addresses. All lists default to empty, and an
-address may appear in only one list. An entry overrides this client's
-`lazy_p2p`, `disable_p2p` and `p2p_only` settings for that peer. Remote
-connection restrictions still apply. Other peers keep their normal behavior.
+Each option takes comma-separated addresses. Lists default to empty and cannot overlap.
+Listed peers override local `lazy_p2p`, `disable_p2p` and `p2p_only` decisions. This client can initiate a connection without changing the flags advertised to older peers. Remote restrictions still apply. Other peers keep their usual behavior.
 
-Preferences accept incoming data on either path and resume the preferred path
-when it returns. The routing table selects the relay, not the configuration.
-With `prefer_relay_peers`, the peer list can still show a direct tunnel.
-Set `RUST_LOG=easytier_core::peers::path=trace` to see the path used for individual packets.
-Discovery, route synchronization and hole-punch RPCs can use either path.
-An older peer can still send over a path this client refuses to deliver.
-When a strict list is configured, a newly seen peer can exchange control
-traffic while route synchronization identifies its virtual address.
+Preferences accept incoming data on either path and switch back when the preferred path returns. Routing selects the relay.
+Control traffic can use either path, including while route discovery identifies a new peer. Older peers can still send data the local policy rejects.
+A direct tunnel in the peer list does not mean traffic uses it. Set `RUST_LOG=easytier_core::peers::path=trace` to see the path of individual packets.
 
 #### Decentralized Networking
 

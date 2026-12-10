@@ -59,7 +59,6 @@ pub enum TcpHolePunchAdmission {
 pub struct TcpPunchCandidate {
     pub peer_id: PeerId,
     pub tcp_nat_type: NatType,
-    pub has_direct_connection: bool,
 }
 
 /// Narrow peer-graph view required by the TCP hole-punch engine.
@@ -67,8 +66,6 @@ pub struct TcpPunchCandidate {
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
 #[async_trait]
 pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
-    fn local_peer_id(&self) -> PeerId;
-
     fn tcp_hole_punching_disabled(&self) -> bool;
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;
@@ -734,20 +731,11 @@ where
         }
 
         self.blacklist.cleanup();
-        let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
             let peer_id = candidate.peer_id;
-            if peer_id == local_peer_id {
-                tracing::trace!(peer_id, "tcp hole punch task collect skip self");
-                continue;
-            }
             if self.blacklist.contains(peer_id) {
                 tracing::debug!(peer_id, "tcp hole punch task collect skip blacklisted");
-                continue;
-            }
-            if candidate.has_direct_connection {
-                tracing::trace!(peer_id, "tcp hole punch task collect skip already has peer");
                 continue;
             }
 
@@ -763,7 +751,6 @@ where
 
             tracing::info!(
                 peer_id,
-                local_peer_id,
                 ?local_nat_type,
                 ?peer_nat_type,
                 "tcp hole punch task collect add peer"

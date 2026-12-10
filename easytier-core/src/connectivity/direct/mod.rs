@@ -321,16 +321,13 @@ where
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
         let data = &self.0;
         data.peer_blacklist.cleanup();
-        let my_peer_id = data.peer_manager.my_peer_id();
         data.peer_manager
-            .p2p_candidate_routes(data.options.allow_public_server)
+            .p2p_candidate_routes(data.options.allow_public_server, |id| {
+                !data.peer_manager.has_directly_connected_conn(id)
+                    && !data.peer_blacklist.contains(&id)
+            })
             .await
             .into_iter()
-            .filter(|route| {
-                route.peer_id != my_peer_id
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
-                    && !data.peer_blacklist.contains(&route.peer_id)
-            })
             .map(|route| route.peer_id)
             .collect()
     }

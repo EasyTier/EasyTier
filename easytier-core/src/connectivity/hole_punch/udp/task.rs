@@ -9,7 +9,6 @@ use super::UdpNatType;
 pub struct UdpPunchCandidate {
     pub peer_id: PeerId,
     pub udp_nat_type: NatType,
-    pub has_direct_connection: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -38,7 +37,7 @@ where
         .into_iter()
         .filter_map(|candidate| {
             let peer_id = candidate.peer_id;
-            if is_blacklisted(peer_id) || candidate.has_direct_connection {
+            if is_blacklisted(peer_id) {
                 return None;
             }
 
@@ -69,7 +68,6 @@ mod tests {
         UdpPunchCandidate {
             peer_id,
             udp_nat_type,
-            has_direct_connection: false,
         }
     }
 
@@ -97,15 +95,12 @@ mod tests {
     }
 
     #[test]
-    fn skips_blacklisted_and_directly_connected_candidates() {
-        let mut direct = candidate(2, NatType::PortRestricted);
-        direct.has_direct_connection = true;
-
+    fn skips_blacklisted_candidates() {
         let tasks = collect_udp_punch_tasks(
             1,
             NatType::PortRestricted.into(),
             P2pPolicyFlags::default(),
-            vec![direct, candidate(3, NatType::PortRestricted)],
+            vec![candidate(3, NatType::PortRestricted)],
             |peer_id| peer_id == 3,
         );
 
