@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use crate::common::dns::{RuntimeDnsIoProvider, resolver_config};
 use crate::dns::zone_handler::{ArcZoneHandler, FallthroughZoneHandler};
-use easytier_core::config::dns::{NameServerAddr, ZoneConfig, ZoneConfigParsed};
 use crate::proto::core_config::{DnsResponseCode, DnsZoneConfigRaw};
 use anyhow::anyhow;
+use easytier_core::config::dns::{NameServerAddr, ZoneConfig, ZoneConfigParsed};
 use easytier_proto::utils::RepeatedMessageModel;
 use hickory_net::xfer::Protocol;
 use hickory_proto::rr::{LowerName, Name, RecordSet, RrKey};
@@ -74,7 +74,10 @@ impl Zone {
                     .map(|(k, v)| (k, Arc::new(v))),
             );
 
-            Arc::new(FallthroughZoneHandler::new(memory, self.fallthrough.clone())) as _
+            Arc::new(FallthroughZoneHandler::new(
+                memory,
+                self.fallthrough.clone(),
+            )) as _
         })
     }
 
@@ -91,7 +94,10 @@ impl Zone {
                 })
                 .ok()
                 .map(|handler| {
-                    Arc::new(FallthroughZoneHandler::new(handler, self.fallthrough.clone())) as _
+                    Arc::new(FallthroughZoneHandler::new(
+                        handler,
+                        self.fallthrough.clone(),
+                    )) as _
                 })
         })
     }
@@ -104,7 +110,7 @@ impl TryFrom<&DnsZoneConfigRaw> for Zone {
         let config = ZoneConfig::try_from(value.clone())?;
         let parsed: &ZoneConfigParsed = &config;
 
-        let (origin, records) = Parser::new(&parsed.to_string(), None, None)
+        let (origin, records) = Parser::new(parsed.to_string(), None, None)
             .parse()
             .map_err(|error| anyhow!("failed to parse zone data: {error}"))?;
 
@@ -149,8 +155,10 @@ pub type ZoneGroup = RepeatedMessageModel<Zone>;
 /// because the type lives in `easytier-proto`.
 pub(crate) trait ZoneGroupExt: Sized {
     fn into_groups(self) -> IndexMap<LowerName, Self>;
-    fn iter_zone_handlers(&self, provider: RuntimeDnsIoProvider)
-    -> impl Iterator<Item = ArcZoneHandler>;
+    fn iter_zone_handlers(
+        &self,
+        provider: RuntimeDnsIoProvider,
+    ) -> impl Iterator<Item = ArcZoneHandler>;
 }
 
 impl ZoneGroupExt for ZoneGroup {

@@ -11,11 +11,7 @@ use tokio::time::sleep;
 use tracing::instrument;
 
 use crate::common::global_ctx::ArcGlobalCtx;
-use easytier_core::config::dns::ZoneConfigGroup;
 use crate::dns::{DNS_PEER_REFRESH_ATTEMPTS, DNS_PEER_REFRESH_BACKOFF, DNS_PEER_TTI};
-use easytier_core::config::dns::{
-    DnsExportConfig, NameServerAddr, NameServerAddrGroup, ZoneConfig,
-};
 use crate::proto::common::RepeatedUrl;
 use crate::proto::core_config::DnsZoneConfigRaw;
 use crate::proto::dns::{
@@ -25,6 +21,10 @@ use crate::proto::dns::{
 use crate::proto::rpc_types;
 use crate::proto::rpc_types::controller::BaseController;
 use crate::utils::dirty::DirtyFlag;
+use easytier_core::config::dns::ZoneConfigGroup;
+use easytier_core::config::dns::{
+    DnsExportConfig, NameServerAddr, NameServerAddrGroup, ZoneConfig,
+};
 use easytier_proto::CollectionExt as _;
 use easytier_proto::utils::TransientDigest;
 

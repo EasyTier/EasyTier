@@ -9,13 +9,13 @@ use moka::future::Cache;
 use uuid::Uuid;
 
 use crate::common::dns::RuntimeDnsIoProvider;
-use crate::dns::zone::{Zone, ZoneGroup, ZoneGroupExt as _};
 use crate::dns::DNS_NODE_TTI;
-use easytier_core::config::dns::NameServerAddr;
+use crate::dns::zone::{Zone, ZoneGroup, ZoneGroupExt as _};
 use crate::proto::dns::{DnsNodeMgrRpc, DnsSnapshot, HeartbeatRequest, HeartbeatResponse};
 use crate::proto::rpc_types;
 use crate::proto::rpc_types::controller::BaseController;
 use crate::utils::dirty::DirtyFlag;
+use easytier_core::config::dns::NameServerAddr;
 use easytier_proto::CollectionExt as _;
 use easytier_proto::utils::TransientDigest;
 
@@ -33,7 +33,11 @@ impl TryFrom<&DnsSnapshot> for DnsNodeInfo {
     fn try_from(value: &DnsSnapshot) -> Result<Self, Self::Error> {
         Ok(Self {
             digest: value.digest(),
-            zones: value.zones.iter().flat_map(|zones| &zones.items).try_convert()?,
+            zones: value
+                .zones
+                .iter()
+                .flat_map(|zones| &zones.items)
+                .try_convert()?,
             addresses: value
                 .addresses
                 .iter()

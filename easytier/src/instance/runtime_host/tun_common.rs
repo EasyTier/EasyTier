@@ -1,6 +1,6 @@
+use std::sync::{Arc, OnceLock};
 #[cfg(feature = "magic-dns")]
 use std::{collections::BTreeSet, net::IpAddr};
-use std::sync::{Arc, OnceLock};
 
 #[cfg(not(mobile))]
 use easytier_core::instance::CorePacketPlane;
@@ -152,16 +152,10 @@ impl TunNicState {
                     tracing::error!(?ip, ?error, "failed to reapply DNS address to TUN device");
                 }
             }
-            self.nic_ctx
-                .lock()
-                .await
-                .replace(NicCtxContainer::new(nic));
+            self.nic_ctx.lock().await.replace(NicCtxContainer::new(nic));
         }
         #[cfg(not(feature = "magic-dns"))]
-        self.nic_ctx
-            .lock()
-            .await
-            .replace(NicCtxContainer::new(nic));
+        self.nic_ctx.lock().await.replace(NicCtxContainer::new(nic));
         #[cfg(feature = "magic-dns")]
         self.tun_ready.notify_waiters();
     }

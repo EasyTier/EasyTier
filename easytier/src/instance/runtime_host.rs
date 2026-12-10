@@ -287,7 +287,9 @@ impl NativeInstanceRuntimeHost {
             self.global_ctx.set_flags(config.peer.flags.clone());
         }
         if patch.dns.is_some() {
-            self.global_ctx.config.set_dns(Some(config.peer.dns.clone()));
+            self.global_ctx
+                .config
+                .set_dns(Some(config.peer.dns.clone()));
         }
     }
 

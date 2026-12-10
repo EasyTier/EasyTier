@@ -2,7 +2,7 @@ use super::{ASYNC_RUNTIME, INSTANCE_MANAGER};
 use easytier::common::config::ConfigLoader;
 use easytier_core::config::dns::{DnsConfig, parse_name};
 use easytier_core::config::toml::DEFAULT_ET_DNS_ZONE;
-use hickory_proto::rr::rdata::{A, SOA};
+use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_proto::serialize::txt::Parser;
 use once_cell::sync::Lazy;
@@ -27,17 +27,8 @@ pub struct LocalDnsState {
     pub hit_count: u64,
 }
 
-#[derive(Clone, Debug)]
-struct ZoneData {
-    origin: LowerName,
-    records: BTreeMap<RrKey, RecordSet>,
-    owner_names: BTreeSet<LowerName>,
-    soa: Record,
-}
-
 #[derive(Clone, Debug, Default)]
 struct DnsCatalog {
-    zones: BTreeMap<LowerName, ZoneData>,
     zone_strings: Vec<String>,
     record_count: usize,
 }
@@ -121,22 +112,13 @@ pub fn local_dns_state() -> LocalDnsState {
         .ok()
         .is_some_and(|g| !g.is_empty());
     LocalDnsState {
-        running: has_registrations && !catalog.zones.is_empty(),
+        running: has_registrations && !catalog.zone_strings.is_empty(),
         server_ip: MAGIC_DNS_FAKE_IP.to_string(),
         zones: catalog.zone_strings.clone(),
         record_count: catalog.record_count,
         query_count: QUERY_COUNT.load(Ordering::Relaxed),
         hit_count: HIT_COUNT.load(Ordering::Relaxed),
     }
-}
-
-fn default_soa_record(origin: &LowerName) -> Record {
-    let origin_name = Name::from(origin);
-    let mname = Name::from_str(&format!("ns.{origin}")).unwrap_or_else(|_| origin_name.clone());
-    let rname =
-        Name::from_str(&format!("hostmaster.{origin}")).unwrap_or_else(|_| origin_name.clone());
-    let soa = SOA::new(mname, rname, 2023101001, 7200, 3600, 1209600, 60);
-    Record::from_rdata(origin_name, 60, RData::SOA(soa))
 }
 
 fn sanitize_hostname_label(raw: &str) -> Option<String> {
@@ -233,8 +215,8 @@ fn build_catalog_from_contributions(contributions: Vec<ZoneContribution>) -> Dns
         }
     }
 
-    let mut zones: BTreeMap<LowerName, ZoneData> = BTreeMap::new();
     let mut total_records = 0usize;
+    let mut zone_strings = Vec::new();
 
     for origin in origins {
         let mut records: BTreeMap<RrKey, RecordSet> =
@@ -260,47 +242,18 @@ fn build_catalog_from_contributions(contributions: Vec<ZoneContribution>) -> Dns
             }
         }
 
-        // Ensure SOA exists for authoritative NXDOMAIN / NODATA responses.
-        let soa_key = RrKey::new(origin.clone(), RecordType::SOA);
-        let soa = if let Some(existing_soa) = records
-            .get(&soa_key)
-            .and_then(|set| set.records_without_rrsigs().next())
-            .cloned()
-        {
-            existing_soa
-        } else {
-            let synthesized = default_soa_record(&origin);
-            let mut set = RecordSet::new(Name::from(&origin), RecordType::SOA, 0);
-            set.insert(synthesized.clone(), 0);
-            records.insert(soa_key, set);
-            synthesized
-        };
+        total_records += records
+            .values()
+            .map(|set| set.records_without_rrsigs().count())
+            .sum::<usize>();
 
-        let mut owner_names = BTreeSet::new();
-        for (key, set) in &records {
-            owner_names.insert(key.name.clone());
-            total_records += set.records_without_rrsigs().count();
+        let zone = origin.to_string().trim_end_matches('.').to_string();
+        if !zone.is_empty() {
+            zone_strings.push(zone);
         }
-
-        zones.insert(
-            origin.clone(),
-            ZoneData {
-                origin,
-                records,
-                owner_names,
-                soa,
-            },
-        );
     }
 
-    let zone_strings = zones
-        .keys()
-        .map(|origin| origin.to_string().trim_end_matches('.').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
     DnsCatalog {
-        zones,
         zone_strings,
         record_count: total_records,
     }
@@ -353,7 +306,7 @@ pub async fn refresh_all_async() -> bool {
             && let Ok(domain) = dns_domain(&cfg).or_else(|_| parse_name("et.net", false))
         {
             if let Some(instance) = INSTANCE_MANAGER.instance(id) {
-                for route in instance.list_routes().await {
+                for route in instance.route_snapshots().await {
                     if route.hostname.trim().is_empty() {
                         continue;
                     }
@@ -378,7 +331,7 @@ pub async fn refresh_all_async() -> bool {
         .ok()
         .map(|guard| {
             guard
-                .keys()
+                .iter()
                 .filter(|id| !active_dns_id_set.contains(id))
                 .copied()
                 .collect()
@@ -398,7 +351,7 @@ pub async fn refresh_all_async() -> bool {
         *guard = new_catalog.clone();
     }
 
-    if new_catalog.zones.is_empty() {
+    if new_catalog.zone_strings.is_empty() {
         clear_all_packet_dns();
     } else {
         for id in active_dns_instances {

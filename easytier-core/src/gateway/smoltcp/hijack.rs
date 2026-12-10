@@ -17,6 +17,9 @@ use super::tokio_smoltcp::{
     self, BufferSize, Net, NetConfig, channel_device::ChannelDevice, smoltcp as smol,
 };
 
+type IngressSender = mpsc::Sender<io::Result<Vec<u8>>>;
+type EgressReceiver = mpsc::Receiver<Vec<u8>>;
+
 fn extract_dst_ip(payload: &[u8]) -> Option<IpAddr> {
     match payload.first()? >> 4 {
         4 => smol::wire::Ipv4Packet::new_checked(payload)
@@ -67,14 +70,7 @@ pub struct HijackStack {
 impl HijackStack {
     /// Builds the stack and the channel that bridges it to a device. The
     /// ingress sender feeds the stack; the egress receiver yields its packets.
-    pub fn new_channel(
-        ips: &HashSet<IpAddr>,
-        mtu: usize,
-    ) -> (
-        Self,
-        mpsc::Sender<io::Result<Vec<u8>>>,
-        mpsc::Receiver<Vec<u8>>,
-    ) {
+    pub fn new_channel(ips: &HashSet<IpAddr>, mtu: usize) -> (Self, IngressSender, EgressReceiver) {
         let mut caps = smol::phy::DeviceCapabilities::default();
         caps.medium = smol::phy::Medium::Ip;
         caps.max_transmission_unit = mtu.max(1280);
