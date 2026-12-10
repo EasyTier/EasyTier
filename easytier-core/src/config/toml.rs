@@ -1,12 +1,13 @@
 //! Complete EasyTier TOML configuration model.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use super::{DhcpConfig, normalize_secure_mode_config};
+use super::{DhcpConfig, normalize_secure_mode_config, peers::PeerPathMode};
 pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig};
 use anyhow::Context;
 #[cfg(feature = "rich-config-errors")]
@@ -410,6 +411,40 @@ impl std::fmt::Debug for ManagedCredentialConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PeerPathConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub force_p2p_peers: Vec<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub force_relay_peers: Vec<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefer_p2p_peers: Vec<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefer_relay_peers: Vec<Ipv4Addr>,
+}
+
+impl PeerPathConfig {
+    pub(crate) fn modes(&self) -> anyhow::Result<BTreeMap<Ipv4Addr, PeerPathMode>> {
+        let mut modes = BTreeMap::new();
+        for (peers, mode) in [
+            (&self.force_p2p_peers, PeerPathMode::ForceP2p),
+            (&self.force_relay_peers, PeerPathMode::ForceRelay),
+            (&self.prefer_p2p_peers, PeerPathMode::PreferP2p),
+            (&self.prefer_relay_peers, PeerPathMode::PreferRelay),
+        ] {
+            for &ip in peers {
+                if let Some(previous) = modes.insert(ip, mode)
+                    && previous != mode
+                {
+                    anyhow::bail!("peer {ip} is in both the {previous:?} and {mode:?} lists");
+                }
+            }
+        }
+        Ok(modes)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -429,6 +464,8 @@ struct Config {
     listeners: Option<Vec<url::Url>>,
     mapped_listeners: Option<Vec<url::Url>>,
     exit_nodes: Option<Vec<IpAddr>>,
+    #[serde(flatten)]
+    peer_paths: PeerPathConfig,
 
     peer: Option<Vec<PeerConfig>>,
     proxy_network: Option<Vec<ProxyNetworkConfig>>,
@@ -511,6 +548,16 @@ impl Default for TomlConfig {
 }
 
 impl TomlConfig {
+    pub fn get_peer_paths(&self) -> PeerPathConfig {
+        self.config.lock().unwrap().peer_paths.clone()
+    }
+
+    pub fn set_peer_paths(&self, paths: PeerPathConfig) -> anyhow::Result<()> {
+        paths.modes()?;
+        self.config.lock().unwrap().peer_paths = paths;
+        Ok(())
+    }
+
     fn normalize_config_source(config: &mut Config) {
         if matches!(
             config.source.as_ref().map(|source| source.source),
@@ -597,6 +644,7 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+        config.peer_paths.modes()?;
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
@@ -1110,6 +1158,28 @@ pub type TomlConfigLoader = TomlConfig;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_path_lists_reject_overlapping_modes() {
+        let lists = [
+            "force_p2p_peers",
+            "force_relay_peers",
+            "prefer_p2p_peers",
+            "prefer_relay_peers",
+        ];
+        assert_eq!(
+            TomlConfig::default().get_peer_paths(),
+            PeerPathConfig::default()
+        );
+        for (i, first) in lists.iter().enumerate() {
+            for second in &lists[i + 1..] {
+                let config = format!("{first} = ['192.0.2.1']\n{second} = ['192.0.2.1']");
+                let err = TomlConfig::new_from_str(&config).unwrap_err();
+                assert!(err.to_string().contains("peer 192.0.2.1 is in both"));
+            }
+        }
+        assert!(TomlConfig::new_from_str("force_p2p_peers = ['not-an-ip']").is_err());
+    }
 
     #[test]
     fn dhcp_accepts_booleans_and_ipv4_subnets() {

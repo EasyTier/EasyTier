@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{EdgeFiltered, EdgeRef, IntoNodeReferences, Reversed},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -33,7 +33,7 @@ use tokio::{
 
 use crate::{
     config::PeerId,
-    config::peers::PeerGroupIdentity,
+    config::peers::{PeerGroupIdentity, PeerPathMode},
     foundation::small_map_shard_amount,
     peers::{
         PeerPacketFilter,
@@ -219,6 +219,7 @@ type NextHopMap = DashMap<PeerId, OspfNextHopInfo>;
 pub struct OspfRouteTable {
     peer_infos: DashMap<PeerId, RoutePeerInfo>,
     next_hop_map: NextHopMap,
+    relay_next_hops: RwLock<(Version, HashMap<PeerId, PeerId>)>,
     suppressed_peer_ids: DashMap<PeerId, ()>,
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
@@ -232,6 +233,7 @@ impl OspfRouteTable {
         OspfRouteTable {
             peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
+            relay_next_hops: RwLock::default(),
             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -261,6 +263,10 @@ impl OspfRouteTable {
 
     pub fn peer_reachable(&self, peer_id: PeerId) -> bool {
         self.get_next_hop(peer_id).is_some()
+    }
+
+    fn relay_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+        self.relay_next_hops.read().1.get(&peer_id).copied()
     }
 
     pub fn topology_peer_reachable(&self, peer_id: PeerId) -> bool {
@@ -464,12 +470,62 @@ impl OspfRouteTable {
         self.next_hop_map_version.set_if_larger(version);
     }
 
+    fn relay_next_hops(
+        graph: &PeerGraph,
+        local: NodeIndex,
+        destinations: impl Iterator<Item = NodeIndex>,
+        allow_first_hop: impl Fn(NodeIndex) -> bool,
+    ) -> HashMap<PeerId, PeerId> {
+        let mut destinations = destinations.peekable();
+        if local == NodeIndex::end() || destinations.peek().is_none() {
+            return HashMap::new();
+        }
+
+        // Old peers can observe different latencies. Only hop counts prove that
+        // their next hop cannot return traffic here (the RFC 5286 loop-free criterion).
+        let relay_graph = EdgeFiltered::from_fn(graph, |e| {
+            e.source() == local || *e.weight() < AVOID_RELAY_COST
+        });
+        let distances_to = |node| dijkstra(Reversed(&relay_graph), node, None, |_| 1usize);
+        let to_local = distances_to(local);
+        let neighbors: Vec<_> = graph
+            .edges(local)
+            .filter(|edge| edge.target() != local && allow_first_hop(edge.target()))
+            .collect();
+
+        destinations
+            .filter_map(|dst| {
+                let to_dst = distances_to(dst);
+                let local_distance = *to_dst.get(&local)?;
+                let (_, _, gateway) = neighbors
+                    .iter()
+                    .filter_map(|edge| {
+                        let neighbor = edge.target();
+                        if neighbor == dst {
+                            return None;
+                        }
+                        let distance = *to_dst.get(&neighbor)?;
+                        if to_local
+                            .get(&neighbor)
+                            .is_some_and(|back| distance >= back + local_distance)
+                        {
+                            return None;
+                        }
+                        Some((distance, edge.weight(), graph[neighbor]))
+                    })
+                    .min()?;
+                Some((graph[dst], gateway))
+            })
+            .collect()
+    }
+
     pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
         &self,
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
         policy: NextHopPolicy,
         cost_calc: &T,
+        peer_mode: Option<&dyn Fn(Ipv4Addr) -> Option<PeerPathMode>>,
     ) {
         let version = snapshot.version;
         self.sync_suppressed_peer_ids(snapshot);
@@ -485,6 +541,34 @@ impl OspfRouteTable {
         // build next hop map
         let (graph, start_node) =
             Self::build_peer_graph_from_snapshot(my_peer_id, snapshot, &lookup, cost_calc);
+
+        if let Some(peer_mode) = peer_mode {
+            let mode = |node: NodeIndex| {
+                lookup
+                    .peer_info(graph[node])
+                    .and_then(|peer| peer.ipv4_addr)
+                    .and_then(|ip| peer_mode(ip.into()))
+            };
+            let destinations = graph.node_indices().filter(|&node| {
+                node != start_node
+                    && !snapshot.suppressed_peer_ids.contains(&graph[node])
+                    && matches!(
+                        mode(node),
+                        Some(
+                            PeerPathMode::PreferRelay
+                                | PeerPathMode::ForceRelay
+                                | PeerPathMode::PreferP2p
+                        )
+                    )
+            });
+            let routes = Self::relay_next_hops(&graph, start_node, destinations, |hop| {
+                mode(hop) != Some(PeerPathMode::ForceRelay)
+            });
+            let mut cached = self.relay_next_hops.write();
+            if version >= cached.0 {
+                *cached = (version, routes);
+            }
+        }
 
         if graph.node_count() == 0 {
             tracing::warn!("no peer in graph, cannot build next hop map");
@@ -2826,12 +2910,14 @@ impl PeerRouteServiceImpl {
 
         let calc_locked = self.cost_calculator.read().unwrap();
         let route_snapshot = self.local_route_snapshot();
+        let peer_mode = |ip| self.context.peer_path_mode(ip);
 
         self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastHop,
             calc_locked.as_ref().unwrap(),
+            self.context.has_peer_path_modes().then_some(&peer_mode),
         );
 
         self.route_table_with_cost.build_from_snapshot(
@@ -2839,6 +2925,7 @@ impl PeerRouteServiceImpl {
             &route_snapshot,
             NextHopPolicy::LeastCost,
             calc_locked.as_ref().unwrap(),
+            None,
         );
 
         drop(calc_locked);
@@ -4631,6 +4718,9 @@ impl Route for PeerRoute {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Option<PeerId> {
+        if matches!(policy, NextHopPolicy::Relay) {
+            return self.service_impl.route_table.relay_next_hop(dst_peer_id);
+        }
         let route_table = if matches!(policy, NextHopPolicy::LeastCost) {
             &self.service_impl.route_table_with_cost
         } else {
@@ -6514,7 +6604,7 @@ mod tests {
 
         for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
             let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator);
+            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator, None);
 
             assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
             assert_eq!(table.get_next_hop(4).unwrap().next_hop_peer_id, 3);
@@ -6522,6 +6612,79 @@ mod tests {
             let forced = table.get_next_hop(5).unwrap();
             assert_eq!((forced.next_hop_peer_id, forced.path_latency), (2, 2));
         }
+    }
+
+    #[test]
+    fn relay_path_tracks_topology_without_changing_the_normal_next_hop() {
+        struct LinkCosts;
+        impl RouteCostCalculatorInterface for LinkCosts {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                match (src, dst) {
+                    (2, 1) => 100,
+                    (1, 2) => 10,
+                    _ => 1,
+                }
+            }
+        }
+        let ip = Ipv4Addr::new(192, 0, 2, 9);
+        let relay_only_ip = Ipv4Addr::new(192, 0, 2, 10);
+        let mut target = peer(4);
+        target.info.ipv4_addr = Some(ip.into());
+        let mut relay_only = peer(5);
+        relay_only.info.ipv4_addr = Some(relay_only_ip.into());
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3), target, relay_only],
+            conn_map: vec![
+                connected(1, [2, 4, 5]),
+                connected(2, [1, 3]),
+                connected(3, [4]),
+                connected(5, [4]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        let update = |snapshot: &OspfRouteSnapshot| {
+            table.build_from_snapshot(
+                1,
+                snapshot,
+                NextHopPolicy::LeastHop,
+                &LinkCosts,
+                Some(&|addr| {
+                    if addr == ip {
+                        Some(PeerPathMode::PreferRelay)
+                    } else {
+                        (addr == relay_only_ip).then_some(PeerPathMode::ForceRelay)
+                    }
+                }),
+            );
+        };
+        update(&snapshot);
+        // Hop counts from 2 tie despite our unequal latency observations.
+        // The shorter path through 5 cannot use a direct first hop to a relay-only peer.
+        assert_eq!(table.relay_next_hop(4), None);
+        snapshot.conn_map[1] = connected(2, [1, 4]);
+        snapshot.version += 1;
+        update(&snapshot);
+        assert_eq!(table.get_next_hop(4).unwrap().next_hop_peer_id, 4);
+        assert_eq!(table.relay_next_hop(4), Some(2));
+        assert_eq!(table.relay_next_hop(2), None);
+
+        snapshot.peer_infos[1]
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .avoid_relay_data = true;
+        snapshot.version += 1;
+        update(&snapshot);
+        assert_eq!(table.relay_next_hop(4), None);
+
+        snapshot.peer_infos[1].info.feature_flag = None;
+        snapshot.conn_map[0] = connected(1, [2]);
+        snapshot.conn_map[1] = connected(2, [1, 3]);
+        snapshot.version += 1;
+        update(&snapshot);
+        assert_eq!(table.relay_next_hop(4), Some(2));
     }
 
     #[test]
@@ -6545,6 +6708,7 @@ mod tests {
             &snapshot,
             NextHopPolicy::LeastHop,
             &DefaultRouteCostCalculator,
+            None,
         );
 
         let next_hop = table.get_next_hop(3).unwrap();

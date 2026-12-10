@@ -90,16 +90,38 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
 
     async fn send_msg_to_next_hop(
         &self,
-        msg: ZCPacket,
+        mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
+        let explicit_relay = matches!(policy, NextHopPolicy::Relay);
+        if explicit_relay {
+            msg.for_each_packet_mut(|packet| {
+                packet
+                    .mut_peer_manager_header()
+                    .unwrap()
+                    .set_latency_first(false);
+            });
+        }
         let Some(next_hop) = self.peer_map.get_gateway_peer_id(dst_peer_id, policy).await else {
             return Err(Error::RouteError(Some(format!(
                 "next hop not found in route for peer {dst_peer_id:?}"
             ))));
         };
+        if explicit_relay {
+            tracing::trace!(
+                target: "easytier_core::peers::path",
+                dst_peer_id,
+                next_hop,
+                "sending business packet via selected relay"
+            );
+        }
         if self.peer_map.has_peer(next_hop) {
+            if super::peer_manager::is_relay_data_zc_packet(&msg)
+                && !self.peer_map.allows_direct_data(next_hop).await
+            {
+                return Err(Error::PeerNoConnectionError(next_hop));
+            }
             self.peer_map.send_msg_directly(msg, next_hop).await
         } else if let Some(foreign_network_client) = &self.foreign_network_client {
             foreign_network_client.send_msg(msg, next_hop).await
@@ -244,7 +266,11 @@ impl RelayPeerMap {
         self.states.entry(dst_peer_id).or_default().last_active_at = now;
 
         if self.is_secure_mode_enabled() {
-            match self.ensure_session(dst_peer_id, policy.clone()).await {
+            let handshake_policy = match &policy {
+                NextHopPolicy::Relay => NextHopPolicy::LeastHop,
+                policy => policy.clone(),
+            };
+            match self.ensure_session(dst_peer_id, handshake_policy).await {
                 Ok(session) => {
                     // Allocate sequence numbers only when each fragment reaches
                     // the connection writer, including after pending flush.

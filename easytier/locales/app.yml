@@ -153,6 +153,18 @@ core_clap:
   exit_nodes:
     en: "exit nodes to forward all traffic to, a virtual ipv4 address, priority is determined by the order of the list"
     zh-CN: "转发所有流量的出口节点，虚拟IPv4地址，优先级由列表顺序决定"
+  force_p2p_peers:
+    en: "Only use direct connections for data exchanged with these virtual IPv4 addresses"
+    zh-CN: "仅通过直连与这些虚拟 IPv4 地址交换业务数据"
+  force_relay_peers:
+    en: "Only use relays for data exchanged with these virtual IPv4 addresses"
+    zh-CN: "仅通过中继与这些虚拟 IPv4 地址交换业务数据"
+  prefer_p2p_peers:
+    en: "Prefer sending data directly to these virtual IPv4 addresses, falling back to a relay"
+    zh-CN: "优先通过直连向这些虚拟 IPv4 地址发送业务数据，无法直连时使用中继"
+  prefer_relay_peers:
+    en: "Prefer sending data through a relay to these virtual IPv4 addresses, falling back to a direct connection"
+    zh-CN: "优先通过中继向这些虚拟 IPv4 地址发送业务数据，中继不可用时使用直连"
   enable_exit_node:
     en: "allow this node to be an exit node"
     zh-CN: "允许此节点成为出口节点"

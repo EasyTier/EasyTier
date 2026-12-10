@@ -7,11 +7,12 @@ use async_trait::async_trait;
 use quanta::Instant;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pPolicyFlags, PeerId, peers::PeerPathMode},
     foundation::task::ExternalTaskSignal,
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::{
         common::NatType,
+        core_peer::peer::Route,
         peer_rpc::{
             TcpHolePunchRpc, TcpHolePunchRpcClientFactory, UdpHolePunchRpc,
             UdpHolePunchRpcClientFactory,
@@ -23,9 +24,37 @@ use crate::{
 
 use super::{
     HolePunchRpcRegistry, HolePunchTunnelSink,
+    policy::should_schedule_p2p,
     tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
     udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
 };
+
+impl PeerManagerCore {
+    pub(crate) async fn p2p_candidate_routes(&self, allow_public_server: bool) -> Vec<Route> {
+        let flags = self.p2p_policy_flags();
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        for route in self.list_route_snapshots().await {
+            let mode = route
+                .ipv4_addr
+                .and_then(|inet| inet.address)
+                .and_then(|ip| self.peer_path_mode(ip.into()));
+            let has_relay =
+                mode == Some(PeerPathMode::PreferRelay) && self.has_relay_path(route.peer_id).await;
+            if should_schedule_p2p(
+                route.feature_flag.as_ref(),
+                allow_public_server,
+                flags,
+                mode,
+                has_relay,
+                || self.has_recent_traffic(route.peer_id, now),
+            ) {
+                candidates.push(route);
+            }
+        }
+        candidates
+    }
+}
 
 #[async_trait]
 impl UdpHolePunchPeerSource for PeerManagerCore {
@@ -38,9 +67,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     }
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
-        let now = Instant::now();
         let peer_map = self.get_peer_map();
-        self.list_route_snapshots()
+        self.p2p_candidate_routes(false)
             .await
             .into_iter()
             .filter_map(|route| {
@@ -55,9 +83,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
-                    feature_flag: route.feature_flag,
                     has_direct_connection: peer_map.has_peer(route.peer_id),
-                    has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
             .collect()
@@ -126,10 +152,6 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::my_peer_id(self)
     }
 
-    fn p2p_policy_flags(&self) -> P2pPolicyFlags {
-        PeerManagerCore::p2p_policy_flags(self)
-    }
-
     fn tcp_hole_punching_disabled(&self) -> bool {
         PeerManagerCore::tcp_hole_punching_disabled(self)
     }
@@ -139,9 +161,8 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
     }
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
-        let now = Instant::now();
         let peer_map = self.get_peer_map();
-        self.list_route_snapshots()
+        self.p2p_candidate_routes(false)
             .await
             .into_iter()
             .map(|route| TcpPunchCandidate {
@@ -152,9 +173,7 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .map(|info| info.tcp_nat_type)
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
-                feature_flag: route.feature_flag,
                 has_direct_connection: peer_map.has_peer(route.peer_id),
-                has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()
     }

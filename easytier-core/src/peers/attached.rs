@@ -428,6 +428,7 @@ fn build_peer_snapshot(
     snapshot.flags.relay_all_peer_rpc = false;
     snapshot.flags.disable_relay_data = true;
     snapshot.flags.p2p_only = false;
+    snapshot.peer_path_modes.clear();
     snapshot.pinned_peers.clear();
     snapshot.avoid_relay_data_preference = true;
     snapshot.peer_group_memberships.clear();

@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
-use quanta::Instant;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -15,7 +14,6 @@ use url::{Host, Url};
 
 use crate::{
     config::PeerId,
-    connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
@@ -324,29 +322,12 @@ where
         let data = &self.0;
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
-        let policy = data.peer_manager.p2p_policy_flags();
-        let now = Instant::now();
         data.peer_manager
-            .get_route()
-            .list_routes()
+            .p2p_candidate_routes(data.options.allow_public_server)
             .await
             .into_iter()
             .filter(|route| {
-                let static_allowed = should_background_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.lazy_p2p,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                );
-                let dynamic_allowed = should_try_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
                     && !data.peer_manager.has_directly_connected_conn(route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
