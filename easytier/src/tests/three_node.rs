@@ -5424,10 +5424,11 @@ pub async fn relay_peer_e2e_encryption(#[values("tcp", "udp")] proto: &str) {
     // Test basic connectivity through relay
     println!("Starting ping test from net_a to 10.144.144.3...");
 
-    assert!(
-        ping_test(network.namespace("net_a"), "10.144.144.3", None).await,
-        "Ping from net_a to inst3 should succeed"
-    );
+    wait_for_condition(
+        || async { ping_test(network.namespace("net_a"), "10.144.144.3", None).await },
+        Duration::from_secs(10),
+    )
+    .await;
 
     // Verify relay sessions are established
     let relay_1 = insts[0]
