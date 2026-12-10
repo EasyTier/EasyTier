@@ -304,6 +304,7 @@ pub(crate) fn runtime_one_shot_manual_connector(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "kcp")]
     use std::sync::Arc;
 
     #[cfg(feature = "kcp")]
@@ -311,25 +312,17 @@ mod tests {
         WrappedTransportConnect, WrappedTransportEngine,
     };
     use easytier_core::listener::plan::ListenerRuntimeConfig;
-    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
     #[cfg(feature = "kcp")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(feature = "kcp")]
-    use crate::gateway::kcp_proxy::KcpProxyService;
     use crate::{
         common::{config::NetworkIdentity, global_ctx::tests::get_mock_global_ctx_with_network},
-        instance::config::test_core_instance_config,
+        instance::test_instance::{ipv4_udp_test_packet, packet_test_instance},
     };
+    #[cfg(feature = "kcp")]
+    use crate::{gateway::kcp_proxy::KcpProxyService, instance::config::test_core_instance_config};
 
     use super::*;
-
-    fn create_host_packet_channel() -> (
-        tokio::sync::mpsc::Sender<Vec<u8>>,
-        tokio::sync::mpsc::Receiver<Vec<u8>>,
-    ) {
-        tokio::sync::mpsc::channel(16)
-    }
 
     #[cfg(feature = "kcp")]
     fn build_native_kcp_test_instance(
@@ -398,8 +391,8 @@ mod tests {
             flags_b.disable_upnp = true;
             global_b.set_flags(flags_b);
 
-            let (packet_sink_a, _packet_receiver_a) = create_host_packet_channel();
-            let (packet_sink_b, _packet_receiver_b) = create_host_packet_channel();
+            let (packet_sink_a, _packet_receiver_a) = tokio::sync::mpsc::channel(16);
+            let (packet_sink_b, _packet_receiver_b) = tokio::sync::mpsc::channel(16);
             let (instance_a, kcp_a) = build_native_kcp_test_instance(
                 global_a.clone(),
                 packet_sink_a,
@@ -478,49 +471,22 @@ mod tests {
         )));
         global_a.set_ipv4(Some("10.250.0.1/24".parse().unwrap()));
         global_b.set_ipv4(Some("10.250.0.2/24".parse().unwrap()));
-        let (packet_sink_a, _packet_receiver_a) = create_host_packet_channel();
-        let (packet_sink_b, mut packet_receiver_b) = create_host_packet_channel();
-        let mut config_a = test_core_instance_config(&global_a);
-        config_a.connectivity.initial_peers.clear();
-        config_a.connectivity.listeners = Some(ListenerRuntimeConfig::new(
-            vec!["tcp://127.0.0.1:0".parse().unwrap()],
-            false,
-            config_a.connectivity.direct.tcp_bind.context.clone(),
-        ));
-        config_a.connectivity.runtime = Default::default();
-        config_a.connectivity.stun.udp_servers.clear();
-        config_a.connectivity.stun.tcp_servers.clear();
-        config_a.connectivity.stun.udp_v6_servers.clear();
-        config_a.connectivity.manual = Default::default();
-        config_a.connectivity.direct.testing = true;
-        let instance_a = NativeCoreInstance::new(
-            config_a,
-            runtime_core_host_adapters(
-                global_a.clone(),
-                CoreProcessRuntime::new(),
-                Arc::new(packet_sink_a),
-            ),
-        )
-        .unwrap();
-
-        let mut config_b = test_core_instance_config(&global_b);
-        config_b.connectivity.initial_peers.clear();
-        config_b.connectivity.listeners = None;
-        config_b.connectivity.runtime = Default::default();
-        config_b.connectivity.stun.udp_servers.clear();
-        config_b.connectivity.stun.tcp_servers.clear();
-        config_b.connectivity.stun.udp_v6_servers.clear();
-        config_b.connectivity.manual = Default::default();
-        config_b.connectivity.direct.testing = true;
-        let instance_b = NativeCoreInstance::new(
-            config_b,
-            runtime_core_host_adapters(
-                global_b.clone(),
-                CoreProcessRuntime::new(),
-                Arc::new(packet_sink_b),
-            ),
-        )
-        .unwrap();
+        let build_instance = |ctx, listen: bool| {
+            packet_test_instance(ctx, |config| {
+                config.initial_peers.clear();
+                config.listeners = listen.then(|| {
+                    ListenerRuntimeConfig::new(
+                        vec!["tcp://127.0.0.1:0".parse().unwrap()],
+                        false,
+                        config.direct.tcp_bind.context.clone(),
+                    )
+                });
+                config.runtime = Default::default();
+                config.manual = Default::default();
+            })
+        };
+        let (instance_a, _packet_receiver_a) = build_instance(global_a, true);
+        let (instance_b, mut packet_receiver_b) = build_instance(global_b, false);
 
         let (start_a, start_b) = tokio::join!(instance_a.start(), instance_b.start());
         start_a.unwrap();
@@ -545,28 +511,7 @@ mod tests {
 
         let source_ip = "10.250.0.1".parse().unwrap();
         let destination_ip = "10.250.0.2".parse().unwrap();
-        let mut ip_packet = vec![0u8; 28];
-        {
-            let mut ipv4 = Ipv4Packet::new_unchecked(&mut ip_packet);
-            ipv4.set_version(4);
-            ipv4.set_header_len(20);
-            ipv4.set_total_len(28);
-            ipv4.set_hop_limit(64);
-            ipv4.set_next_header(IpProtocol::Udp);
-            ipv4.set_src_addr(source_ip);
-            ipv4.set_dst_addr(destination_ip);
-        }
-        {
-            let mut udp = UdpPacket::new_unchecked(&mut ip_packet[20..]);
-            udp.set_src_port(10000);
-            udp.set_dst_port(10001);
-            udp.set_len(8);
-            udp.fill_checksum(
-                &IpAddress::Ipv4(source_ip),
-                &IpAddress::Ipv4(destination_ip),
-            );
-        }
-        Ipv4Packet::new_unchecked(&mut ip_packet).fill_checksum();
+        let ip_packet = ipv4_udp_test_packet(source_ip, destination_ip);
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 instance_a

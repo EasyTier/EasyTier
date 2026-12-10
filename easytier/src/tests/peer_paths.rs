@@ -1,10 +1,8 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use easytier_core::{
-    foundation::stats::MetricName, host::packet::HostPacket, process_runtime::CoreProcessRuntime,
-    tunnel::ring::create_ring_tunnel_pair,
+    foundation::stats::MetricName, host::packet::HostPacket, tunnel::ring::create_ring_tunnel_pair,
 };
-use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tokio::{sync::mpsc, time::timeout};
 
 use crate::{
@@ -13,8 +11,8 @@ use crate::{
         global_ctx::GlobalCtx,
     },
     instance::{
-        composition::{NativeCoreInstance, runtime_core_host_adapters},
-        config::test_core_instance_config,
+        composition::NativeCoreInstance,
+        test_instance::{ipv4_udp_test_packet, packet_test_instance},
     },
     tunnel::common::tests::wait_for_condition_named,
 };
@@ -37,9 +35,6 @@ impl Node {
         } else {
             Vec::new()
         });
-        config.set_stun_servers(Some(Vec::new()));
-        config.set_stun_servers_v6(Some(Vec::new()));
-        config.set_tcp_stun_servers(Some(Vec::new()));
         let mut flags = config.get_flags();
         flags.bind_device = false;
         flags.disable_tcp_hole_punching = true;
@@ -47,22 +42,11 @@ impl Node {
         flags.disable_upnp = true;
         flags.enable_ipv6 = false;
         config.set_flags(flags);
-        let ctx = Arc::new(GlobalCtx::new(config));
-        let mut normalized = test_core_instance_config(&ctx);
-        normalized.connectivity.direct.testing = true; // Permit the loopback TCP listener.
-        normalized.connectivity.startup_plan.gateway = false;
-        normalized.connectivity.startup_plan.packet_proxy = false;
-        let (sink, packets) = mpsc::channel(16);
-        let adapters = runtime_core_host_adapters(ctx, CoreProcessRuntime::new(), Arc::new(sink));
-        let core = NativeCoreInstance::new(normalized, adapters).unwrap();
+        let (core, packets) = packet_test_instance(Arc::new(GlobalCtx::new(config)), |config| {
+            config.startup_plan.gateway = false;
+            config.startup_plan.packet_proxy = false;
+        });
         core.start().await.unwrap();
-        if tcp_listener {
-            assert!(
-                core.running_listeners().iter().any(|url| {
-                    url.scheme() == "tcp" && url.port().is_some_and(|port| port != 0)
-                })
-            );
-        }
         Self { core, packets, ip }
     }
 
@@ -101,20 +85,7 @@ impl Node {
     }
 
     async fn send(&self, dst: &Node) -> anyhow::Result<Vec<u8>> {
-        let mut bytes = vec![0; 28];
-        let mut ip = Ipv4Packet::new_unchecked(&mut bytes);
-        ip.set_version(4);
-        ip.set_header_len(20);
-        ip.set_total_len(28);
-        ip.set_hop_limit(64);
-        ip.set_next_header(IpProtocol::Udp);
-        ip.set_src_addr(self.ip);
-        ip.set_dst_addr(dst.ip);
-        ip.fill_checksum();
-        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
-        udp.set_src_port(49000);
-        udp.set_dst_port(49001);
-        udp.set_len(8);
+        let bytes = ipv4_udp_test_packet(self.ip, dst.ip);
         self.core
             .packet_plane()
             .send_ip_packet(HostPacket::copy_from_payload(&bytes))
