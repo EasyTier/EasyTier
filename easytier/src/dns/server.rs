@@ -7,10 +7,12 @@ use easytier_core::socket::{NetNamespace, SocketContext};
 use educe::Educe;
 use guarden::guarded;
 use hickory_net::runtime::Time;
+use hickory_proto::op::{Message, Metadata, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{LowerName, RData, Record, RecordType};
 use hickory_server::{
     Server,
     server::{Request, RequestHandler, ResponseInfo, Tcp, Udp},
-    zone_handler::Catalog,
+    zone_handler::{Catalog, MessageResponseBuilder},
 };
 #[cfg(all(feature = "tun", not(mobile)))]
 use indexmap::IndexSet;
@@ -58,6 +60,124 @@ impl RequestHandler for DynamicCatalog {
     }
 }
 
+/// A client query may be sent to the auth catalog more than once when the
+/// answer needs another lookup, e.g. a cross-zone CNAME target.
+const MAX_RESOLUTION_DEPTH: usize = 8;
+
+#[derive(Clone)]
+struct ResolutionHandler {
+    auth: DynamicCatalog,
+}
+
+impl ResolutionHandler {
+    /// A response to the original request, with `answers` merged in front of
+    /// the final message's answers. `None` means there is no final message and
+    /// the response is a `ServFail`.
+    fn response(request: &Request, message: Option<&Message>, answers: &[Record]) -> ResponseInfo {
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        let builder = MessageResponseBuilder::from_message_request(request);
+
+        match message {
+            Some(msg) => {
+                metadata.response_code = msg.metadata.response_code;
+                metadata.authoritative = msg.metadata.authoritative;
+                builder
+                    .build(
+                        metadata,
+                        answers.iter().chain(&msg.answers),
+                        &msg.authorities,
+                        [],
+                        &msg.additionals,
+                    )
+                    .encode(request.protocol())
+            }
+            None => {
+                metadata.response_code = ResponseCode::ServFail;
+                metadata.authoritative = false;
+                builder
+                    .build(metadata, answers, [], [], [])
+                    .encode(request.protocol())
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RequestHandler for ResolutionHandler {
+    async fn handle_request<T: Time>(&self, request: &Request) -> ResponseInfo {
+        let query_type = request.query().query_type();
+        if request.metadata.op_code != OpCode::Query
+            || !request.metadata.recursion_desired
+            || matches!(
+                query_type,
+                RecordType::CNAME | RecordType::ANY | RecordType::AXFR | RecordType::IXFR
+            )
+        {
+            return self.auth.handle_request::<T>(request).await;
+        }
+
+        let mut follow_up = None;
+        let mut answers = Vec::new();
+        let mut seen = HashSet::new();
+
+        for _ in 0..MAX_RESOLUTION_DEPTH {
+            let info = self
+                .auth
+                .handle_request::<T>(follow_up.as_ref().unwrap_or(request))
+                .await;
+            let Ok(message) = Message::from_vec(&info.bytes) else {
+                return info;
+            };
+
+            let Some(target) = ('target: {
+                if message.metadata.response_code != ResponseCode::NoError {
+                    break 'target None;
+                }
+
+                let mut target = None;
+                for record in &message.answers {
+                    if record.record_type() == query_type {
+                        break 'target None;
+                    }
+                    if let RData::CNAME(cname) = &record.data {
+                        target = Some(&cname.0);
+                    }
+                }
+                target.cloned()
+            }) else {
+                return if answers.is_empty() {
+                    info
+                } else {
+                    Self::response(request, Some(&message), &answers)
+                };
+            };
+
+            if seen.is_empty() {
+                seen.insert(request.query().name().clone());
+            }
+            if !seen.insert(LowerName::from(&target)) {
+                return Self::response(request, None, &answers);
+            }
+
+            answers.extend(message.answers);
+
+            let mut next = Message::query();
+            next.metadata = request.metadata;
+            next.queries.push(Query::new(target, query_type));
+            next.edns = request.edns.clone();
+
+            let Some(next) = next.to_vec().ok().and_then(|bytes| {
+                Request::from_bytes(bytes, request.src(), request.protocol()).ok()
+            }) else {
+                return info;
+            };
+            follow_up = Some(next);
+        }
+
+        Self::response(request, None, &answers)
+    }
+}
+
 const DNS_SERVER_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(feature = "tun", not(mobile)))]
 const DNS_SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -74,6 +194,8 @@ pub(crate) struct DnsServer {
 
     #[educe(Debug(ignore))]
     catalog: DynamicCatalog,
+    #[educe(Debug(ignore))]
+    handler: ResolutionHandler,
     runtime: Arc<Mutex<Option<CancellableTask>>>,
     #[cfg(mobile)]
     #[educe(Debug(ignore))]
@@ -98,6 +220,7 @@ impl DnsServer {
         let socket_context = SocketContext::default()
             .with_socket_mark(global_ctx.get_flags().socket_mark)
             .with_netns(global_ctx.net_ns.name().map(NetNamespace::new));
+        let catalog = DynamicCatalog::new();
 
         Self {
             mgr: Arc::new(DnsNodeMgr::with_socket_context(socket_context)),
@@ -105,7 +228,10 @@ impl DnsServer {
             #[cfg(mobile)]
             packet_plane,
             global_ctx,
-            catalog: DynamicCatalog::new(),
+            handler: ResolutionHandler {
+                auth: catalog.clone(),
+            },
+            catalog,
             runtime: Arc::new(Mutex::new(None)),
             #[cfg(mobile)]
             smoltcp_stack: Arc::new(Mutex::new(None)),
@@ -219,7 +345,7 @@ impl DnsServer {
             *self.smoltcp_stack.lock().await = None;
         }
 
-        let mut server = Server::builder(self.catalog.clone()).build();
+        let mut server = Server::builder(self.handler.clone()).build();
         let mut bound = HashSet::new();
 
         #[cfg(mobile)]
@@ -475,5 +601,164 @@ impl DnsServer {
         #[cfg(mobile)]
         smoltcp_guard.trigger().await;
         tun_guard.trigger().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::zone::Zone;
+    use crate::proto::core_config::{
+        DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw, RepeatedDnsRecordRaw,
+        RepeatedDnsResponseCode,
+    };
+    use hickory_net::runtime::TokioTime;
+    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::rr::{Name, RecordType};
+    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    fn record(name: &str, r#type: DnsRecordType, value: &str) -> DnsRecordRaw {
+        DnsRecordRaw {
+            name: name.to_owned(),
+            r#type: r#type as i32,
+            ttl: None,
+            value: Some(value.to_owned()),
+        }
+    }
+
+    fn zone(origin: &str, records: Vec<DnsRecordRaw>) -> Zone {
+        Zone::try_from(&DnsZoneConfigRaw {
+            origin: Some(origin.to_owned()),
+            ttl: Some(60),
+            records: Some(RepeatedDnsRecordRaw { items: records }),
+            forwarders: None,
+            fallthrough: Some(RepeatedDnsResponseCode { items: vec![] }),
+            export: None,
+        })
+        .unwrap()
+    }
+
+    async fn handler(zones: Vec<Zone>) -> ResolutionHandler {
+        let mut catalog = Catalog::new();
+        for zone in zones {
+            catalog.upsert(
+                zone.origin.clone(),
+                vec![zone.create_memory_zone_handler().unwrap()],
+            );
+        }
+
+        let auth = DynamicCatalog::new();
+        auth.replace(catalog).await;
+        ResolutionHandler { auth }
+    }
+
+    fn request(name: &str, rtype: RecordType) -> Request {
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message
+            .queries
+            .push(Query::new(Name::from_ascii(name).unwrap(), rtype));
+
+        let mut bytes = Vec::new();
+        let mut encoder = BinEncoder::new(&mut bytes);
+        message.emit(&mut encoder).unwrap();
+        Request::from_bytes(
+            bytes,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            Protocol::Udp,
+        )
+        .unwrap()
+    }
+
+    fn answers(info: &ResponseInfo) -> Vec<Record> {
+        Message::from_vec(&info.bytes).unwrap().answers
+    }
+
+    #[tokio::test]
+    async fn resolves_cname_across_zones() {
+        let handler = handler(vec![
+            zone(
+                "one.test",
+                vec![record("cross", DnsRecordType::Cname, "target.two.test.")],
+            ),
+            zone(
+                "two.test",
+                vec![record("target", DnsRecordType::A, "10.8.8.8")],
+            ),
+        ])
+        .await;
+
+        let info = handler
+            .handle_request::<TokioTime>(&request("cross.one.test.", RecordType::A))
+            .await;
+
+        assert_eq!(info.header.response_code, ResponseCode::NoError);
+        let answers = answers(&info);
+        assert_eq!(answers.len(), 2);
+        assert!(
+            answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::CNAME)
+        );
+        assert!(
+            answers
+                .iter()
+                .any(|record| record.data.to_string() == "10.8.8.8")
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_a_cname_query() {
+        let handler = handler(vec![zone(
+            "one.test",
+            vec![record("cross", DnsRecordType::Cname, "target.two.test.")],
+        )])
+        .await;
+
+        let info = handler
+            .handle_request::<TokioTime>(&request("cross.one.test.", RecordType::CNAME))
+            .await;
+
+        assert_eq!(info.header.response_code, ResponseCode::NoError);
+        let answers = answers(&info);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].record_type(), RecordType::CNAME);
+    }
+
+    #[tokio::test]
+    async fn stops_on_a_resolution_loop() {
+        let handler = handler(vec![zone(
+            "loop.test",
+            vec![
+                record("a", DnsRecordType::Cname, "b"),
+                record("b", DnsRecordType::Cname, "a"),
+            ],
+        )])
+        .await;
+
+        let info = handler
+            .handle_request::<TokioTime>(&request("a.loop.test.", RecordType::A))
+            .await;
+
+        assert_eq!(info.header.response_code, ResponseCode::ServFail);
+    }
+
+    #[tokio::test]
+    async fn preserves_nxdomain_with_its_cname_chain() {
+        let handler = handler(vec![zone(
+            "nx.test",
+            vec![record("cross", DnsRecordType::Cname, "missing")],
+        )])
+        .await;
+
+        let info = handler
+            .handle_request::<TokioTime>(&request("cross.nx.test.", RecordType::A))
+            .await;
+
+        assert_eq!(info.header.response_code, ResponseCode::NXDomain);
+        let answers = answers(&info);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].record_type(), RecordType::CNAME);
     }
 }
