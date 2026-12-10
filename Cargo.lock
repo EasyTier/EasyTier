@@ -11354,7 +11354,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 [[package]]
 name = "windivert"
 version = "0.6.0"
-source = "git+https://github.com/EasyTier/windivert-rust.git?rev=adcc56d1550f7b5377ec2b3429f413ee24a77375#adcc56d1550f7b5377ec2b3429f413ee24a77375"
+source = "git+https://github.com/EasyTier/windivert-rust.git?rev=3279353956cfe53408d6085f6caf3909a4253582#3279353956cfe53408d6085f6caf3909a4253582"
 dependencies = [
  "etherparse",
  "thiserror 1.0.69",
@@ -11365,7 +11365,7 @@ dependencies = [
 [[package]]
 name = "windivert-sys"
 version = "0.10.0"
-source = "git+https://github.com/EasyTier/windivert-rust.git?rev=adcc56d1550f7b5377ec2b3429f413ee24a77375#adcc56d1550f7b5377ec2b3429f413ee24a77375"
+source = "git+https://github.com/EasyTier/windivert-rust.git?rev=3279353956cfe53408d6085f6caf3909a4253582#3279353956cfe53408d6085f6caf3909a4253582"
 dependencies = [
  "cc",
  "thiserror 1.0.69",
