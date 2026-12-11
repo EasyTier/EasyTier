@@ -59,6 +59,7 @@ pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
+    result.default_protocol = flags.default_protocol;
     result.latency_first = flags.latency_first;
     result.dev_name = flags.dev_name;
     result.use_smoltcp = flags.use_smoltcp;
@@ -513,6 +514,12 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         cfg.patch_flags(FlagsPatch {
+            default_protocol: self
+                .default_protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|protocol| !protocol.is_empty())
+                .map(str::to_owned),
             dev_name: self.dev_name.clone(),
             enable_ipv6: self.disable_ipv6.map(|disabled| !disabled),
             socket_mark: self.socket_mark,
@@ -1303,12 +1310,53 @@ records = [
         assert!(config.get_vpn_portal_config().is_none());
     }
 
+    #[test]
+    fn default_protocol_round_trips_through_api_and_toml() {
+        for (raw, expected_patch, expected_resolved) in [
+            (None, None, "tcp"),
+            (Some("tcp"), Some("tcp"), "tcp"),
+            (Some("udp"), Some("udp"), "udp"),
+            (Some(" quic "), Some("quic"), "quic"),
+            (Some(""), None, "tcp"),
+            (Some("   "), None, "tcp"),
+        ] {
+            let config = NetworkConfig {
+                default_protocol: raw.map(str::to_owned),
+                ..standalone_config()
+            }
+            .gen_config()
+            .unwrap();
+            assert_eq!(
+                config.get_flags_patch().default_protocol.as_deref(),
+                expected_patch
+            );
+            assert_eq!(config.get_flags().default_protocol, expected_resolved);
+            let output = NetworkConfig::new_from_config(&config).unwrap();
+            assert_eq!(output.default_protocol.as_deref(), expected_patch);
+            #[cfg(feature = "config-write")]
+            {
+                let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+                assert_eq!(
+                    restored.get_flags_patch().default_protocol.as_deref(),
+                    expected_patch
+                );
+            }
+            #[cfg(feature = "web-client")]
+            assert_eq!(
+                super::super::api::network_config_from_toml(&config)
+                    .default_protocol
+                    .as_deref(),
+                expected_patch
+            );
+        }
+    }
+
     #[cfg(feature = "browser-config")]
     #[test]
     fn browser_merge_reconciles_renamed_flags() {
         let original = r#"
 [flags]
-default_protocol = "udp"
+foreign_relay_bps_limit = 1234
 enable_encryption = false
 enable_ipv6 = false
 accept_dns = false
@@ -1327,7 +1375,7 @@ private_mode = false
             let merged: toml::Table = toml::from_str(&merged).unwrap();
             let flags = merged["flags"].as_table().unwrap();
 
-            assert_eq!(flags["default_protocol"].as_str(), Some("udp"));
+            assert_eq!(flags["foreign_relay_bps_limit"].as_integer(), Some(1234));
             for (field, expected) in [
                 ("enable_encryption", value.map(|disabled| !disabled)),
                 ("enable_ipv6", value.map(|disabled| !disabled)),
@@ -1345,6 +1393,31 @@ private_mode = false
 
     #[cfg(feature = "browser-config")]
     #[test]
+    fn browser_merge_updates_and_clears_default_protocol() {
+        let original = "[flags]\ndefault_protocol = \"tcp\"\nforeign_relay_bps_limit = 1234\n";
+        for (raw, expected_patch, expected_resolved) in [
+            (Some(" udp "), Some("udp"), "udp"),
+            (None, None, "tcp"),
+            (Some(""), None, "tcp"),
+            (Some("   "), None, "tcp"),
+        ] {
+            let input = NetworkConfig {
+                default_protocol: raw.map(str::to_owned),
+                ..standalone_config()
+            };
+            let merged = merge_network_config_toml(original, &input).unwrap();
+            let restored = TomlConfigLoader::new_from_str(&merged).unwrap();
+            assert_eq!(
+                restored.get_flags_patch().default_protocol.as_deref(),
+                expected_patch
+            );
+            assert_eq!(restored.get_flags().default_protocol, expected_resolved);
+            assert_eq!(restored.get_flags().foreign_relay_bps_limit, 1234);
+        }
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
     fn browser_merge_preserves_fields_outside_the_shared_form() {
         let original = r#"
 instance_name = "module-instance"
@@ -1357,7 +1430,7 @@ network_name = "old-network"
 network_secret = "secret"
 
 [flags]
-default_protocol = "udp"
+foreign_relay_bps_limit = 1234
 disable_p2p = true
 "#;
         let parsed = TomlConfigLoader::new_from_str(original).unwrap();
@@ -1379,7 +1452,10 @@ disable_p2p = true
             merged["network_identity"]["network_name"].as_str(),
             Some("edited-network")
         );
-        assert_eq!(merged["flags"]["default_protocol"].as_str(), Some("udp"));
+        assert_eq!(
+            merged["flags"]["foreign_relay_bps_limit"].as_integer(),
+            Some(1234)
+        );
         assert_eq!(merged["flags"]["disable_p2p"].as_bool(), Some(false));
     }
 

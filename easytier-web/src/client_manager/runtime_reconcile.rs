@@ -1675,6 +1675,34 @@ mod tests {
     }
 
     #[test]
+    fn runtime_reconcile_resolves_default_protocol_and_recreates_on_change() {
+        let base = config_with_port_forwards(Vec::new());
+        for (current_proto, desired_proto, recreates) in [
+            (None, Some("tcp"), false),
+            (Some("tcp"), None, false),
+            (None, Some("udp"), true),
+            (Some("udp"), None, true),
+        ] {
+            let mut current = base.clone();
+            current.default_protocol = current_proto.map(str::to_owned);
+            let mut desired = base.clone();
+            desired.default_protocol = desired_proto.map(str::to_owned);
+            let action =
+                prepare_web_source_runtime_reconcile_from_current(&current, desired, false, true)
+                    .unwrap();
+            if recreates {
+                let RuntimeReconcileAction::Run { config, overwrite } = action else {
+                    panic!("expected recreate for {current_proto:?} -> {desired_proto:?}");
+                };
+                assert!(overwrite);
+                assert_eq!(config.default_protocol.as_deref(), desired_proto);
+            } else {
+                assert!(matches!(action, RuntimeReconcileAction::Unchanged(_)));
+            }
+        }
+    }
+
+    #[test]
     fn runtime_patch_rejects_credential_private_key_change() {
         let mut current = config_with_port_forwards(Vec::new());
         current.network_secret = None;

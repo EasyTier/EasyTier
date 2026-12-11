@@ -6,7 +6,7 @@ import "error.proto";
 package common;
 
 message Flags {
-  string default_protocol = 1 [(easytier.flag) = { default: "tcp" }];
+  string default_protocol = 1 [(easytier.flag) = { default: "tcp", form: true }];
   string dev_name = 2 [(easytier.flag) = { default: "", form: true }];
   bool enable_encryption = 3 [(easytier.flag) = { default: "true", api: { field: "disable_encryption", negate: true } }];
   bool enable_ipv6 = 4 [(easytier.flag) = { default: "true", api: { field: "disable_ipv6", negate: true } }];

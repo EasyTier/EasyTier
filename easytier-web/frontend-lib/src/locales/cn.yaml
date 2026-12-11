@@ -69,6 +69,8 @@ dev_name: TUN接口名称
 advanced_settings: 高级设置
 basic_settings: 基础设置
 listener_urls: 监听地址
+default_protocol: 默认协议
+default_protocol_help: 连接到对等节点时使用的默认协议
 rpc_port: RPC端口
 port: 端口
 path: 路径

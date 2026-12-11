@@ -144,6 +144,7 @@ function allFieldFixture() {
     },
     advanced_settings: true,
     listener_urls: ['tcp://0.0.0.0:12010', 'udp://0.0.0.0:12010'],
+    default_protocol: 'udp',
     latency_first: true,
     dev_name: 'et-full',
     use_smoltcp: true,
@@ -288,6 +289,7 @@ function assertFullFieldRoundTrip() {
   const normalized = normalizeNetworkConfig(input)
 
   assert.equal(normalized.peer_urls.join(','), 'tcp://peer-a:11010,udp://peer-b:11010')
+  assert.equal(normalized.default_protocol, 'udp')
   assert.equal(normalized.instance_recv_bps_limit, '9007199254740993')
   assert.equal(normalized.data_compress_algo, CompressionAlgoPb.Zstd)
   assert.equal(normalized.acl.acl_v1.chains[0].chain_type, AclChainType.Forward)
@@ -318,7 +320,17 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].protocol, 'TCP')
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].action, 'Allow')
   assert.equal(backend.port_forwards[1].proto, 'udp')
+  assert.equal(backend.default_protocol, 'udp')
   assert.equal(backend.socket_mark, 1234)
+}
+
+function assertDefaultProtocolNormalization() {
+  assert.equal(DEFAULT_NETWORK_CONFIG().default_protocol, undefined)
+  for (const [raw, expected] of [['', undefined], ['   ', undefined], [' quic ', 'quic']]) {
+    const backend = toBackendNetworkConfig({ ...DEFAULT_NETWORK_CONFIG(), default_protocol: raw })
+    assert.equal(backend.default_protocol, expected)
+    assert.equal('default_protocol' in backend, expected !== undefined)
+  }
 }
 
 function assertLegacyVpnPortalFieldsReachBackendValidation() {
@@ -608,6 +620,7 @@ const tests = [
   assertNetworkingMethodNormalization,
   assertPeerPublicKeysPreserved,
   assertNumberBoundaries,
+  assertDefaultProtocolNormalization,
 ]
 
 for (const test of tests) {

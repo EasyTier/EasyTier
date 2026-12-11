@@ -661,7 +661,7 @@ mod tests {
     use easytier::{
         common::{
             MachineIdOptions,
-            config::{ConfigSource, NetworkConfigExt},
+            config::{ConfigLoader as _, ConfigSource, NetworkConfigExt},
         },
         instance::factory::{
             NativeInstanceManager, native_compact_instance_manager_with_runtime,
@@ -1124,6 +1124,7 @@ mod tests {
             ]
         );
         assert_eq!(updated.no_tun, Some(true));
+        assert_eq!(updated.default_protocol.as_deref(), Some("quic"));
         assert_eq!(updated.disable_ipv6, Some(true));
         assert_eq!(updated.enable_kcp_proxy, Some(true));
         assert_eq!(updated.disable_kcp_input, Some(true));
@@ -1184,6 +1185,7 @@ mod tests {
             "relay_all_peer_rpc": false,
             "multi_thread": false,
             "disable_relay_data": false,
+            "default_protocol": "udp",
             "mtu": 1380
         })
     }
@@ -1204,6 +1206,7 @@ mod tests {
                 "10.45.0.0/24->10.46.0.0/24".to_string(),
             ],
             no_tun: Some(true),
+            default_protocol: Some("quic".to_string()),
             disable_ipv6: Some(true),
             enable_kcp_proxy: Some(true),
             disable_kcp_input: Some(true),
@@ -2045,10 +2048,11 @@ mod tests {
         .await
         .unwrap();
 
-        wait_for_runtime_config(&core_manager, instance_id, |config| {
+        let initial = wait_for_runtime_config(&core_manager, instance_id, |config| {
             config.network_name.as_deref() == Some("managed-initial")
         })
         .await;
+        assert_eq!(initial.default_protocol.as_deref(), Some("udp"));
         wait_for_applied_revision(&mgr, user_id, machine_id, "rev-initial").await;
 
         // Runtime-only mutations do not change SQLite. Invalidate the Session
@@ -2071,10 +2075,11 @@ mod tests {
         .await;
         mgr.invalidate_applied_config_revision(user_id, machine_id)
             .await;
-        wait_for_runtime_config(&core_manager, instance_id, |config| {
+        let initial = wait_for_runtime_config(&core_manager, instance_id, |config| {
             config.network_name.as_deref() == Some("managed-initial")
         })
         .await;
+        assert_eq!(initial.default_protocol.as_deref(), Some("udp"));
         wait_for_applied_revision(&mgr, user_id, machine_id, "rev-initial").await;
 
         // Online revision update: web-owned running config is fully overwritten
@@ -2165,6 +2170,9 @@ mod tests {
             Some("managed-redelivered")
         );
         assert_eq!(redelivered.enable_kcp_proxy, Some(true));
+        assert_eq!(redelivered.default_protocol, None);
+        let redelivered_flags = core_manager.config(instance_id).unwrap().get_flags();
+        assert_eq!(redelivered_flags.default_protocol, "tcp");
         assert_eq!(redelivered.instance_recv_bps_limit, Some(654321));
         assert_eq!(
             core_manager.config_source(instance_id),
@@ -2200,6 +2208,12 @@ mod tests {
             Some("managed-redelivered")
         );
         assert_eq!(replayed.enable_kcp_proxy, Some(true));
+        assert_eq!(replayed.default_protocol, None);
+        let replayed_flags = reconnected_core_manager
+            .config(instance_id)
+            .unwrap()
+            .get_flags();
+        assert_eq!(replayed_flags.default_protocol, "tcp");
         assert_eq!(replayed.instance_recv_bps_limit, Some(654321));
 
         webhook_server.abort();
