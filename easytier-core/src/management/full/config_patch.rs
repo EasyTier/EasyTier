@@ -21,6 +21,13 @@ use crate::{
 #[async_trait::async_trait]
 pub trait ConfigPatchPersistence: Send + Sync {
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()>;
+
+    async fn begin_confirm(
+        &self,
+        _: Option<easytier_proto::api::manage::ConfigConfirmOptions>,
+    ) -> anyhow::Result<super::ConfirmWindow> {
+        Ok(None)
+    }
 }
 
 pub async fn apply_config_patch<H>(

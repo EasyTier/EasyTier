@@ -100,6 +100,7 @@ export interface CentralNetworkMember {
     runtime_virtual_ipv4: string | null;
     version: string | null;
     error_msg: string | null;
+    config_status?: Utils.ConfigStatus;
     has_override?: boolean;
     proxy_cidrs?: string[];
     temporary?: boolean;
@@ -324,6 +325,10 @@ export class ApiClient {
 
     public async delete_machine(machine_id: string, block = false): Promise<undefined> {
         await this.client.delete(`/machines/${machine_id}`, { params: block ? { block: true } : {} });
+    }
+
+    public async retry_config(machine_id: string): Promise<undefined> {
+        await this.client.post(`/machines/${machine_id}/config-retry`);
     }
 
     public async update_machine_alias(machine_id: string, alias: string): Promise<undefined> {

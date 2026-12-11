@@ -341,6 +341,8 @@ pub struct ValidateTokenRequest {
     pub applied_config_revision: Option<String>,
     pub applied_config_revision_known: bool,
     pub failed_instance_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_status: Option<easytier::proto::web::ConfigStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -864,6 +866,7 @@ mod tests {
                 applied_config_revision: None,
                 applied_config_revision_known: false,
                 failed_instance_ids: Vec::new(),
+                config_status: None,
             };
             validate_webhook
                 .validate_token_with_http_timeout(&req, Duration::from_millis(20))

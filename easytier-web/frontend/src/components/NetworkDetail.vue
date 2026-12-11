@@ -6,6 +6,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { Config, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
 import AclPolicyTab from './AclPolicyTab.vue';
+import ConfigStatusIcon from './ConfigStatusIcon.vue';
 import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember, type NetworkCredential, type NodeAclRuleStat, type NodePeerInfo, type NodeRouteInfo, type TemporaryPeer } from '../modules/api';
 import { normalizeVirtualSubnet } from '../modules/virtual-subnet';
 
@@ -912,6 +913,8 @@ const switchTab = async (tab: string) => {
                                 <div class="entity-link">
                                     <span class="status-dot" :class="data.online ? 'online' : 'offline'"
                                         v-tooltip.top="data.online ? t('web.device.online') : t('web.device.offline')"></span>
+                                    <ConfigStatusIcon :api="api" :machine-id="data.device_id" :status="data.config_status"
+                                        :running="data.running" />
                                     <div class="min-w-0">
                                         <div class="preview-name">{{ data.hostname_override || data.alias || data.hostname || data.device_id }}</div>
                                         <div v-if="data.hostname_override" class="preview-secondary">{{ data.hostname_override }}</div>
@@ -968,6 +971,8 @@ const switchTab = async (tab: string) => {
                             <div class="member-title-row">
                                 <span class="status-dot" :class="member.online ? 'online' : 'offline'"
                                     v-tooltip.top="member.online ? t('web.device.online') : t('web.device.offline')"></span>
+                                <ConfigStatusIcon :api="api" :machine-id="member.device_id" :status="member.config_status"
+                                    :running="member.running" />
                                 <div class="font-semibold truncate" :title="(member.hostname_override || member.alias || member.hostname) ?? member.device_id">
                                     {{ (member.hostname_override || member.alias || member.hostname) ?? member.device_id }}
                                 </div>

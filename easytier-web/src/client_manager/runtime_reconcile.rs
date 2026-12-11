@@ -474,6 +474,7 @@ async fn run_web_source_instance(
     inst_id: &str,
     config: NetworkConfig,
     overwrite: bool,
+    confirm: Option<easytier::proto::api::manage::ConfigConfirmOptions>,
 ) -> anyhow::Result<()> {
     rpc_client
         .run_network_instance(
@@ -483,6 +484,7 @@ async fn run_web_source_instance(
                 config: Some(config),
                 overwrite,
                 source: RpcConfigSource::Web as i32,
+                confirm,
             },
         )
         .await?;
@@ -623,6 +625,7 @@ pub(super) fn prepare_web_source_runtime_reconcile_from_current(
     Ok(RuntimeReconcileAction::Patch(Box::new(patch)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_web_source_runtime_reconcile(
     rpc_client: &mut SessionRpcClient,
     config_client: &mut SessionConfigClient,
@@ -631,12 +634,13 @@ pub(super) async fn apply_web_source_runtime_reconcile(
     desired_config: NetworkConfig,
     action: RuntimeReconcileAction,
     heartbeat: &HeartbeatRequest,
+    confirm: Option<easytier::proto::api::manage::ConfigConfirmOptions>,
 ) -> anyhow::Result<NetworkConfig> {
     match action {
         RuntimeReconcileAction::Unchanged(current_config) => Ok(*current_config),
         RuntimeReconcileAction::Run { config, overwrite } => {
             let hostname_applied = config.hostname.is_some();
-            run_web_source_instance(rpc_client, inst_id, *config, overwrite).await?;
+            run_web_source_instance(rpc_client, inst_id, *config, overwrite, confirm).await?;
             let mut current_config = get_runtime_config(
                 config_client,
                 peer_client,
@@ -661,6 +665,7 @@ pub(super) async fn apply_web_source_runtime_reconcile(
                     PatchConfigRequest {
                         instance: Some(instance_identifier(inst_id)?),
                         patch: Some(*patch),
+                        confirm,
                     },
                 )
                 .await?;

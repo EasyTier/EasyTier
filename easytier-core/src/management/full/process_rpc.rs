@@ -68,7 +68,17 @@ pub trait ConfigFileStorage: Send + Sync + 'static {
     async fn write(&self, path: &Path, contents: &[u8]) -> anyhow::Result<()>;
 
     async fn remove(&self, path: &Path) -> anyhow::Result<()>;
+
+    /// Opens or joins a Commit-Confirm window; unsupported storages apply changes directly.
+    async fn begin_confirm(
+        &self,
+        _: Option<easytier_proto::api::manage::ConfigConfirmOptions>,
+    ) -> anyhow::Result<ConfirmWindow> {
+        Ok(None)
+    }
 }
+
+pub type ConfirmWindow = Option<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 #[derive(Default)]
 pub struct UnsupportedConfigFileStorage;
@@ -593,6 +603,7 @@ where
         let requested_id = request.inst_id.map(Into::into);
         let requested_source = config_source_from_rpc(request.source);
         let management = self.management.clone();
+        let _window = management.storage.begin_confirm(request.confirm).await?;
         let instance_id = tokio::spawn(async move {
             management
                 .run_network_instance(config, requested_id, request.overwrite, requested_source)
@@ -682,8 +693,9 @@ where
         _: BaseController,
         request: DeleteNetworkInstanceRequest,
     ) -> rpc_types::error::Result<DeleteNetworkInstanceResponse> {
-        let requested = request.inst_ids.into_iter().map(Into::into).collect();
         let management = self.management.clone();
+        let _window = management.storage.begin_confirm(request.confirm).await?;
+        let requested = request.inst_ids.into_iter().map(Into::into).collect();
         let result =
             tokio::spawn(async move { management.delete_network_instances(requested).await })
                 .await

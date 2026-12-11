@@ -266,6 +266,13 @@ where
             .ok_or_else(|| anyhow::anyhow!("configuration file control is unavailable"))?;
         persist_config_patch(self.storage.as_ref(), &control, config).await
     }
+
+    async fn begin_confirm(
+        &self,
+        confirm: Option<easytier_proto::api::manage::ConfigConfirmOptions>,
+    ) -> anyhow::Result<crate::management::full::ConfirmWindow> {
+        self.storage.begin_confirm(confirm).await
+    }
 }
 
 #[cfg(all(test, feature = "web-client"))]

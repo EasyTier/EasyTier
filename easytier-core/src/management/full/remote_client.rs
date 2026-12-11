@@ -93,6 +93,7 @@ where
                         vpn_portal_clients: patches,
                         ..Default::default()
                     }),
+                    confirm: None,
                 },
             )
             .await?;
@@ -150,8 +151,14 @@ where
         config: NetworkConfig,
         save: bool,
     ) -> Result<(), RemoteClientError<E>> {
-        self.handle_run_network_instance_with_source(identify, config, save, ConfigSource::User)
-            .await
+        self.handle_run_network_instance_with_source(
+            identify,
+            config,
+            save,
+            ConfigSource::User,
+            None,
+        )
+        .await
     }
 
     async fn handle_run_network_instance_with_source(
@@ -160,6 +167,7 @@ where
         config: NetworkConfig,
         save: bool,
         source: ConfigSource,
+        confirm: Option<easytier_proto::api::manage::ConfigConfirmOptions>,
     ) -> Result<(), RemoteClientError<E>> {
         let client = self
             .get_rpc_client(identify.clone())
@@ -172,6 +180,7 @@ where
                     config: Some(config.clone()),
                     overwrite: true,
                     source: config_source_to_rpc(source),
+                    confirm,
                 },
             )
             .await?;
@@ -268,6 +277,7 @@ where
                 BaseController::default(),
                 DeleteNetworkInstanceRequest {
                     inst_ids: inst_ids.into_iter().map(|id| id.into()).collect(),
+                    confirm: None,
                 },
             )
             .await?;
@@ -305,6 +315,7 @@ where
                     BaseController::default(),
                     DeleteNetworkInstanceRequest {
                         inst_ids: vec![inst_id.into()],
+                        confirm: None,
                     },
                 )
                 .await?;
@@ -317,6 +328,7 @@ where
                         config: Some(cfg),
                         overwrite: true,
                         source: config_source_to_rpc(source),
+                        confirm: None,
                     },
                 )
                 .await?;

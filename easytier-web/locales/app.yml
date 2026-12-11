@@ -49,6 +49,9 @@ cli:
   heartbeat_timeout_ms:
     en: "Config-server heartbeat RPC timeout in milliseconds, default is 15000"
     zh-CN: "配置服务心跳 RPC 超时时间，单位毫秒，默认为 15000"
+  config_confirm_timeout_secs:
+    en: "Seconds a client waits for a heartbeat to confirm a managed config change before rolling it back (0 disables; must exceed the heartbeat timeout), default is 60"
+    zh-CN: "客户端等待心跳确认托管配置变更的秒数，超时则回退（0 表示禁用，须大于心跳超时），默认为 60"
   disable_registration:
     en: "Disable user registration"
     zh-CN: "禁用用户注册"

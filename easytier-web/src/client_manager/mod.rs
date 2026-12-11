@@ -96,6 +96,7 @@ impl HeartbeatPolicy {
         HeartbeatResponse {
             heartbeat_interval_ms: Some(self.interval.as_millis() as u32),
             heartbeat_timeout_ms: Some(self.timeout.as_millis() as u32),
+            ..Default::default()
         }
     }
 
@@ -434,6 +435,16 @@ impl ClientManager {
                 .notify_managed_runtime_state_changed(user_id, machine_id, None)
                 .await;
         }
+    }
+
+    pub async fn direct_confirm_options(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+    ) -> Option<easytier::proto::api::manage::ConfigConfirmOptions> {
+        let session = self.get_session_by_machine_id(user_id, &machine_id)?;
+        let revision = format!("direct:{}", uuid::Uuid::new_v4());
+        session.data().read().await.confirm_options(revision)
     }
 
     pub async fn get_heartbeat_requests(&self, client_url: &url::Url) -> Option<HeartbeatRequest> {
@@ -2062,6 +2073,7 @@ mod tests {
             drifted,
             false,
             ConfigSource::Web,
+            None,
         )
         .await
         .unwrap();

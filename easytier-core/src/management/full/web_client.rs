@@ -169,6 +169,10 @@ pub(crate) trait WebClientBackend: Send + Sync + 'static {
     async fn wait_for_instance_state_change(&self, _generation: usize) -> usize {
         std::future::pending().await
     }
+
+    async fn fill_heartbeat(&self, _request: &mut HeartbeatRequest) {}
+
+    async fn on_heartbeat_response(&self, _response: &HeartbeatResponse) {}
 }
 
 struct NativeWebClientBackend<F>
@@ -177,7 +181,7 @@ where
 {
     instances: Arc<InstanceManager<F>>,
     hooks: Arc<dyn InstanceMutationHooks>,
-    storage: Arc<dyn ConfigFileStorage>,
+    storage: Arc<super::config_confirm::ConfigConfirm<F>>,
     #[cfg(feature = "management")]
     logger: Arc<dyn LoggerControl>,
 }
@@ -224,6 +228,14 @@ where
             .wait_for_instance_state_change(generation)
             .await
     }
+
+    async fn fill_heartbeat(&self, request: &mut HeartbeatRequest) {
+        self.storage.fill_heartbeat(request).await
+    }
+
+    async fn on_heartbeat_response(&self, response: &HeartbeatResponse) {
+        self.storage.on_heartbeat_response(response).await
+    }
 }
 
 struct WebClientController {
@@ -256,6 +268,8 @@ where
         #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
     ) -> Self {
         let manager_guard = instances.register_daemon();
+        let storage =
+            super::config_confirm::ConfigConfirm::new(instances.clone(), hooks.clone(), storage);
         let backend = Arc::new(NativeWebClientBackend {
             instances,
             hooks,
@@ -437,6 +451,7 @@ fn build_heartbeat_request(
         support_heartbeat_policy: true,
         support_manual_routes_patch: true,
         support_dns_config_patch: Some(true),
+        ..Default::default()
     }
 }
 
@@ -505,12 +520,13 @@ impl WebClientSession {
                         break;
                     }
                 };
-                let request = build_heartbeat_request(
+                let mut request = build_heartbeat_request(
                     &controller.config,
                     controller.runtime_id,
                     running_network_instances,
                     failed_network_instances,
                 );
+                controller.backend.fill_heartbeat(&mut request).await;
 
                 match client
                     .heartbeat(heartbeat_policy.controller(), request)
@@ -529,6 +545,7 @@ impl WebClientSession {
                             );
                         }
                         heartbeat_policy = next_policy;
+                        controller.backend.on_heartbeat_response(&response).await;
                         wait_for_next_heartbeat(
                             controller.backend.as_ref(),
                             observed_generation,
@@ -777,6 +794,7 @@ mod tests {
         let (minimum, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(1),
             heartbeat_timeout_ms: Some(1),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(
@@ -788,6 +806,7 @@ mod tests {
         let (maximum, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(u32::MAX),
             heartbeat_timeout_ms: Some(u32::MAX),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(
@@ -799,6 +818,7 @@ mod tests {
         let (margin, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(60_000),
             heartbeat_timeout_ms: Some(5_000),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(margin.timeout_ms, 65_000);

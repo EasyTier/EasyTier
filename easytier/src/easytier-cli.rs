@@ -1636,6 +1636,19 @@ impl<'a> CommandHandler<'a> {
             .with_context(|| "failed to get config client")?)
     }
 
+    async fn patch_instance_config(&self, patch: InstanceConfigPatch) -> Result<(), Error> {
+        let request = PatchConfigRequest {
+            instance: Some(self.instance_selector.clone()),
+            patch: Some(patch),
+            confirm: None,
+        };
+        let client = self.get_config_client().await?;
+        client
+            .patch_config(BaseController::default(), request)
+            .await?;
+        Ok(())
+    }
+
     async fn get_credential_client(
         &self,
     ) -> Result<Box<dyn CredentialManageRpc<Controller = BaseController>>, Error> {
@@ -1997,21 +2010,14 @@ impl<'a> CommandHandler<'a> {
                 ));
             }
         };
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                connectors: vec![UrlPatch {
-                    action: action.into(),
-                    url: Some(url.into()),
-                }],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_instance_config(InstanceConfigPatch {
+            connectors: vec![UrlPatch {
+                action: action.into(),
+                url: Some(url.into()),
+            }],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_connector_modify(
@@ -2611,21 +2617,14 @@ impl<'a> CommandHandler<'a> {
     async fn apply_acl_set(&self, acl: Acl) -> Result<(), Error> {
         // tcp_whitelist/udp_whitelist are separate config knobs that remain in
         // effect alongside the ACL; updating them is out of scope for `acl set`.
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    acl: Some(acl),
-                    ..Default::default()
-                }),
+        self.patch_instance_config(InstanceConfigPatch {
+            acl: Some(AclPatch {
+                acl: Some(acl),
                 ..Default::default()
             }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_acl_set(&self, raw: &str) -> Result<(), Error> {
@@ -2756,21 +2755,14 @@ impl<'a> CommandHandler<'a> {
         action: ConfigPatchAction,
     ) -> Result<(), Error> {
         let url = Self::mapped_listener_validate_url(url)?;
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                mapped_listeners: vec![UrlPatch {
-                    action: action.into(),
-                    url: Some(url.into()),
-                }],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_instance_config(InstanceConfigPatch {
+            mapped_listeners: vec![UrlPatch {
+                action: action.into(),
+                url: Some(url.into()),
+            }],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_mapped_listener_modify(
@@ -2805,25 +2797,18 @@ impl<'a> CommandHandler<'a> {
             _ => return Err(anyhow::anyhow!("Protocol must be 'tcp' or 'udp'")),
         };
 
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: action.into(),
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(bind_addr.into()),
-                        dst_addr: dst_addr.map(Into::into),
-                        socket_type: socket_type.into(),
-                    }),
-                }],
-                ..Default::default()
-            }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
+        self.patch_instance_config(InstanceConfigPatch {
+            port_forwards: vec![PortForwardPatch {
+                action: action.into(),
+                cfg: Some(PortForwardConfigPb {
+                    bind_addr: Some(bind_addr.into()),
+                    dst_addr: dst_addr.map(Into::into),
+                    socket_type: socket_type.into(),
+                }),
+            }],
+            ..Default::default()
+        })
+        .await?;
         println!(
             "Port forward rule {}: {} {}",
             action.as_str_name().to_lowercase(),
@@ -2916,24 +2901,15 @@ impl<'a> CommandHandler<'a> {
                 value: "".to_string(),
             },
         );
-        let client = self.get_config_client().await?;
-
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    tcp_whitelist: if is_tcp { whitelist.clone() } else { vec![] },
-                    udp_whitelist: if is_tcp { vec![] } else { whitelist },
-                    ..Default::default()
-                }),
+        self.patch_instance_config(InstanceConfigPatch {
+            acl: Some(AclPatch {
+                tcp_whitelist: if is_tcp { whitelist.clone() } else { vec![] },
+                udp_whitelist: if is_tcp { vec![] } else { whitelist },
                 ..Default::default()
             }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_whitelist_set_tcp(&self, ports: &str) -> Result<(), Error> {
@@ -2959,38 +2935,29 @@ impl<'a> CommandHandler<'a> {
     }
 
     async fn apply_whitelist_clear(&self, is_tcp: bool) -> Result<(), Error> {
-        let client = self.get_config_client().await?;
-
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    tcp_whitelist: if is_tcp {
-                        vec![StringPatch {
-                            action: ConfigPatchAction::Clear.into(),
-                            value: "".to_string(),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    udp_whitelist: if is_tcp {
-                        vec![]
-                    } else {
-                        vec![StringPatch {
-                            action: ConfigPatchAction::Clear.into(),
-                            value: "".to_string(),
-                        }]
-                    },
-                    ..Default::default()
-                }),
+        self.patch_instance_config(InstanceConfigPatch {
+            acl: Some(AclPatch {
+                tcp_whitelist: if is_tcp {
+                    vec![StringPatch {
+                        action: ConfigPatchAction::Clear.into(),
+                        value: "".to_string(),
+                    }]
+                } else {
+                    vec![]
+                },
+                udp_whitelist: if is_tcp {
+                    vec![]
+                } else {
+                    vec![StringPatch {
+                        action: ConfigPatchAction::Clear.into(),
+                        value: "".to_string(),
+                    }]
+                },
                 ..Default::default()
             }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_whitelist_clear_tcp(&self) -> Result<(), Error> {
@@ -3325,18 +3292,11 @@ impl<'a> CommandHandler<'a> {
         &self,
         patch: VpnPortalClientPatch,
     ) -> Result<(), Error> {
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                vpn_portal_clients: vec![patch],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_instance_config(InstanceConfigPatch {
+            vpn_portal_clients: vec![patch],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_vpn_portal_add_client(
@@ -3486,6 +3446,7 @@ impl<'a> CommandHandler<'a> {
                         dns: Some(dns.clone()),
                         ..Default::default()
                     }),
+                    confirm: None,
                 },
             )
             .await?;

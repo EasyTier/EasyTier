@@ -199,11 +199,19 @@ message ValidateConfigRequest { NetworkConfig config = 1; }
 
 message ValidateConfigResponse { string toml_config = 1; }
 
+// Applies a change provisionally: it rolls back unless a heartbeat confirms
+// config_revision within confirm_timeout_secs. A zero timeout disables it.
+message ConfigConfirmOptions {
+  string config_revision = 1;
+  uint32 confirm_timeout_secs = 2;
+}
+
 message RunNetworkInstanceRequest {
   common.UUID inst_id = 1;
   NetworkConfig config = 2;
   bool overwrite = 3;
   ConfigSource source = 4;
+  ConfigConfirmOptions confirm = 5;
 }
 
 message RunNetworkInstanceResponse { common.UUID inst_id = 1; }
@@ -222,7 +230,10 @@ message ListNetworkInstanceRequest {}
 
 message ListNetworkInstanceResponse { repeated common.UUID inst_ids = 1; }
 
-message DeleteNetworkInstanceRequest { repeated common.UUID inst_ids = 1; }
+message DeleteNetworkInstanceRequest {
+  repeated common.UUID inst_ids = 1;
+  ConfigConfirmOptions confirm = 2;
+}
 
 message DeleteNetworkInstanceResponse {
   repeated common.UUID remain_inst_ids = 1;

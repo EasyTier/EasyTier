@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::Context;
+use easytier::proto::{api::manage::ConfigConfirmOptions, web::config_status::Phase};
 use easytier::proto::{
     api::{
         config::{ConfigRpc, ConfigRpcClientFactory},
@@ -117,6 +118,18 @@ pub(super) struct ManagedRuntimeState {
     pub(super) runtime_config_cache_epoch: u64,
 }
 
+impl ManagedRuntimeState {
+    /// Forgets what the core runs so the next round fully reconciles it.
+    pub(super) fn invalidate(&mut self) {
+        self.applied_config_revision = None;
+        self.applied_config_revision_known = true;
+        self.known_runtime_base_revision = None;
+        self.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
+        self.runtime_config_epoch = self.runtime_config_epoch.wrapping_add(1);
+        self.runtime_config_cache_epoch = self.runtime_config_cache_epoch.wrapping_add(1);
+    }
+}
+
 pub(super) type SharedManagedRuntimeState = Arc<Mutex<ManagedRuntimeState>>;
 
 impl SessionAuthState {
@@ -151,6 +164,8 @@ pub struct SessionData {
     webhook_validation_change_epoch: u64,
     webhook_validation_notify: Arc<Notify>,
     session_epoch: u64,
+    confirmable_config_revision: Option<String>,
+    config_retry: u32,
 }
 
 impl SessionData {
@@ -184,11 +199,22 @@ impl SessionData {
             webhook_validation_change_epoch: 0,
             webhook_validation_notify: Arc::new(Notify::new()),
             session_epoch: 0,
+            confirmable_config_revision: None,
+            config_retry: 0,
         }
     }
 
     pub fn req(&self) -> Option<HeartbeatRequest> {
         self.req.clone()
+    }
+
+    pub(crate) fn confirm_options(&self, config_revision: String) -> Option<ConfigConfirmOptions> {
+        let confirm_timeout_secs = self.feature_flags.config_confirm_timeout_secs;
+        let supported = self.req.as_ref()?.support_config_confirm == Some(true);
+        (supported && confirm_timeout_secs > 0).then_some(ConfigConfirmOptions {
+            config_revision,
+            confirm_timeout_secs,
+        })
     }
 
     pub fn heartbeat_waiter(&self) -> broadcast::Receiver<()> {
@@ -569,19 +595,24 @@ impl SessionRpcService {
 
     fn store_latest_heartbeat_req(
         data: &mut SessionData,
-        req: HeartbeatRequest,
+        mut req: HeartbeatRequest,
     ) -> HeartbeatRequest {
-        if data.req.as_ref().is_some_and(|previous| {
+        let skew = chrono::Local::now().timestamp() - Self::heartbeat_report_timestamp(&req);
+        if let Some(status) = req.config_status.as_mut().filter(|s| s.applied_at != 0) {
+            status.applied_at += skew;
+        }
+        let previous = data.req.as_ref();
+        let rolled_back = req
+            .config_status
+            .as_ref()
+            .filter(|s| s.phase() == Phase::RolledBack);
+        if previous.is_some_and(|previous| {
             (previous.support_dns_config_patch == Some(true))
                 != (req.support_dns_config_patch == Some(true))
-        }) {
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
+        }) || rolled_back.is_some()
+            && previous.map(|p| p.config_status.as_ref()) != Some(rolled_back)
+        {
+            data.managed_runtime().invalidate();
         }
         data.req = Some(req);
         data.req
@@ -926,11 +957,27 @@ impl WebServerService for SessionRpcService {
     ) -> rpc_types::error::Result<HeartbeatResponse> {
         let started_at = Instant::now();
         let support_heartbeat_policy = req.support_heartbeat_policy;
+        let config_status = req.config_status.clone();
         let should_delay_response = {
             let data = self.data.read().await;
             should_delay_session_heartbeat_response(&data, support_heartbeat_policy)
         };
-        let ret = self.handle_heartbeat(req).await;
+        let mut ret = self.handle_heartbeat(req).await;
+        if let Ok(response) = &mut ret {
+            let data = self.data.read().await;
+            let authorized = data.auth_state.is_authorized();
+            response.confirm_config_revision =
+                data.confirmable_config_revision.clone().filter(|p| {
+                    authorized
+                        && config_status.is_some_and(|s| match s.phase() {
+                            Phase::Pending => *p == s.revision,
+                            Phase::RolledBack => {
+                                *p != s.revision && !s.revision.starts_with("direct:")
+                            }
+                            _ => false,
+                        })
+                });
+        }
         if ret.is_err() {
             tracing::warn!("Failed to handle heartbeat: {:?}", ret);
             // sleep for a while to avoid client busy loop
@@ -1134,19 +1181,18 @@ impl Session {
             if data.storage_token.is_none() {
                 return;
             }
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
-            drop(runtime);
+            data.managed_runtime().invalidate();
             data.req.as_ref().map(|_| data.notifier.clone())
         };
         if let Some(notifier) = notify {
             let _ = notifier.send(());
         }
+    }
+
+    pub(crate) async fn retry_config(&self) {
+        let mut data = self.data.write().await;
+        data.config_retry += 1;
+        let _ = data.notifier.send(());
     }
 
     pub async fn get_token(&self) -> Option<StorageToken> {
@@ -2430,6 +2476,7 @@ mod tests {
             applied_config_revision: Some("rev-1".to_string()),
             applied_config_revision_known: true,
             failed_instance_ids: vec!["failed-instance".to_string()],
+            config_status: None,
         };
 
         let value = serde_json::to_value(req).unwrap();

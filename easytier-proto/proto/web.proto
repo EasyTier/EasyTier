@@ -29,11 +29,32 @@ message HeartbeatRequest {
   bool support_manual_routes_patch = 12;
   // True advertises DNS PatchConfig support. Offline metadata leaves it unset.
   optional bool support_dns_config_patch = 13;
+  // Commit-Confirm: unset on cores without support.
+  optional bool support_config_confirm = 14;
+  ConfigStatus config_status = 15;
+}
+
+// The latest config revision the core received, until a newer one arrives.
+message ConfigStatus {
+  enum Phase {
+    UNSPECIFIED = 0;
+    PENDING = 1;
+    APPLIED = 2;
+    ROLLED_BACK = 3;
+  }
+  string revision = 1;
+  Phase phase = 2;
+  // startup_failed, confirm_timeout or process_restarted_before_confirm.
+  string reason = 3;
+  string message = 4;
+  // Unix seconds when the phase became APPLIED.
+  int64 applied_at = 5;
 }
 
 message HeartbeatResponse {
   optional uint32 heartbeat_interval_ms = 1;
   optional uint32 heartbeat_timeout_ms = 2;
+  optional string confirm_config_revision = 3;
 }
 
 message GetFeatureRequest {}

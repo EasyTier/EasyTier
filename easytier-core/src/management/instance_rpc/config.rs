@@ -25,6 +25,10 @@ where
         request: PatchConfigRequest,
     ) -> rpc_types::error::Result<PatchConfigResponse> {
         let instance = self.instance(request.instance.as_ref())?;
+        let _window = match &self.config_patch_persistence {
+            Some(persistence) => persistence.begin_confirm(request.confirm).await?,
+            None => None,
+        };
         if let Some(patch) = request.patch {
             apply_config_patch(&instance, patch, self.config_patch_persistence.as_deref()).await?;
         }

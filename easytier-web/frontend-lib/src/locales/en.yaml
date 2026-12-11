@@ -468,6 +468,15 @@ web:
     unknown_location: Unknown Location
     central_networks: Joined Networks
     
+  config_status:
+    pending: Waiting for confirmation, rolls back otherwise
+    applied: Applied
+    rolled_back: Rolled back
+    rolled_back_stopped: Rolled back, node not running
+    confirm_timeout: The new config was not confirmed in time
+    process_restarted_before_confirm: The process restarted before confirming
+    startup_failed: The new config failed to start
+
   device_management:
     edit_network: Edit Network
     export_config: Export Config

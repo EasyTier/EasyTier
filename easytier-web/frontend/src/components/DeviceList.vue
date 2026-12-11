@@ -5,6 +5,7 @@ import Tooltip from 'primevue/tooltip';
 import { useRoute, useRouter } from 'vue-router';
 import { Utils } from 'easytier-frontend-lib';
 import DeviceDetails from './DeviceDetails.vue';
+import ConfigStatusIcon from './ConfigStatusIcon.vue';
 import { useI18n } from 'vue-i18n'
 import ApiClient from '../modules/api';
 import { enrollCommand as buildEnrollCommand } from '../modules/enroll';
@@ -242,13 +243,17 @@ const locationText = (device: Utils.DeviceInfo) => {
                     <Column expander style="width: 2.5rem" />
                     <Column field="hostname" :header="t('web.device.hostname')" sortable>
                         <template #body="{ data }">
-                            <button class="entity-link" @click="handleDeviceManagement(data)">
+                            <span class="entity-link">
                                 <span class="status-dot" :class="data.online ? 'online' : 'offline'"></span>
-                                <span class="min-w-0">
-                                    <span class="preview-name">{{ deviceName(data) }}</span>
-                                    <span v-if="data.alias && data.hostname" class="preview-secondary mono-value">{{ data.hostname }}</span>
-                                </span>
-                            </button>
+                                <ConfigStatusIcon :api="api" :machine-id="data.machine_id" :status="data.config_status"
+                                    :running="data.running_network_count > 0" />
+                                <button class="entity-link" @click="handleDeviceManagement(data)">
+                                    <span class="min-w-0">
+                                        <span class="preview-name">{{ deviceName(data) }}</span>
+                                        <span v-if="data.alias && data.hostname" class="preview-secondary mono-value">{{ data.hostname }}</span>
+                                    </span>
+                                </button>
+                            </span>
                         </template>
                     </Column>
                     <Column :header="t('web.console.location')">
@@ -282,13 +287,17 @@ const locationText = (device: Utils.DeviceInfo) => {
                     <article v-for="device in sortedDeviceList" :key="device.machine_id" class="device-card"
                         :class="{ offline: !device.online }">
                         <div class="device-card-title">
-                            <button class="entity-link" @click="handleDeviceManagement(device)">
+                            <span class="entity-link">
                                 <span class="status-dot" :class="device.online ? 'online' : 'offline'"></span>
-                                <span class="min-w-0">
-                                    <span class="preview-name">{{ deviceName(device) }}</span>
-                                    <span v-if="device.alias && device.hostname" class="preview-secondary mono-value">{{ device.hostname }}</span>
-                                </span>
-                            </button>
+                                <ConfigStatusIcon :api="api" :machine-id="device.machine_id" :status="device.config_status"
+                                    :running="device.running_network_count > 0" />
+                                <button class="entity-link" @click="handleDeviceManagement(device)">
+                                    <span class="min-w-0">
+                                        <span class="preview-name">{{ deviceName(device) }}</span>
+                                        <span v-if="device.alias && device.hostname" class="preview-secondary mono-value">{{ device.hostname }}</span>
+                                    </span>
+                                </button>
+                            </span>
                             <span class="mono-value muted shrink-0">v{{ (device.easytier_version || '?').split('-')[0] }}</span>
                         </div>
                         <p class="preview-secondary">{{ locationText(device) }}</p>
@@ -309,10 +318,14 @@ const locationText = (device: Utils.DeviceInfo) => {
                 <div class="mobile-list">
                     <article v-for="device in sortedDeviceList" :key="device.machine_id" class="mobile-list-item">
                         <div class="flex items-center justify-between gap-3">
-                            <button class="entity-link" @click="handleDeviceManagement(device)">
+                            <span class="entity-link">
                                 <span class="status-dot" :class="device.online ? 'online' : 'offline'"></span>
-                                <span class="preview-name">{{ deviceName(device) }}</span>
-                            </button>
+                                <ConfigStatusIcon :api="api" :machine-id="device.machine_id" :status="device.config_status"
+                                    :running="device.running_network_count > 0" />
+                                <button class="entity-link" @click="handleDeviceManagement(device)">
+                                    <span class="preview-name">{{ deviceName(device) }}</span>
+                                </button>
+                            </span>
                             <span class="mono-value muted">v{{ (device.easytier_version || '?').split('-')[0] }}</span>
                         </div>
                         <p class="preview-secondary">{{ locationText(device) }} · {{ device.running_network_count }} {{ t('web.console.instances') }}</p>

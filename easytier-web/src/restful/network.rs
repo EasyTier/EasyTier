@@ -304,6 +304,7 @@ impl NetworkApi {
                 payload.config,
                 payload.save,
                 RuntimeConfigSource::Web,
+                client_mgr.direct_confirm_options(user_id, machine_id).await,
             )
             .await;
         client_mgr
@@ -521,18 +522,11 @@ impl NetworkApi {
                 Some(session) => session.get_heartbeat_req().await,
                 None => Some(HeartbeatRequest {
                     machine_id: Some(machine_id.into()),
-                    inst_id: None,
-                    user_token: String::new(),
                     easytier_version: device.easytier_version.clone(),
                     report_time: device.last_seen_time.to_rfc3339(),
                     hostname: device.hostname.clone(),
-                    running_network_instances: Vec::new(),
                     device_os: serde_json::from_str(&device.device_os).ok(),
-                    support_config_source: false,
-                    failed_network_instances: Vec::new(),
-                    support_heartbeat_policy: false,
-                    support_manual_routes_patch: false,
-                    support_dns_config_patch: None,
+                    ..Default::default()
                 }),
             };
             machines.push(ListMachineItem {
@@ -702,6 +696,7 @@ impl NetworkApi {
                 payload.config,
                 payload.save,
                 source,
+                client_mgr.direct_confirm_options(user_id, machine_id).await,
             )
             .await;
         client_mgr
@@ -709,6 +704,26 @@ impl NetworkApi {
             .await;
         result.map_err(convert_error)?;
         Ok(Void::default().into())
+    }
+
+    async fn handle_retry_config(
+        auth_session: AuthSession,
+        state: AppState,
+        Path(machine_id): Path<uuid::Uuid>,
+    ) -> Result<StatusCode, HttpHandleError> {
+        let user_id = Self::get_user_id(&auth_session)?;
+        Ok(Self::handle_retry_config_internal(state, Path((user_id, machine_id))).await)
+    }
+
+    async fn handle_retry_config_internal(
+        State(client_mgr): AppState,
+        Path((user_id, machine_id)): Path<(UserIdInDb, uuid::Uuid)>,
+    ) -> StatusCode {
+        let Some(session) = client_mgr.get_session_by_machine_id(user_id, &machine_id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        session.retry_config().await;
+        StatusCode::NO_CONTENT
     }
 
     async fn handle_remove_network_instance_internal(
@@ -815,6 +830,10 @@ impl NetworkApi {
                     .get(Self::handle_list_network_instance_ids_internal),
             )
             .route(
+                "/api/internal/users/{user-id}/machines/{machine-id}/config-retry",
+                post(Self::handle_retry_config_internal),
+            )
+            .route(
                 "/api/internal/users/{user-id}/machines/{machine-id}/networks/{inst-id}",
                 delete(Self::handle_remove_network_instance_internal),
             )
@@ -830,6 +849,10 @@ impl NetworkApi {
             .route(
                 "/api/v1/machines/{machine-id}",
                 delete(Self::handle_delete_machine),
+            )
+            .route(
+                "/api/v1/machines/{machine-id}/config-retry",
+                post(Self::handle_retry_config),
             )
             .route(
                 "/api/v1/machines/{machine-id}/alias",
@@ -888,7 +911,7 @@ mod tests {
 
         use easytier::{
             common::config::NetworkConfigExt as _, instance::factory::native_instance_manager,
-            web_client::WebClient,
+            proto::web::config_status::Phase, web_client::WebClient,
         };
         use easytier_core::{
             connectivity::protocol::raw::TunnelDialer,
@@ -970,7 +993,8 @@ mod tests {
                     valid: true,
                     pre_approved: true,
                     binding_version: 0,
-                    config_revision: "revision-1".to_owned(),
+                    config_revision: (request.persisted_config_revision.clone())
+                        .unwrap_or_else(|| "revision-1".to_owned()),
                 })
             }
         }
@@ -998,7 +1022,10 @@ mod tests {
             db.clone(),
             None,
             HeartbeatPolicy::from_millis(1_000, 10_000).unwrap(),
-            Arc::new(crate::FeatureFlags::default()),
+            Arc::new(crate::FeatureFlags {
+                config_confirm_timeout_secs: 3,
+                ..Default::default()
+            }),
             Arc::new(
                 WebhookConfig::new(None, None, None, None, None).with_handler(webhook.clone()),
             ),
@@ -1022,19 +1049,22 @@ mod tests {
             "networking_method": "Standalone", "no_tun": true,
             "disable_ipv6": true, "multi_thread": false,
         });
-        manager
-            .reconcile_managed_network_configs(
+        let managed = |network_config: serde_json::Value| ManagedNetworkConfig {
+            instance_id: network_config["instance_id"].as_str().unwrap().to_owned(),
+            network_config,
+        };
+        let publish = async |configs: Vec<_>, revision: &str| {
+            (manager.reconcile_managed_network_configs(
                 user_id,
                 machine_id,
-                vec![ManagedNetworkConfig {
-                    instance_id: instance_id.to_string(),
-                    network_config: desired.clone(),
-                }],
-                Some("revision-1".to_owned()),
+                configs,
+                Some(revision.to_owned()),
                 None,
-            )
+            ))
             .await
-            .unwrap();
+            .unwrap()
+        };
+        publish(vec![managed(desired.clone())], "revision-1").await;
         wait_until(|| async { webhook.0.lock().unwrap().as_deref() == Some("revision-1") }).await;
 
         // External Console authentication does not populate central devices.
@@ -1102,7 +1132,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let mut drifted = desired;
+        let mut drifted = desired.clone();
         drifted["network_name"] = serde_json::json!("runtime-only-change");
         let response = NetworkApi::build_route_internal()
             .with_state(manager.clone())
@@ -1132,6 +1162,38 @@ mod tests {
                 .as_deref(),
             Some("revision-1")
         );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let session = manager
+            .get_session_by_machine_id(user_id, &machine_id)
+            .unwrap();
+        let req = async || session.get_heartbeat_req().await.unwrap();
+        let status = async || req().await.config_status.unwrap_or_default();
+        assert_eq!(req().await.support_config_confirm, Some(true));
+        assert_eq!(status().await.phase(), Phase::Applied);
+        assert!(core.instance(instance_id).is_some());
+
+        let mut renamed = drifted.clone();
+        renamed["network_name"] = serde_json::json!("half-applied");
+        let mut broken = drifted;
+        broken["instance_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        broken["listener_urls"] = serde_json::json!(["not a url"]);
+        publish([renamed, broken].map(managed).into(), "revision-2").await;
+        wait_until(|| async {
+            let config = core
+                .config(instance_id)
+                .map(|c| NetworkConfig::new_from_config(&c));
+            status().await.phase() == Phase::RolledBack
+                && config.is_some_and(|c| c.unwrap().network_name.unwrap() == "managed-network")
+        })
+        .await;
+        assert_eq!(status().await.reason, "confirm_timeout");
+
+        publish(vec![managed(desired)], "revision-3").await;
+        wait_until(|| async {
+            let status = status().await;
+            status.revision == "revision-3" && status.phase() == Phase::Applied
+        })
+        .await;
         drop(client);
         manager
             .disconnect_session_by_machine_id(user_id, &machine_id)

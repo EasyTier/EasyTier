@@ -72,6 +72,7 @@ async fn request_heartbeat_validation(
         applied_config_revision: input.applied_config_revision.as_deref().map(str::to_string),
         applied_config_revision_known: input.applied_config_revision_known,
         failed_instance_ids: input.failed_instance_ids.to_vec(),
+        config_status: input.req.config_status.clone(),
     };
     let resp = input
         .webhook_config
