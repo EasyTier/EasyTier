@@ -4,6 +4,8 @@
 //! and derivation behavior that depends on peer-domain logic stays in
 //! `crate::peers`.
 
+use std::{collections::BTreeMap, net::Ipv4Addr};
+
 use anyhow::Context as _;
 use cidr::Ipv6Cidr;
 use easytier_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
@@ -230,6 +232,14 @@ pub struct HostRoutingPolicy {
     pub local_exit_node_fallback: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerPathMode {
+    ForceP2p,
+    ForceRelay,
+    PreferP2p,
+    PreferRelay,
+}
+
 /// One normalized peer configuration version submitted by a host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRuntimeSnapshot {
@@ -237,6 +247,8 @@ pub struct PeerRuntimeSnapshot {
     pub easytier_version: String,
     pub avoid_relay_data_preference: bool,
     pub flags: Flags,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_path_modes: BTreeMap<Ipv4Addr, PeerPathMode>,
     pub pinned_peers: Vec<(url::Url, Option<String>)>,
     pub peer_group_memberships: Vec<PeerGroupIdentity>,
     pub acl_group_declarations: Vec<PeerGroupIdentity>,
@@ -253,6 +265,7 @@ impl PeerRuntimeSnapshot {
             easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
             avoid_relay_data_preference,
             flags,
+            peer_path_modes: BTreeMap::new(),
             pinned_peers: Vec::new(),
             peer_group_memberships: Vec::new(),
             acl_group_declarations: Vec::new(),

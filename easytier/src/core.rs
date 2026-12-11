@@ -5,8 +5,7 @@ use crate::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
             LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
-            load_config_from_file, load_toml_config_from_path,
-            load_toml_config_from_str_with_source, parse_mapped_listener_urls,
+            load_config_from_file, parse_mapped_listener_urls,
         },
         constants::EASYTIER_VERSION,
         log,
@@ -36,7 +35,6 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use strum::VariantArray;
-use tokio::io::AsyncReadExt;
 
 use crate::tunnel::IpScheme;
 #[cfg(feature = "jemalloc-prof")]
@@ -349,6 +347,30 @@ struct NetworkOptions {
     exit_nodes: Vec<IpAddr>,
 
     #[arg(
+        long, env = "ET_FORCE_P2P_PEERS", value_delimiter = ',', num_args = 0..,
+        help = t!("core_clap.force_p2p_peers").to_string()
+    )]
+    force_p2p_peers: Option<Vec<String>>,
+
+    #[arg(
+        long, env = "ET_FORCE_RELAY_PEERS", value_delimiter = ',', num_args = 0..,
+        help = t!("core_clap.force_relay_peers").to_string()
+    )]
+    force_relay_peers: Option<Vec<String>>,
+
+    #[arg(
+        long, env = "ET_PREFER_P2P_PEERS", value_delimiter = ',', num_args = 0..,
+        help = t!("core_clap.prefer_p2p_peers").to_string()
+    )]
+    prefer_p2p_peers: Option<Vec<String>>,
+
+    #[arg(
+        long, env = "ET_PREFER_RELAY_PEERS", value_delimiter = ',', num_args = 0..,
+        help = t!("core_clap.prefer_relay_peers").to_string()
+    )]
+    prefer_relay_peers: Option<Vec<String>>,
+
+    #[arg(
         long,
         visible_alias = "routes",
         env = "ET_MANUAL_ROUTES",
@@ -517,6 +539,28 @@ struct RpcPortalOptions {
 }
 
 impl Cli {
+    fn config_files(&self, include_dir: bool) -> anyhow::Result<Vec<(PathBuf, ConfigFileSource)>> {
+        let mut paths: Vec<_> = self
+            .config_file
+            .iter()
+            .flatten()
+            .cloned()
+            .map(|path| (path, ConfigFileSource::CliConfigFile))
+            .collect();
+        if let Some(dir) = self.config_dir.as_ref().filter(|_| include_dir) {
+            if !dir.is_dir() {
+                anyhow::bail!("config_dir {} is not a directory", dir.display());
+            }
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "toml") {
+                    paths.push((path, ConfigFileSource::ConfigDir));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
     fn take_runtime_thread_count(&mut self) -> u32 {
         let count = self
             .network_options
@@ -965,6 +1009,10 @@ impl NetworkOptions {
             cfg.set_exit_nodes(self.exit_nodes.clone());
         }
 
+        if self.has_peer_path_overrides() {
+            self.merge_peer_paths(cfg)?;
+        }
+
         let mut old_tcp_whitelist = cfg.get_tcp_whitelist();
         old_tcp_whitelist.extend(self.tcp_whitelist.clone());
         cfg.set_tcp_whitelist(old_tcp_whitelist);
@@ -1003,6 +1051,35 @@ impl NetworkOptions {
             }
         }
         Ok(())
+    }
+
+    fn has_peer_path_overrides(&self) -> bool {
+        self.force_p2p_peers.is_some()
+            || self.force_relay_peers.is_some()
+            || self.prefer_p2p_peers.is_some()
+            || self.prefer_relay_peers.is_some()
+    }
+
+    fn merge_peer_paths(&self, cfg: &TomlConfigLoader) -> anyhow::Result<()> {
+        let mut paths = cfg.get_peer_paths();
+        for (option, peers) in [
+            (&self.force_p2p_peers, &mut paths.force_p2p_peers),
+            (&self.force_relay_peers, &mut paths.force_relay_peers),
+            (&self.prefer_p2p_peers, &mut paths.prefer_p2p_peers),
+            (&self.prefer_relay_peers, &mut paths.prefer_relay_peers),
+        ] {
+            if let Some(value) = option {
+                *peers = value
+                    .iter()
+                    .filter(|addr| !addr.is_empty())
+                    .map(|addr| {
+                        addr.parse()
+                            .with_context(|| format!("invalid peer IPv4 address: {addr}"))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+            }
+        }
+        cfg.set_peer_paths(paths)
     }
 }
 
@@ -1190,6 +1267,13 @@ fn parse_cli() -> Cli {
     let matches = cli_command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     cli.network_options.flags = flags_from(&matches).unwrap_or_else(|error| error.exit());
+    if cli.network_options.has_peer_path_overrides()
+        && let Err(error) = cli
+            .network_options
+            .merge_peer_paths(&TomlConfigLoader::default())
+    {
+        clap::Error::raw(clap::error::ErrorKind::ValueValidation, error).exit();
+    }
     // for --stun-servers="", we want vec![], but clap will give vec![""], hack for that
     if let Some(stun_servers) = &mut cli.network_options.stun_servers {
         stun_servers.retain(|s| !s.trim().is_empty());
@@ -1301,6 +1385,7 @@ async fn run_with_manager(
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    let config_files = cli.config_files(true)?;
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
@@ -1343,37 +1428,8 @@ async fn run_with_manager(
     };
 
     let explicit_config_file_count = cli.config_file.as_ref().map_or(0, |files| files.len());
-    let mut config_dir_file_count = 0;
-    let mut config_files = if let Some(v) = cli.config_file {
-        v.iter()
-            .cloned()
-            .map(|path| (path, ConfigFileSource::CliConfigFile))
-            .collect()
-    } else {
-        vec![]
-    };
-    if let Some(config_dir) = cli.config_dir.as_ref() {
-        if !config_dir.is_dir() {
-            anyhow::bail!("config_dir {} is not a directory", config_dir.display());
-        }
-
-        for entry in std::fs::read_dir(config_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension() else {
-                continue;
-            };
-            if ext != "toml" {
-                continue;
-            }
-            config_dir_file_count += 1;
-            config_files.push((path, ConfigFileSource::ConfigDir));
-        }
-    }
     let config_file_count = config_files.len();
+    let config_dir_file_count = config_file_count - explicit_config_file_count;
     let mut crate_cli_network = {
         if cli.daemon {
             false
@@ -1605,22 +1661,22 @@ pub async fn main() -> ExitCode {
 
 async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
     // Check if a config file is provided
-    let config_files = cli
+    let explicit_files = cli
         .config_file
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("--config-file is required when using --check-config"))?;
 
-    for config_file in config_files {
-        if config_file == &PathBuf::from("-") {
-            let mut stdin = String::new();
-            _ = tokio::io::stdin()
-                .read_to_string(&mut stdin)
-                .await
-                .context("failed to read config from stdin")?;
-            load_toml_config_from_str_with_source("stdin", stdin.as_str())?;
-        } else {
-            load_toml_config_from_path(config_file)?;
-        };
+    let options = &cli.network_options;
+    let overrides = options.has_peer_path_overrides();
+    // Plain --check-config validates only the supplied files, without expanding variables.
+    let files = cli.config_files(overrides)?;
+    let dir_count = files.len() - explicit_files.len();
+    for (path, source) in files {
+        let (cfg, _) =
+            load_config_from_file(&path, None, !overrides || cli.disable_env_parsing).await?;
+        if overrides && options.can_merge(&cfg, source, explicit_files.len(), dir_count) {
+            options.merge_peer_paths(&cfg)?;
+        }
     }
 
     Ok(())
@@ -1634,6 +1690,58 @@ mod tests {
     /// Parses the flags the way the binary does.
     fn parse_flags(argv: &[&str]) -> Result<FlagsPatch, clap::Error> {
         flags_from(&cli_command().try_get_matches_from(argv)?)
+    }
+
+    #[test]
+    fn peer_path_cli_merges_lists_before_checking_conflicts() {
+        use easytier_core::config::peers::PeerPathMode::*;
+        use easytier_core::instance::CoreInstanceConfig;
+        use std::net::Ipv4Addr;
+
+        let config = TomlConfigLoader::new_from_str("prefer_relay_peers = ['192.0.2.4']").unwrap();
+        let apply = |args: &str| {
+            Cli::try_parse_from(std::iter::once("easytier").chain(args.split_whitespace()))
+                .unwrap()
+                .network_options
+                .merge_into(&config)
+        };
+        assert!(apply("--force-p2p-peers 192.0.2.4").is_err());
+        apply("--force-p2p-peers 192.0.2.1,192.0.2.5 --force-relay-peers 192.0.2.2 --prefer-p2p-peers 192.0.2.3").unwrap();
+        let round_trip = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let modes = CoreInstanceConfig::from_toml(&round_trip)
+            .unwrap()
+            .peer
+            .snapshot
+            .peer_path_modes;
+        assert_eq!(modes.len(), 5);
+        for (i, mode) in [ForceP2p, ForceRelay, PreferP2p, PreferRelay, ForceP2p]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(modes[&Ipv4Addr::new(192, 0, 2, i as u8 + 1)], mode);
+        }
+        apply("--prefer-relay-peers --force-p2p-peers 192.0.2.4").unwrap();
+        assert!(config.get_peer_paths().prefer_relay_peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_config_validates_peer_paths_only_for_selected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("network.toml");
+        std::fs::write(&file, "force_relay_peers = ['192.0.2.1']").unwrap();
+        let mut cli = Cli::try_parse_from([
+            "easytier",
+            "--check-config",
+            "--config-file",
+            file.to_str().unwrap(),
+            "--force-p2p-peers",
+            "192.0.2.1",
+        ])
+        .unwrap();
+        let err = validate_config(&cli).await.unwrap_err();
+        assert!(err.to_string().contains("peer 192.0.2.1 is in both"));
+        cli.config_file.as_mut().unwrap().push(file);
+        validate_config(&cli).await.unwrap();
     }
 
     #[test]

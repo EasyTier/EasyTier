@@ -1058,13 +1058,14 @@ impl PeerConn {
         Ok(msg)
     }
 
-    async fn do_noise_handshake_as_server<Fn>(
+    async fn do_noise_handshake_as_server<Fn, Fut>(
         &mut self,
         first_msg1: ZCPacket,
         mut handshake_recved: Fn,
     ) -> Result<NoiseHandshakeResult, Error>
     where
-        Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
+        Fn: FnMut(&mut PeerConn, &str, PeerId) -> Fut + Send,
+        Fut: Future<Output = Result<(), Error>> + Send,
     {
         let prologue = b"easytier-peerconn-noise".to_vec();
 
@@ -1094,7 +1095,7 @@ impl PeerConn {
         self.record_control_rx(&remote_network_name, first_msg1_len);
 
         // this may update my peer id
-        handshake_recved(self, &remote_network_name)?;
+        handshake_recved(self, &remote_network_name, remote_peer_id).await?;
 
         let server_network_name = self.context.network_name();
         let name_matches = msg1_pb.a_network_name == server_network_name;
@@ -1256,12 +1257,13 @@ impl PeerConn {
     }
 
     #[tracing::instrument(skip(handshake_recved))]
-    pub async fn do_handshake_as_server_ext<Fn>(
+    pub async fn do_handshake_as_server_ext<Fn, Fut>(
         &mut self,
         mut handshake_recved: Fn,
     ) -> Result<(), Error>
     where
-        Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
+        Fn: FnMut(&mut PeerConn, &str, PeerId) -> Fut + Send,
+        Fut: Future<Output = Result<(), Error>> + Send,
     {
         let first_pkt = timeout(
             Duration::from_secs(5),
@@ -1289,7 +1291,7 @@ impl PeerConn {
             self.is_client = Some(false);
         } else if hdr.packet_type == PacketType::HandShake as u8 {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
-            handshake_recved(self, &rsp.network_name)?;
+            handshake_recved(self, &rsp.network_name, rsp.my_peer_id).await?;
             tracing::info!("handshake request: {:?}", rsp);
             self.record_control_rx(&rsp.network_name, first_pkt.buf_len() as u64);
             self.info = Some(rsp);

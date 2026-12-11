@@ -264,6 +264,7 @@ impl CoreInstanceConfig {
                 network_identity: identity,
                 stun_info: Default::default(),
                 flags: flags.clone(),
+                peer_path_modes: config.get_peer_paths().modes()?,
                 secure_mode: config.get_secure_mode(),
                 host_routing: host.host_routing,
                 acl: acl.clone(),

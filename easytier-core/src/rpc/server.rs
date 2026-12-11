@@ -231,7 +231,12 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        let controller = crate::proto::rpc_types::controller::BaseController {
+            from_peer: Some(packet.from_peer),
+            tunnel_info,
+            ..Default::default()
+        };
+        dispatch_request(reg.as_ref(), descriptor, rpc_request, controller).await
     }
 
     async fn handle_rpc(

@@ -165,7 +165,7 @@ async fn handshake(client: &mut PeerConn, server: &mut PeerConn) {
     let (client_result, server_result) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             client.do_handshake_as_client(),
-            server.do_handshake_as_server_ext(|_, _| Ok(())),
+            server.do_handshake_as_server_ext(|_, _, _| async { Ok(()) }),
         )
     })
     .await

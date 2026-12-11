@@ -11,6 +11,7 @@ use std::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use futures::{FutureExt, future::ready};
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
@@ -24,7 +25,7 @@ use crate::{
     config::{
         P2pPolicyFlags, PeerId, ProxyNetworkConfig,
         peers::{
-            AclRuleConfig, HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig,
+            AclRuleConfig, HostRoutingPolicy, PeerGroupIdentity, PeerPathMode, PeerRuntimeConfig,
             PeerRuntimeSnapshot,
         },
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
@@ -414,6 +415,7 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
     let peer_id = peer_conn.get_peer_id();
+    peer_map.check_direct_connection(peer_id).await?;
     peer_map.add_new_peer_conn(peer_conn).await?;
     Ok(peer_id)
 }
@@ -1512,6 +1514,16 @@ impl PeerManagerCore {
         self.context.flags().disable_tcp_hole_punching
     }
 
+    pub(crate) fn peer_path_mode(&self, ip: Ipv4Addr) -> Option<PeerPathMode> {
+        self.context.peer_path_mode(ip)
+    }
+
+    pub(crate) async fn has_relay_path(&self, peer_id: PeerId) -> bool {
+        relay_gateway(&self.peers, &self.foreign_network_client, peer_id)
+            .await
+            .is_some()
+    }
+
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
         self.peers.clone()
     }
@@ -2074,9 +2086,10 @@ impl PeerConnectionAdmission {
         );
         let mut reserved_peer_id_network_name = None;
         let handshake_ret = conn
-            .do_handshake_as_server_ext(|peer, network_name: &str| {
+            .do_handshake_as_server_ext(|peer, network_name, remote_peer_id| {
                 if network_name == self.context.network_identity().network_name {
-                    return Ok(());
+                    // A successful reply makes legacy peers install the direct connection.
+                    return self.peers.check_direct_connection(remote_peer_id).left_future();
                 }
 
                 let mut peer_id = self
@@ -2101,7 +2114,7 @@ impl PeerConnectionAdmission {
                     peer.get_my_peer_id(), peer_id
                 );
 
-                Ok(())
+                ready(Ok(())).right_future()
             })
             .await;
 
@@ -2333,9 +2346,10 @@ impl PeerMaintenanceTasks {
 
     async fn spawn_clean_peer_without_conn_routine(&self, tasks: &Mutex<JoinSet<()>>) {
         let peer_map = self.peer_map.clone();
+        let context = self.context.clone();
         tasks.lock().await.spawn(async move {
             loop {
-                peer_map.clean_peer_without_conn().await;
+                peer_map.clean_peers(context.has_forced_peer_paths()).await;
                 crate::foundation::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
@@ -2477,6 +2491,19 @@ pub(crate) struct PeerOutboundPacketRouter {
 }
 
 impl PeerOutboundPacketRouter {
+    async fn policy_for_destination(
+        &self,
+        dst_peer_id: PeerId,
+        mut policy: PeerPacketPolicy,
+    ) -> Result<PeerPacketPolicy, Error> {
+        if let Some(mode) = self.peers.path_mode(dst_peer_id).await? {
+            policy.mode = Some(mode);
+            policy.lazy_p2p = false;
+            policy.p2p_only = mode == PeerPathMode::ForceP2p;
+        }
+        Ok(policy)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         my_peer_id: PeerId,
@@ -2599,12 +2626,18 @@ impl PeerOutboundPacketRouter {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
-        let Some(next_hop_id) = self
-            .route
-            .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
-            .await
-        else {
+        let next_hop = if let Some(mode) = peer_info
+            .ipv4_addr
+            .and_then(|ip| self.context.peer_path_mode(ip.into()))
+        {
+            selected_gateway(&self.peers, &self.foreign_network_client, dst_peer_id, mode).await
+        } else {
+            let policy = get_next_hop_policy(self.context.flags().latency_first);
+            self.route
+                .get_next_hop_with_policy(dst_peer_id, policy)
+                .await
+        };
+        let Some(next_hop_id) = next_hop else {
             return false;
         };
 
@@ -2645,7 +2678,9 @@ impl PeerOutboundPacketRouter {
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
     ) -> Result<(), Error> {
-        let packet_policy = self.context.packet_policy();
+        let packet_policy = self
+            .policy_for_destination(dst_peer_id, self.context.packet_policy())
+            .await?;
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
@@ -2677,7 +2712,7 @@ impl PeerOutboundPacketRouter {
             Some(&self.traffic_metrics),
             msg,
             dst_peer_id,
-            packet_policy.p2p_only,
+            packet_policy,
         )
         .await;
         if result.is_ok() {
@@ -2828,6 +2863,9 @@ impl PeerOutboundPacketRouter {
         let packet_policy = self.context.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
+            let packet_policy = self
+                .policy_for_destination(cur_to_peer_id, packet_policy)
+                .await?;
             self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
             return send_msg_internal(
                 self.peers.as_ref(),
@@ -2836,7 +2874,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 cur_to_peer_id,
-                packet_policy.p2p_only,
+                packet_policy,
             )
             .await;
         }
@@ -2877,6 +2915,13 @@ impl PeerOutboundPacketRouter {
         let total_dst_peers = dst_peers.len();
         let should_mark_recent_traffic = should_mark_recent_traffic_for_fanout(total_dst_peers);
         for (i, peer_id) in dst_peers.iter().enumerate() {
+            let packet_policy = match self.policy_for_destination(*peer_id, packet_policy).await {
+                Ok(policy) => policy,
+                Err(err) => {
+                    errs.push(err);
+                    continue;
+                }
+            };
             if should_mark_recent_traffic {
                 self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
             }
@@ -2915,7 +2960,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 *peer_id,
-                packet_policy.p2p_only,
+                packet_policy,
             )
             .await
             {
@@ -3052,6 +3097,14 @@ impl PeerPacketRouter {
         tracing::trace!("start_peer_recv");
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
             let (ret, ingress) = envelope.into_parts();
+            if self.context.has_peer_path_modes()
+                && is_relay_data_zc_packet(&ret)
+                && let Some((neighbor, _)) = ingress.peer_connection()
+                && !self.foreign_client.has_next_hop(neighbor)
+                && !self.peers.allows_direct_data(neighbor).await
+            {
+                continue;
+            }
             let disable_relay_data = self.context.disable_relay_data();
             let destination_is_attached = ret
                 .peer_manager_header()
@@ -3191,6 +3244,13 @@ impl PeerPacketRouter {
             } else {
                 None
             };
+            let mut policy = PeerPacketPolicy::default();
+            if from_peer_id == self.my_peer_id && is_relay_data_zc_packet(&ret) {
+                let Ok(mode) = self.peers.path_mode(to_peer_id).await else {
+                    return;
+                };
+                policy.mode = mode;
+            }
             let ret = send_msg_internal(
                 self.peers.as_ref(),
                 &self.foreign_client,
@@ -3198,13 +3258,28 @@ impl PeerPacketRouter {
                 tx_metrics,
                 ret,
                 to_peer_id,
-                false,
+                policy,
             )
             .await;
             if ret.is_err() {
                 tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
             }
         } else {
+            if is_relay_data_zc_packet(&ret) {
+                let direct = ingress
+                    .peer_connection()
+                    .is_some_and(|(peer, _)| peer == from_peer_id);
+                let mode = self.peers.path_mode(from_peer_id).await;
+                if let Ok(Some(mode)) = mode {
+                    tracing::trace!(target: "easytier_core::peers::path", from_peer_id, ?mode, direct, "received business packet");
+                }
+                match mode {
+                    Err(_) => return,
+                    Ok(Some(PeerPathMode::ForceP2p)) if !direct => return,
+                    Ok(Some(PeerPathMode::ForceRelay)) if direct => return,
+                    _ => {}
+                }
+            }
             for packet in ret.into_batch() {
                 self.handle_local_packet(packet).await;
             }
@@ -3539,6 +3614,42 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+async fn relay_gateway(
+    peers: &PeerMap,
+    foreign: &ForeignNetworkClient,
+    dst: PeerId,
+) -> Option<PeerId> {
+    let hop = peers.get_gateway_peer_id(dst, NextHopPolicy::Relay).await?;
+    if let Some(peer) = peers.get_peer_by_id(hop) {
+        return (peer.has_live_conns() && peers.allows_direct_data(hop).await).then_some(hop);
+    }
+    foreign
+        .get_peer_map()
+        .get_peer_by_id(hop)
+        .filter(|peer| peer.has_live_conns())
+        .map(|_| hop)
+}
+
+async fn selected_gateway(
+    peers: &PeerMap,
+    foreign: &ForeignNetworkClient,
+    dst: PeerId,
+    mode: PeerPathMode,
+) -> Option<PeerId> {
+    let direct = peers
+        .get_peer_by_id(dst)
+        .is_some_and(|peer| peer.has_live_conns())
+        .then_some(dst);
+    match mode {
+        PeerPathMode::ForceP2p => direct,
+        PeerPathMode::PreferP2p if direct.is_some() => direct,
+        PeerPathMode::PreferRelay => relay_gateway(peers, foreign, dst).await.or(direct),
+        PeerPathMode::ForceRelay | PeerPathMode::PreferP2p => {
+            relay_gateway(peers, foreign, dst).await
+        }
+    }
+}
+
 pub(crate) async fn send_msg_internal(
     peers: &PeerMap,
     foreign_network_client: &Arc<ForeignNetworkClient>,
@@ -3546,14 +3657,15 @@ pub(crate) async fn send_msg_internal(
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
     msg: ZCPacket,
     dst_peer_id: PeerId,
-    p2p_only: bool,
+    packet_policy: PeerPacketPolicy,
 ) -> Result<(), Error> {
+    let mode = packet_policy.mode;
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    let latency_first_gateway = if mode.is_none() && is_latency_first {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
             .await
@@ -3562,15 +3674,38 @@ pub(crate) async fn send_msg_internal(
         None
     };
     let send_result = async {
+        if let Some(mode) = mode {
+            let hop = selected_gateway(peers, foreign_network_client, dst_peer_id, mode)
+                .await
+                .ok_or(Error::PeerNoConnectionError(dst_peer_id))?;
+            let mut msg = msg;
+            if hop == dst_peer_id {
+                if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+                    let Some(unsent) = peer.try_send_msg(msg).await? else {
+                        tracing::trace!(target: "easytier_core::peers::path", dst_peer_id, ?mode, "sending business packet directly");
+                        return Ok(());
+                    };
+                    msg = unsent;
+                }
+                if mode == PeerPathMode::ForceP2p {
+                    return Err(Error::PeerNoConnectionError(dst_peer_id));
+                }
+            }
+            return relay_peer_map
+                .send_msg(msg, dst_peer_id, NextHopPolicy::Relay)
+                .await;
+        }
         if let Some(gateway) = latency_first_gateway
             && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
         {
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
-        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id)
+            && (!is_relay_data_zc_packet(&msg) || peers.allows_direct_data(dst_peer_id).await)
+        {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
-                Some(_) if p2p_only => {
+                Some(_) if packet_policy.p2p_only => {
                     return Err(Error::PeerNoConnectionError(dst_peer_id));
                 }
                 Some(msg) => msg,

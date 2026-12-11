@@ -141,6 +141,32 @@ sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNo
 
 Once your network is set up successfully, you can easily configure it to start automatically on system boot. Refer to the [One-Click Register Service guide](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) for step-by-step instructions on registering EasyTier as a system service.
 
+#### Choose a path for individual peers
+
+Set these top-level TOML lists to the peers' virtual IPv4 addresses, before any
+table such as `[flags]`. Restart the local instance to apply the policy.
+
+```toml
+force_p2p_peers = ["192.0.2.11"]
+force_relay_peers = ["192.0.2.12"]
+prefer_p2p_peers = ["192.0.2.13"]
+prefer_relay_peers = ["192.0.2.14"]
+```
+
+| CLI option | Local business traffic |
+| --- | --- |
+| `--force-p2p-peers` | Actively seek a direct connection. Until one is available, neither send nor deliver relayed data. |
+| `--force-relay-peers` | Use a relay in both directions and close direct connections to the peer. Without a relay, the peer is unreachable. |
+| `--prefer-p2p-peers` | Actively seek a direct connection and send through it when available. Relay during an outage. |
+| `--prefer-relay-peers` | Send through an available relay even when directly connected. Otherwise seek and use a direct connection. |
+
+Each option takes comma-separated addresses. Lists default to empty and cannot overlap.
+Listed peers override local `lazy_p2p`, `disable_p2p` and `p2p_only` decisions. This client can initiate a connection without changing the flags advertised to older peers. Remote restrictions still apply. Other peers keep their usual behavior.
+
+Preferences accept incoming data on either path and switch back when the preferred path returns. Routing selects the relay.
+Control traffic can use either path, including while route discovery identifies a new peer. Older peers can still send data the local policy rejects.
+A direct tunnel in the peer list does not mean traffic uses it. Set `RUST_LOG=easytier_core::peers::path=trace` to see the path of individual packets.
+
 #### Decentralized Networking
 
 EasyTier is fundamentally decentralized, with no distinction between server and client. As long as one device can communicate with any node in the virtual network, it can join the virtual network. Here's how to set up a decentralized network:

@@ -62,7 +62,8 @@ impl PeerContext for LimitedPeerContext {
 impl PeerConn {
     #[tracing::instrument]
     async fn do_handshake_as_server(&mut self) -> Result<(), Error> {
-        self.do_handshake_as_server_ext(|_, _| Ok(())).await
+        self.do_handshake_as_server_ext(|_, _, _| async { Ok(()) })
+            .await
     }
 }
 

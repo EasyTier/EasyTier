@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::PeerId,
+    config::{PeerId, peers::PeerPathMode},
     foundation::small_map_shard_amount,
     packet::ZCPacket,
     peers::{
@@ -81,14 +81,12 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
+        if let Some(peer) = self.get_peer_by_id(peer_id) {
+            peer.add_peer_conn(peer_conn).await?;
+        } else {
             let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
             new_peer.add_peer_conn(peer_conn).await?;
             self.add_new_peer(new_peer).await;
-        } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
         }
         Ok(())
     }
@@ -201,7 +199,7 @@ impl PeerMap {
         policy: NextHopPolicy,
     ) -> Option<PeerId> {
         if dst_peer_id == self.my_peer_id {
-            return Some(dst_peer_id);
+            return (!matches!(policy, NextHopPolicy::Relay)).then_some(dst_peer_id);
         }
 
         if matches!(policy, NextHopPolicy::LeastHop)
@@ -217,6 +215,8 @@ impl PeerMap {
             if let Some(gateway_peer_id) = route
                 .get_next_hop_with_policy(dst_peer_id, policy.clone())
                 .await
+                && (!matches!(policy, NextHopPolicy::Relay)
+                    || (gateway_peer_id != dst_peer_id && gateway_peer_id != self.my_peer_id))
             {
                 // NOTIC: for foreign network, gateway_peer_id may not connect to me
                 return Some(gateway_peer_id);
@@ -282,6 +282,35 @@ impl PeerMap {
             }
         }
         None
+    }
+
+    pub(crate) async fn path_mode(&self, peer_id: PeerId) -> Result<Option<PeerPathMode>, Error> {
+        if self.is_self(peer_id) || !self.context.has_peer_path_modes() {
+            return Ok(None);
+        }
+        match self.get_route_peer_info(peer_id).await {
+            Some(info) if info.version != 0 => Ok(info
+                .ipv4_addr
+                .and_then(|ip| self.context.peer_path_mode(ip.into()))),
+            // Legacy handshakes have no virtual IP. Until route sync identifies the
+            // peer, control packets can pass but business data cannot assume Default.
+            _ if self.context.has_forced_peer_paths() => Err(Error::PeerNoConnectionError(peer_id)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn check_direct_connection(&self, peer_id: PeerId) -> Result<(), Error> {
+        if matches!(
+            self.path_mode(peer_id).await,
+            Ok(Some(PeerPathMode::ForceRelay))
+        ) {
+            return Err(Error::PeerNoConnectionError(peer_id));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn allows_direct_data(&self, peer_id: PeerId) -> bool {
+        matches!(self.path_mode(peer_id).await, Ok(mode) if mode != Some(PeerPathMode::ForceRelay))
     }
 
     pub async fn get_origin_my_peer_id(
@@ -392,17 +421,21 @@ impl PeerMap {
     }
 
     pub async fn clean_peer_without_conn(&self) {
-        let mut to_remove = vec![];
+        self.clean_peers(false).await;
+    }
 
+    pub(crate) async fn clean_peers(&self, enforce_forced_paths: bool) {
         for peer_id in self.list_peers() {
             let conns = self.list_peer_conns(peer_id).await;
-            if conns.is_none() || conns.as_ref().unwrap().is_empty() {
-                to_remove.push(peer_id);
+            if conns.is_none_or(|conns| conns.is_empty())
+                || (enforce_forced_paths
+                    && matches!(
+                        self.path_mode(peer_id).await,
+                        Ok(Some(PeerPathMode::ForceRelay))
+                    ))
+            {
+                self.close_peer(peer_id).await.unwrap();
             }
-        }
-
-        for peer_id in to_remove {
-            self.close_peer(peer_id).await.unwrap();
         }
     }
 
@@ -582,7 +615,7 @@ mod tests {
             let mut server = PeerConn::new(peer_id, context.clone(), right, sessions.clone());
             let (left, right) = tokio::join!(
                 client.do_handshake_as_client(),
-                server.do_handshake_as_server_ext(|_, _| Ok(())),
+                server.do_handshake_as_server_ext(|_, _, _| async { Ok(()) }),
             );
             left.unwrap();
             right.unwrap();
@@ -617,13 +650,29 @@ mod tests {
                     protocol: 6,
                 }),
             ] {
-                for p2p_only in [true, false] {
+                for (p2p_only, mode) in [
+                    (true, None),
+                    (false, None),
+                    (true, Some(PeerPathMode::ForceP2p)),
+                    (false, Some(PeerPathMode::PreferP2p)),
+                ] {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
                     packet.flow_key = flow_key;
-                    let result =
-                        send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
-                            .await;
+                    let result = send_msg_internal(
+                        &peers,
+                        &foreign,
+                        &relay,
+                        None,
+                        packet,
+                        2,
+                        crate::peers::context::PeerPacketPolicy {
+                            p2p_only,
+                            mode,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                     if !direct && p2p_only {
                         assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
                         continue;

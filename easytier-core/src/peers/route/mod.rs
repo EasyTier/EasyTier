@@ -32,6 +32,8 @@ pub enum NextHopPolicy {
     #[default]
     LeastHop,
     LeastCost,
+    /// Local first hop for business traffic that must use a relay.
+    Relay,
 }
 
 pub type ForeignNetworkRouteInfoMap =

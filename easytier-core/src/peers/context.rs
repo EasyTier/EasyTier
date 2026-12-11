@@ -1,6 +1,6 @@
 use std::{
-    collections::HashMap,
-    net::IpAddr,
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -22,7 +22,9 @@ use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
-    config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
+    config::peers::{
+        HostRoutingPolicy, PeerGroupIdentity, PeerPathMode, PeerRuntimeConfig, PeerRuntimeSnapshot,
+    },
     config::runtime::CoreRuntimeConfigStore,
     config::{
         CoreConfig, IpPrefix, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig,
@@ -76,6 +78,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub network_identity: NetworkIdentity,
     pub stun_info: StunInfo,
     pub flags: Flags,
+    pub peer_path_modes: BTreeMap<Ipv4Addr, PeerPathMode>,
     pub secure_mode: Option<SecureModeConfig>,
     pub host_routing: HostRoutingPolicy,
     pub acl: Option<Acl>,
@@ -125,6 +128,7 @@ impl PeerRuntimeSnapshot {
             network_identity,
             stun_info,
             flags,
+            peer_path_modes,
             secure_mode,
             host_routing,
             acl,
@@ -185,6 +189,7 @@ impl PeerRuntimeSnapshot {
             easytier_version,
             avoid_relay_data_preference,
             flags,
+            peer_path_modes,
             pinned_peers,
             peer_group_memberships,
             acl_group_declarations,
@@ -525,6 +530,7 @@ impl Default for TrustedKeyMapManager {
 /// this as a core-wide global context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PeerPacketPolicy {
+    pub(crate) mode: Option<PeerPathMode>,
     pub(crate) disable_relay_data: bool,
     pub(crate) p2p_only: bool,
     pub(crate) latency_first: bool,
@@ -535,6 +541,7 @@ pub(crate) struct PeerPacketPolicy {
 impl PeerPacketPolicy {
     fn from_flags(flags: &Flags) -> Self {
         Self {
+            mode: None,
             disable_relay_data: flags.disable_relay_data,
             p2p_only: flags.p2p_only,
             latency_first: flags.latency_first && !flags.p2p_only,
@@ -545,6 +552,18 @@ impl PeerPacketPolicy {
 }
 
 pub(crate) trait PeerContext: Send + Sync {
+    fn has_peer_path_modes(&self) -> bool {
+        false
+    }
+
+    fn has_forced_peer_paths(&self) -> bool {
+        false
+    }
+
+    fn peer_path_mode(&self, _ip: Ipv4Addr) -> Option<PeerPathMode> {
+        None
+    }
+
     fn host_routing_policy(&self) -> HostRoutingPolicy {
         HostRoutingPolicy::default()
     }
@@ -755,6 +774,26 @@ pub(crate) fn secret_proof_from_secret(secret: &str, challenge: &[u8]) -> Option
 }
 
 impl PeerContext for CorePeerContext {
+    fn has_peer_path_modes(&self) -> bool {
+        self.config
+            .with_snapshot(|snapshot| !snapshot.peer.peer_path_modes.is_empty())
+    }
+
+    fn has_forced_peer_paths(&self) -> bool {
+        self.config.with_snapshot(|snapshot| {
+            snapshot
+                .peer
+                .peer_path_modes
+                .values()
+                .any(|mode| matches!(mode, PeerPathMode::ForceP2p | PeerPathMode::ForceRelay))
+        })
+    }
+
+    fn peer_path_mode(&self, ip: Ipv4Addr) -> Option<PeerPathMode> {
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.peer_path_modes.get(&ip).copied())
+    }
+
     fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
         self.snapshot().max_direct_conns_per_peer_in_foreign_network
     }
@@ -1156,6 +1195,7 @@ pub(crate) mod tests {
             network_identity: NetworkIdentity::new("host-network".to_owned(), "secret".to_owned()),
             stun_info: StunInfo::default(),
             flags,
+            peer_path_modes: BTreeMap::new(),
             secure_mode: None,
             host_routing: HostRoutingPolicy {
                 local_exit_node_fallback: true,
