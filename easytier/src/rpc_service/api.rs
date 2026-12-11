@@ -122,7 +122,9 @@ fn parse_rpc_portal(rpc_portal: Option<String>) -> anyhow::Result<SocketAddr> {
     } else {
         rpc_portal
             .map(|addr| {
-                addr.parse::<SocketAddr>()
+                addr.strip_prefix("tcp://")
+                    .unwrap_or(&addr)
+                    .parse::<SocketAddr>()
                     .context("failed to parse rpc portal address")
             })
             .transpose()?
@@ -177,6 +179,14 @@ mod tests {
     #[test]
     fn zero_rpc_portal_is_resolved_before_listener_binding() {
         assert_ne!(parse_rpc_portal(Some("0".to_owned())).unwrap().port(), 0);
+    }
+
+    #[test]
+    fn rpc_portal_accepts_tcp_url() {
+        assert_eq!(
+            parse_rpc_portal(Some("tcp://127.0.0.1:15999".to_owned())).unwrap(),
+            "127.0.0.1:15999".parse().unwrap()
+        );
     }
 
     struct RingListener {
