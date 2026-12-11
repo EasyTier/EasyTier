@@ -59,6 +59,7 @@ const BOOLEAN_CONFIG_FIELDS = [
   'disable_relay_data',
   'enable_udp_broadcast_relay',
   'disable_tcp_hole_punching',
+  'disable_faketcp_hole_punching',
 ]
 
 const LEGACY_NETWORK_CONFIG_FIELDS = [
@@ -202,6 +203,7 @@ function allFieldFixture() {
     data_compress_algo: CompressionAlgoPb.Zstd,
     encryption_algorithm: 'aes-gcm',
     disable_tcp_hole_punching: true,
+    disable_faketcp_hole_punching: true,
     secure_mode: {
       enabled: true,
       local_private_key: 'private-key',

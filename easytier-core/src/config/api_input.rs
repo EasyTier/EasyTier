@@ -80,6 +80,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.proxy_forward_by_system = flags.proxy_forward_by_system;
     result.disable_encryption = flags.enable_encryption.map(|enabled| !enabled);
     result.disable_tcp_hole_punching = flags.disable_tcp_hole_punching;
+    result.disable_faketcp_hole_punching = flags.disable_faketcp_hole_punching;
     result.disable_udp_hole_punching = flags.disable_udp_hole_punching;
     result.disable_upnp = flags.disable_upnp;
     result.disable_relay_data = flags.disable_relay_data;
@@ -552,6 +553,7 @@ impl NetworkConfigExt for NetworkConfig {
             multi_thread: self.multi_thread,
             proxy_forward_by_system: self.proxy_forward_by_system,
             disable_tcp_hole_punching: self.disable_tcp_hole_punching,
+            disable_faketcp_hole_punching: self.disable_faketcp_hole_punching,
             disable_udp_hole_punching: self.disable_udp_hole_punching,
             disable_upnp: self.disable_upnp,
             disable_relay_data: self.disable_relay_data,

@@ -41,6 +41,7 @@ const BOOLEAN_CONFIG_FIELDS = [
   'disable_relay_data',
   'enable_udp_broadcast_relay',
   'disable_tcp_hole_punching',
+  'disable_faketcp_hole_punching',
 ] as const satisfies readonly (keyof NetworkConfig)[]
 
 vi.mock('vue-i18n', () => ({

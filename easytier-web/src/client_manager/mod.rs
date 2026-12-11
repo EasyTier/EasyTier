@@ -1154,6 +1154,7 @@ mod tests {
         assert_eq!(updated.port_forwards[0].proto, "tcp");
         assert_eq!(updated.disable_udp_hole_punching, Some(true));
         assert_eq!(updated.disable_tcp_hole_punching, Some(true));
+        assert_eq!(updated.disable_faketcp_hole_punching, Some(true));
         assert_eq!(updated.disable_sym_hole_punching, Some(true));
         assert_eq!(updated.disable_upnp, Some(true));
         assert_eq!(updated.disable_relay_data, Some(true));
@@ -1230,6 +1231,7 @@ mod tests {
             }],
             disable_udp_hole_punching: Some(true),
             disable_tcp_hole_punching: Some(true),
+            disable_faketcp_hole_punching: Some(true),
             disable_sym_hole_punching: Some(true),
             disable_upnp: Some(true),
             disable_relay_data: Some(true),

@@ -121,6 +121,7 @@ fn hosted_network_config(config: &NetworkConfig) -> NetworkConfig {
         disable_sym_hole_punching: config.disable_sym_hole_punching,
         p2p_only: config.p2p_only,
         disable_tcp_hole_punching: config.disable_tcp_hole_punching,
+        disable_faketcp_hole_punching: config.disable_faketcp_hole_punching,
         secure_mode: config.secure_mode.clone(),
         acl: config.acl.clone(),
         port_forwards: config.port_forwards.clone(),
