@@ -58,6 +58,11 @@ impl Default for StunServerConfig {
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
 
+    /// One responding UDP STUN destination per observed IPv4 egress.
+    fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
@@ -429,6 +434,30 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
+        const MAX_SERVERS: usize = 4;
+
+        let guard = self.udp_nat_test_result.read().unwrap();
+        let Some(result) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut egresses = BTreeSet::new();
+        let mut servers = Vec::new();
+        for response in &result.stun_resps {
+            if let Some(SocketAddr::V4(mapped)) = response.mapped_socket_addr
+                && response.recv_from_addr == response.stun_server_addr
+                && !servers.contains(&response.stun_server_addr)
+                && egresses.insert(*mapped.ip())
+            {
+                servers.push(response.stun_server_addr);
+                if servers.len() == MAX_SERVERS {
+                    break;
+                }
+            }
+        }
+        servers
+    }
+
     fn get_stun_info(&self) -> StunInfo {
         self.start_stun_routine();
         let udp_result = self.udp_nat_test_result.read().unwrap().clone();
