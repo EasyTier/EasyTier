@@ -209,6 +209,10 @@ impl FakeTcpSocketListener {
 }
 
 fn build_os_socket_reader_task(mut socket: TcpStream) -> AbortOnDropHandle<()> {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = netfilter::linux_bpf::drop_kernel_pure_acks(&socket) {
+        tracing::warn!(?e, "FakeTCP kernel socket will see pure ACKs");
+    }
     AbortOnDropHandle::new(tokio::spawn(async move {
         // read the os socket until it's closed
         let mut buf = [0u8; 1024];
