@@ -70,11 +70,11 @@ impl ProxyAclHandler {
 /// Bounds the remaining request relay after the source dropped the response.
 /// Counted from the drop, so it is an absolute limit, unlike the SOCKS5
 /// half-close idle limit of the same length.
-const RESPONSE_DROPPED_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const RESPONSE_DROPPED_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long the destination may still take the rest of the request after it
 /// has been shut down, while its response is discarded.
-const REQUEST_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REQUEST_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Relays the source halves and `dst` like `copy_bidirectional`. If writing
 /// the response to the source fails, the response is discarded while the
