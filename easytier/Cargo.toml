@@ -287,6 +287,9 @@ jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
 ], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+resolv-conf = { version = "0.7.6", optional = true }
+
 [build-dependencies]
 cfg_aliases = "0.2.2"
 globwalk = "0.9.1"
@@ -407,6 +410,7 @@ magic-dns = [
     "dns-resolver",
     "dep:hickory-client",
     "dep:hickory-server",
+    "dep:resolv-conf",
     "dep:zbus",
     "easytier-core/proxy-packet",
     "easytier-proto/magic-dns",
