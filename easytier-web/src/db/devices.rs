@@ -5,7 +5,7 @@ use sea_orm::{
 use sqlx::types::chrono;
 use uuid::Uuid;
 
-use super::{Db, UserIdInDb, central_intent, entity, sqlx_db_error};
+use super::{Db, UserIdInDb, central_intent, entity, sql as sqlx, sqlx_db_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceHeartbeatRecord {

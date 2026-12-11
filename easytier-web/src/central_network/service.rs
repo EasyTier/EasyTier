@@ -52,7 +52,7 @@ impl From<CentralIntentError> for CentralNetworkServiceError {
             }
             CentralIntentError::Database(error) => {
                 let message = error.to_string();
-                if message.contains("UNIQUE constraint failed") {
+                if crate::db::is_unique_violation(&error) {
                     Self::Conflict(message)
                 } else {
                     Self::Database(message)
@@ -261,7 +261,7 @@ impl CentralNetworkService {
 
     async fn reconcile_all(&self) -> Result<(), CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
-        let users = sqlx::query_scalar::<_, i32>(
+        let users = crate::db::sql::query_scalar::<_, i32>(
             r#"
             SELECT user_id FROM networks
             UNION SELECT user_id FROM devices
@@ -269,7 +269,7 @@ impl CentralNetworkService {
                 WHERE config_revision LIKE 'central:%'
             "#,
         )
-        .fetch_all(&self.db.inner())
+        .fetch_all(self.db.pool())
         .await
         .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
         let mut users = users.into_iter().collect::<BTreeSet<_>>();
@@ -1064,7 +1064,7 @@ impl CentralNetworkService {
             .await?;
         let mut configs_by_device =
             BTreeMap::<Uuid, Vec<crate::webhook::ManagedNetworkConfig>>::new();
-        let devices = sqlx::query_scalar::<_, String>(
+        let devices = crate::db::sql::query_scalar::<_, String>(
             r#"
             SELECT machine_id FROM devices WHERE user_id = ?
             UNION SELECT device_id FROM network_members WHERE user_id = ?
@@ -1075,7 +1075,7 @@ impl CentralNetworkService {
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
-        .fetch_all(&self.db.inner())
+        .fetch_all(self.db.pool())
         .await
         .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
         for device_id in devices {

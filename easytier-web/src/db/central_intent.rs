@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::sql::{self as sqlx, Transaction};
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
-use sqlx::Sqlite;
 use uuid::Uuid;
 
 use crate::central_network::{
@@ -136,7 +136,7 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
 }
 
 pub(super) async fn remove_device_from_central_intents(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut Transaction,
     user_id: UserIdInDb,
     device_id: Uuid,
 ) -> Result<(), CentralIntentError> {
@@ -363,7 +363,7 @@ impl Db {
 }
 
 async fn delete_member_config(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut Transaction,
     user_id: UserIdInDb,
     device_id: &str,
     network_id: &str,
@@ -381,7 +381,7 @@ async fn delete_member_config(
 }
 
 async fn remove_obsolete_member_configs(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut Transaction,
     user_id: UserIdInDb,
     network_id: Uuid,
     members: &[PreparedMember],
@@ -407,7 +407,7 @@ async fn remove_obsolete_member_configs(
 }
 
 async fn persist_intent(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut Transaction,
     prepared: &PreparedIntent,
 ) -> Result<(), CentralIntentError> {
     let now = sqlx::types::chrono::Local::now().fixed_offset();
@@ -531,7 +531,7 @@ async fn persist_intent(
 }
 
 async fn load_intent(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut Transaction,
     user_id: UserIdInDb,
     network_id: Uuid,
 ) -> Result<Option<CentralNetworkIntent>, CentralIntentError> {
@@ -724,7 +724,8 @@ async fn load_intent(
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use ::sqlx;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
     use uuid::Uuid;
 

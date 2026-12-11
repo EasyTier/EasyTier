@@ -1041,7 +1041,7 @@ mod tests {
         // Both public views must still expose the live, webhook-managed Core.
         assert!(db.list_devices(user_id).await.unwrap().is_empty());
         let service = Arc::new(CentralNetworkService::new(db.clone(), manager.clone()));
-        let session_store = tower_sessions_sqlx_store::SqliteStore::new(db.inner());
+        let session_store = db.session_store();
         session_store.migrate().await.unwrap();
         let session_layer = axum_login::tower_sessions::SessionManagerLayer::new(session_store);
         let auth_layer = axum_login::AuthManagerLayerBuilder::new(

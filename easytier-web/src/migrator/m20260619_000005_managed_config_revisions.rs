@@ -11,10 +11,9 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(
-                r#"
+        super::exec_ddl(
+            manager,
+            r#"
                 CREATE TABLE managed_config_revisions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
                     user_id INTEGER NOT NULL,
@@ -31,8 +30,8 @@ impl MigrationTrait for Migration {
                 CREATE UNIQUE INDEX idx_managed_config_revisions_scope
                     ON managed_config_revisions(user_id, device_id);
                 "#,
-            )
-            .await?;
+        )
+        .await?;
         Ok(())
     }
 
