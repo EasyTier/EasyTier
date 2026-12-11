@@ -17,11 +17,17 @@ use tokio::{
 };
 
 use easytier_core::{
-    socket::tcp::VirtualTcpSocket,
+    socket::tcp::{TcpBindOptions, VirtualTcpSocket},
     tunnel::{IpVersion, TunnelError},
 };
 
-use crate::{common::netns::NetNS, tunnel::FromUrl};
+use crate::{
+    common::netns::NetNS,
+    tunnel::{
+        FromUrl,
+        common::{BindDev, bind},
+    },
+};
 
 use self::netfilter::create_tun;
 use self::packet::MacAddr;
@@ -383,7 +389,15 @@ impl FakeTcpSocketListener {
     async fn listen_socket(&mut self) -> Result<(), TunnelError> {
         let port = self.addr.port().unwrap_or(0);
         let bind_addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
-        let os_listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        // An IPv6 listener must not accept IPv4-mapped peers: the fake stack
+        // filters raw packets by address family, so IPv4 is served by the
+        // IPv4 listener and `[::]` can share its port as the IPv6 shadow.
+        let os_listener = bind::<tokio::net::TcpListener>()
+            .addr(bind_addr)
+            .dev(BindDev::Disabled)
+            .only_v6(true)
+            .call()
+            .await?;
         tracing::info!(port, "FakeTcpSocketListener listening");
         self.os_listener = Some(os_listener);
         Ok(())
@@ -428,22 +442,19 @@ fn get_local_ip_for_destination(destination: IpAddr) -> Option<IpAddr> {
 
 async fn connect_socket_with_cache(
     remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
+    bind: &TcpBindOptions,
     ip_to_if_name: &IpToIfNameCache,
-    net_ns: NetNS,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    let (local_addr, interface_name, mac, os_socket) = net_ns.run(|| {
+    // SO_MARK applies only to the kernel-visible "decoy" socket below.
+    // The actual FakeTCP payload travels via crafted segments written
+    // straight to the TUN device, which the kernel doesn't tag with
+    // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
+    // TUN device's traffic with a separate nftables/iptables rule.
+    let os_socket = crate::socket::tcp::bind_tcp_socket(remote_addr, bind).await?;
+    let net_ns = NetNS::from_socket_context(&bind.context);
+    let (local_addr, interface_name, mac) = net_ns.run(|| {
         let local_ip = get_local_ip_for_destination(remote_addr.ip())
             .ok_or(TunnelError::InternalError("Failed to get local ip".into()))?;
-
-        let os_socket = tokio::net::TcpSocket::new_v4()?;
-        // SO_MARK applies only to the kernel-visible "decoy" socket below.
-        // The actual FakeTCP payload travels via crafted segments written
-        // straight to the TUN device, which the kernel doesn't tag with
-        // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
-        // TUN device's traffic with a separate nftables/iptables rule.
-        crate::tunnel::common::apply_socket_mark(&socket2::SockRef::from(&os_socket), socket_mark)?;
-        os_socket.bind("0.0.0.0:0".parse().unwrap())?;
         let local_addr = SocketAddr::new(local_ip, os_socket.local_addr()?.port());
 
         let (interface_name, mac) =
@@ -452,7 +463,7 @@ async fn connect_socket_with_cache(
                 .ok_or(TunnelError::InternalError(
                     "Failed to get interface name".into(),
                 ))?;
-        Ok::<_, TunnelError>((local_addr, interface_name, mac, os_socket))
+        Ok::<_, TunnelError>((local_addr, interface_name, mac))
     })?;
 
     let tun = create_tun_off_runtime(interface_name, Some(remote_addr), local_addr, net_ns).await?;
@@ -488,10 +499,9 @@ async fn connect_socket_with_cache(
 
 pub(crate) async fn connect_socket(
     remote_addr: SocketAddr,
-    socket_mark: Option<u32>,
-    net_ns: NetNS,
+    bind: &TcpBindOptions,
 ) -> Result<FakeTcpSocket, TunnelError> {
-    connect_socket_with_cache(remote_addr, socket_mark, &IpToIfNameCache::new(), net_ns).await
+    connect_socket_with_cache(remote_addr, bind, &IpToIfNameCache::new()).await
 }
 
 #[cfg(test)]
@@ -500,6 +510,30 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn ipv6_listener_is_v6_only_and_shares_port_with_ipv4_listener() {
+        let mut ipv4_listener = FakeTcpSocketListener::new("faketcp://0.0.0.0:0".parse().unwrap());
+        ipv4_listener.listen_socket().await.unwrap();
+        let port = ipv4_listener
+            .os_listener
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let mut ipv6_listener =
+            FakeTcpSocketListener::new(format!("faketcp://[::]:{port}").parse().unwrap());
+        ipv6_listener.listen_socket().await.unwrap();
+
+        let ipv6_os_listener = ipv6_listener.os_listener.as_ref().unwrap();
+        assert_eq!(ipv6_os_listener.local_addr().unwrap().port(), port);
+        assert!(
+            socket2::SockRef::from(ipv6_os_listener).only_v6().unwrap(),
+            "IPv4 peers must reach the IPv4 listener, not an IPv4-mapped IPv6 socket"
+        );
+    }
 
     #[tokio::test]
     async fn faketcp_socket_pingpong() {
@@ -525,10 +559,12 @@ mod tests {
                 socket.write_all(b"pong").await.unwrap();
             });
 
-            let mut socket =
-                connect_socket("127.0.0.1:31011".parse().unwrap(), None, NetNS::new(None))
-                    .await
-                    .unwrap();
+            let mut socket = connect_socket(
+                "127.0.0.1:31011".parse().unwrap(),
+                &TcpBindOptions::default(),
+            )
+            .await
+            .unwrap();
             server_ready_rx.await.unwrap();
             socket.write_all(b"ping").await.unwrap();
             let mut response = [0; 4];

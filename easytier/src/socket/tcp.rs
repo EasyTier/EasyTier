@@ -226,7 +226,7 @@ fn bind_dev_from_options(options: &TcpBindOptions, local_addr_was_defaulted: boo
         })
 }
 
-async fn bind_tcp_socket(
+pub(crate) async fn bind_tcp_socket(
     remote_addr: SocketAddr,
     bind_options: &TcpBindOptions,
 ) -> Result<TcpSocket, TunnelError> {
@@ -362,6 +362,17 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    #[tokio::test]
+    async fn bound_socket_defaults_to_remote_address_family() {
+        for (remote_addr, is_ipv6) in [("192.0.2.1:443", false), ("[2001:db8::1]:443", true)] {
+            let socket = bind_tcp_socket(remote_addr.parse().unwrap(), &TcpBindOptions::default())
+                .await
+                .unwrap();
+
+            assert_eq!(socket.local_addr().unwrap().is_ipv6(), is_ipv6);
+        }
+    }
 
     #[tokio::test]
     async fn runtime_tcp_owned_split_preserves_full_duplex_and_shutdown() {
