@@ -180,11 +180,14 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
     }
 }
 
-#[derive(Debug)]
-pub struct RuntimeTcpListener {
-    listener: TcpListener,
-    purpose: TcpListenPurpose,
-    need_protect: bool,
+pub enum RuntimeTcpListener {
+    Tcp {
+        listener: TcpListener,
+        purpose: TcpListenPurpose,
+        need_protect: bool,
+    },
+    #[cfg(feature = "faketcp")]
+    FakeTcp(crate::socket::fake_tcp::FakeTcpPeerListener),
 }
 
 #[async_trait::async_trait]
@@ -192,16 +195,33 @@ impl VirtualTcpListener for RuntimeTcpListener {
     type Socket = RuntimeTcpSocket;
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        match self {
+            Self::Tcp { listener, .. } => listener.local_addr(),
+            #[cfg(feature = "faketcp")]
+            Self::FakeTcp(listener) => listener.local_addr(),
+        }
     }
 
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
-        let (stream, addr) = self.listener.accept().await?;
-        protect_native_socket(&SockRef::from(&stream), self.need_protect).await?;
-        if self.purpose == TcpListenPurpose::ProxyNat {
-            prepare_proxy_tcp_socket(&stream)?;
+        match self {
+            Self::Tcp {
+                listener,
+                purpose,
+                need_protect,
+            } => {
+                let (stream, addr) = listener.accept().await?;
+                protect_native_socket(&SockRef::from(&stream), *need_protect).await?;
+                if *purpose == TcpListenPurpose::ProxyNat {
+                    prepare_proxy_tcp_socket(&stream)?;
+                }
+                Ok((RuntimeTcpSocket::new(stream), addr))
+            }
+            #[cfg(feature = "faketcp")]
+            Self::FakeTcp(listener) => {
+                let (socket, addr) = listener.accept().await?;
+                Ok((RuntimeTcpSocket::from_fake_tcp(socket), addr))
+            }
         }
-        Ok((RuntimeTcpSocket::new(stream), addr))
     }
 }
 
@@ -300,6 +320,16 @@ pub(crate) async fn bind_tcp_listener(
 ) -> Result<RuntimeTcpListener, TunnelError> {
     let purpose = options.purpose;
     let mut bind_options = options.bind;
+    if let TcpListenPurpose::FakeTcpHolePunch { peer_addr } = purpose {
+        #[cfg(feature = "faketcp")]
+        return Ok(RuntimeTcpListener::FakeTcp(
+            crate::socket::fake_tcp::FakeTcpPeerListener::bind(peer_addr, &bind_options).await?,
+        ));
+        #[cfg(not(feature = "faketcp"))]
+        return Err(TunnelError::InternalError(format!(
+            "FakeTCP listener for {peer_addr} needs FakeTCP support"
+        )));
+    }
     let addr = bind_options.local_addr.ok_or_else(|| {
         TunnelError::InvalidAddr("tcp listener requires a local bind address".to_owned())
     })?;
@@ -307,7 +337,7 @@ pub(crate) async fn bind_tcp_listener(
         bind_options.bind_device = Some(String::new());
     }
     let listener = create_tcp_socket(addr, &bind_options).await?.listen(1024)?;
-    Ok(RuntimeTcpListener {
+    Ok(RuntimeTcpListener::Tcp {
         listener,
         purpose,
         need_protect: bind_options.need_protect,
