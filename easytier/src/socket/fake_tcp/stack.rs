@@ -319,6 +319,9 @@ impl Socket {
             self.local_addr,
             self.remote_addr
         );
+        // Set once a simultaneous open delivers the peer's bare SYN: the
+        // sequence number its final ACK must carry.
+        let mut peer_syn_next = None;
         loop {
             match self.state.load() {
                 State::Established => {
@@ -411,32 +414,54 @@ impl Socket {
                     return Some(payload.len());
                 }
                 State::SynSent => {
-                    let Ok(Ok(buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await
+                    let Ok(Ok(raw_buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await
                     else {
                         info!("Waiting for client SYN + ACK timed out");
                         return None;
                     };
-                    let Some((src_mac, _dst_mac, _v4_packet, tcp_packet)) = parse_ip_packet(&buf)
+                    let Some((src_mac, _dst_mac, _v4_packet, tcp_packet)) =
+                        parse_ip_packet(&raw_buf)
                     else {
                         trace!("Dropping malformed fake tcp packet during handshake");
                         continue;
                     };
 
+                    // The kernel connection is already established, so the
+                    // kernel rejected any reset captured before the handshake.
                     if tcp_packet.rst() {
-                        tracing::trace!("Connection {} reset by peer", self);
-                        return None;
+                        trace!("Ignoring stale RST before handshake on {}", self);
+                        continue;
                     }
 
-                    if tcp_packet.syn() && tcp_packet.ack() {
-                        // found our SYN + ACK
-                        self.seq
-                            .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
-                        self.ack
-                            .store(Some((tcp_packet.seq_number().0 as u32).wrapping_add(1)));
-                        self.remote_mac.store(Some(src_mac));
-                        self.state.store(State::Established);
+                    let seq = tcp_packet.seq_number().0 as u32;
+                    let ack = match (tcp_packet.syn(), tcp_packet.ack()) {
+                        // The peer answered our SYN, either as a listener or
+                        // after its own SYN crossed ours.
+                        (true, true) => seq.wrapping_add(1),
+                        // Simultaneous open: the peer's SYN crossed ours, so
+                        // the kernel answers it with SYN + ACK and waits for
+                        // the peer's ACK.
+                        (true, false) => {
+                            peer_syn_next = Some(seq.wrapping_add(1));
+                            continue;
+                        }
+                        // The peer's first data segment carries the same
+                        // numbers when capture missed its bare ACK.
+                        (false, true) if peer_syn_next == Some(seq) => seq,
+                        _ => continue,
+                    };
+                    self.seq
+                        .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
+                    self.ack.store(Some(ack));
+                    self.remote_mac.store(Some(src_mac));
+                    self.state.store(State::Established);
+
+                    let payload = tcp_packet.payload();
+                    if payload.iter().all(|&b| b == 0) {
                         return Some(0);
                     }
+                    buf.extend_from_slice(payload);
+                    return Some(payload.len());
                 }
 
                 _ => unreachable!(),
@@ -883,6 +908,60 @@ mod tests {
             socket.try_send(b"reply").unwrap();
             let reply = (TCP_FLAG_ACK, 90, next, b"reply".to_vec());
             assert_eq!(sent(&tun), [reply], "isn {isn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn syn_sent_adopts_listener_and_simultaneous_open_handshakes() {
+        let [syn, ack, rst] = [TCP_FLAG_SYN, TCP_FLAG_ACK, TCP_FLAG_RST];
+        // Packets from the peer as (flags, seq, ack, payload), then the data
+        // recv returns and the (seq, ack) of our first data packet.
+        type Packet = (u8, u32, u32, &'static [u8]);
+        let cases: [(&[Packet], &[u8], _); 6] = [
+            (&[(syn | ack, 10, 90, b"")], b"", (90, 11)), // a listener answers
+            (
+                &[(syn, 10, 0, b""), (syn | ack, 10, 90, b"")],
+                b"",
+                (90, 11),
+            ), // SYNs cross
+            // Our SYN was lost, so the peer's ACK or first data completes it.
+            (&[(syn, 10, 0, b""), (ack, 11, 90, b"")], b"", (90, 11)),
+            (
+                &[(syn, 10, 0, b""), (ack, 11, 90, b"data")],
+                b"data",
+                (90, 11),
+            ),
+            (&[(syn, u32::MAX, 0, b""), (ack, 0, 90, b"")], b"", (90, 0)),
+            // Only the ACK right after the peer's SYN counts; resets are stale.
+            (
+                &[
+                    (ack, 7, 40, b""),
+                    (rst, 7, 0, b""),
+                    (syn, 10, 0, b""),
+                    (ack, 12, 40, b""),
+                    (ack, 11, 90, b""),
+                ],
+                b"",
+                (90, 11),
+            ),
+        ];
+        for (handshake, data, expected) in cases {
+            let tun = Arc::new(MockTun::default());
+            let stack = Stack::new(tun.clone(), None);
+            let socket = stack.try_alloc_established_socket(LOCAL, REMOTE, State::SynSent);
+            let socket = socket.unwrap();
+            let packets = handshake
+                .iter()
+                .map(|&(flags, seq, ack, payload)| inbound(flags, seq, ack, payload))
+                .collect();
+            assert_eq!(
+                recv_after(&stack, &socket, packets).await,
+                data,
+                "{handshake:?}"
+            );
+            socket.try_send(b"x").unwrap();
+            let (_, seq, ack, _) = sent(&tun).remove(0);
+            assert_eq!((seq, ack), expected, "{handshake:?}");
         }
     }
 

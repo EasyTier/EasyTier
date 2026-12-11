@@ -250,13 +250,18 @@ pub(crate) struct FakeTcpSocket {
 }
 
 impl FakeTcpSocket {
-    fn new<T>(socket: stack::Socket, transport_label: String, lifetime_guard: T) -> Self
+    fn new<T>(
+        socket: stack::Socket,
+        received: BytesMut,
+        transport_label: String,
+        lifetime_guard: T,
+    ) -> Self
     where
         T: Send + Sync + 'static,
     {
         Self {
             socket: Arc::new(socket),
-            read_state: FakeTcpReadState::Buffered(BytesMut::new()),
+            read_state: FakeTcpReadState::Buffered(received),
             transport_label,
             _lifetime_guard: Box::new(lifetime_guard),
         }
@@ -387,6 +392,7 @@ impl FakeTcpSocketListener {
         let transport_label = faketcp_transport_label(stack.driver_type());
         Ok(FakeTcpSocket::new(
             socket,
+            BytesMut::new(),
             transport_label,
             (build_os_socket_reader_task(res.socket).await, stack),
         ))
@@ -496,8 +502,10 @@ async fn connect_socket_with_cache(
 
     tracing::info!(local_addr = ?socket.local_addr(), "FakeTCP socket connected");
 
+    // The handshake can end on the peer's first data segment; keep it.
     Ok(FakeTcpSocket::new(
         socket,
+        buf,
         transport_label,
         (build_os_socket_reader_task(os_stream).await, stack),
     ))
