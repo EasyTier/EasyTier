@@ -14,14 +14,12 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use atomic_shim::AtomicU64;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -398,21 +396,34 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn host_connector_runtime_reports_shared_environment_epoch() {
+    #[tokio::test]
+    async fn host_connector_runtime_reports_shared_environment_epoch() {
+        let environment = Arc::new(ArcSwap::from_pointee(test_environment_snapshot()));
         let epoch = Arc::new(AtomicU64::new(0));
         let runtime = HostConnectorRuntime::new(
             HostSocketRuntime::new(),
             Arc::new(UnsupportedBackend::default()),
-            Arc::new(ArcSwap::from_pointee(
-                HostConnectorEnvironmentSnapshot::default(),
-            )),
+            environment.clone(),
             Arc::new(TestEnvironmentIo::default()),
         )
         .with_environment_epoch(epoch.clone());
         assert_eq!(ConnectorRuntime::environment_epoch(&runtime), 0);
-        epoch.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(ConnectorRuntime::environment_epoch(&runtime), 1);
+        let runtime = Arc::new(runtime);
+        let host = ConnectorHostAdapter::new(runtime.clone(), runtime.clone());
+        let context = SocketContext::default();
+        let initial = environment.load().ip_list();
+        assert_eq!(host.collect_ip_addrs(&context).await, initial);
+
+        environment.store(Arc::default());
+        epoch.store(7, Ordering::Release);
+        assert_eq!(runtime.environment_epoch(), 7);
+        let manual = host.interface_addrs().await.unwrap();
+        assert!(manual.interface_ipv4s.is_empty());
+        let next = environment.load().ip_list();
+        assert_eq!(host.collect_foreign_ip_addrs(&context).await, next);
+        assert_eq!(host.collect_ip_addrs(&context).await, next);
+        assert!(host.mapped_listeners().is_empty());
+        assert!(!host.is_local_ip(&"192.0.2.1".parse().unwrap()));
     }
 
     #[derive(Default)]

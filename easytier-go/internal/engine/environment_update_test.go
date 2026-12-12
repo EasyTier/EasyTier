@@ -32,4 +32,9 @@ func TestEncodeEnvironmentUpdate(t *testing.T) {
 		decoded.Environment.InterfaceIPv4s[0] != "10.250.99.10" {
 		t.Fatalf("unexpected payload: %s", payload)
 	}
+	if _, err := encodeEnvironmentUpdate(platform.EnvironmentSnapshot{
+		LocalIPs: []netip.Addr{netip.MustParseAddr("fe80::1%eth0")},
+	}); err == nil {
+		t.Fatal("accepted local IPv6 address with a zone")
+	}
 }

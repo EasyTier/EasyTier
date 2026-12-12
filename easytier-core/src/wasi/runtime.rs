@@ -1,9 +1,6 @@
 //! Runtime implementation and lifecycle exports for a WASI core instance.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicU64};
 
 use crate::{
     config::toml::TomlConfig,
@@ -66,10 +63,6 @@ impl WasiCoreRuntime {
 
     pub(super) fn notify_host_completions(&self) {
         self.socket_runtime.notify_completions();
-    }
-
-    pub(super) fn bump_environment_epoch(&self) {
-        self.environment_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(all(
@@ -236,9 +229,9 @@ mod abi {
     };
 
     use super::{WasiCoreRuntime, new_wasi_core_runtime};
-    use crate::wasi::schema::WasiCoreInstanceCreateConfig;
     #[cfg(feature = "wasm-host-tunnel")]
     use crate::wasi::schema::WasiHostTunnelMetadata;
+    use crate::wasi::schema::{WasiCoreInstanceCreateConfig, WasiCoreInstanceUpdateConfig};
 
     #[cfg(feature = "proxy-smoltcp-stack")]
     mod data_plane;
@@ -248,6 +241,7 @@ mod abi {
     mod web_client;
 
     const MAX_CREATE_CONFIG_LEN: usize = 16 * 1024 * 1024;
+    const MAX_ENVIRONMENT_UPDATE_LEN: usize = 64 * 1024;
     #[cfg(feature = "wasm-host-tunnel")]
     const MAX_HOST_TUNNEL_METADATA_LEN: usize = 16 * 1024;
     const MAX_GUEST_BUFFER_LEN: usize = MAX_CREATE_CONFIG_LEN;
@@ -333,7 +327,7 @@ mod abi {
         execution: Mutex<WasiExecution>,
         #[cfg(feature = "management-rpc")]
         rpc_operations: crate::rpc::operation::RpcOperationSession,
-        _protected_tcp_port_leases: Vec<ProtectedTcpPortLease>,
+        protected_tcp_port_leases: Mutex<Vec<ProtectedTcpPortLease>>,
     }
 
     struct WasiExecution {
@@ -404,7 +398,7 @@ mod abi {
                 domain: context.domain,
                 core,
                 environment_generation: AtomicU64::new(0),
-                environment_buffer: Mutex::new(vec![0u8; 64 * 1024]),
+                environment_buffer: Mutex::new(vec![0; 8 + MAX_ENVIRONMENT_UPDATE_LEN]),
                 execution: Mutex::new(WasiExecution {
                     runtime,
                     runtime_driver,
@@ -414,7 +408,7 @@ mod abi {
                 }),
                 #[cfg(feature = "management-rpc")]
                 rpc_operations,
-                _protected_tcp_port_leases: protected_tcp_ports,
+                protected_tcp_port_leases: Mutex::new(protected_tcp_ports),
             }))
         }
     }
@@ -526,11 +520,27 @@ mod abi {
             }));
         }
 
+        fn apply_environment(&self, generation: u64, update: WasiCoreInstanceUpdateConfig) {
+            let snapshot = update.environment;
+            let leases = CONTEXT.with(|context| {
+                snapshot
+                    .protected_tcp_ports
+                    .iter()
+                    .map(|port| context.factory.process_runtime.protect_tcp_port(*port))
+                    .collect()
+            });
+            *self.protected_tcp_port_leases.lock().unwrap() = leases;
+            self.core.environment.store(Arc::new(snapshot));
+            self.core
+                .environment_epoch
+                .store(generation, Ordering::Release);
+        }
+
         fn drive(&self, handle: u64) -> anyhow::Result<()> {
             let _domain = enter_domain(self.domain);
-            let generation = self.environment_generation.load(Ordering::Acquire);
             {
                 let mut buffer = self.environment_buffer.lock().unwrap();
+                let generation = self.environment_generation.load(Ordering::Acquire);
                 let read = unsafe {
                     crate::wasi::imports::take_environment_update(
                         handle,
@@ -539,22 +549,22 @@ mod abi {
                         buffer.len() as u32,
                     )
                 };
-                if read > 0 {
-                    match serde_json::from_slice::<crate::wasi::schema::WasiCoreInstanceUpdateConfig>(
-                        &buffer[..read as usize],
-                    ) {
-                        Ok(update) => {
-                            update.validate()?;
-                            self.core.environment.store(Arc::new(update.environment));
-                            self.environment_generation.fetch_add(1, Ordering::AcqRel);
-                            // Same point as the snapshot store: connector
-                            // address caches see the new epoch immediately.
-                            self.core.bump_environment_epoch();
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "ignore malformed environment update from host");
+                if let Some((prefix, payload)) = buffer
+                    .get(..read as usize)
+                    .and_then(|frame| frame.split_first_chunk::<8>())
+                {
+                    let next = u64::from_le_bytes(*prefix);
+                    if next > generation {
+                        self.environment_generation.store(next, Ordering::Release);
+                        match WasiCoreInstanceUpdateConfig::decode(payload) {
+                            Ok(update) => self.apply_environment(next, update),
+                            Err(error) => {
+                                tracing::warn!(%error, "ignore malformed environment update from host");
+                            }
                         }
                     }
+                } else if read != 0 {
+                    tracing::warn!(read, "invalid environment update length");
                 }
             }
             let advance_timers = next_deadline_millis(self.domain) == Some(0);
@@ -786,6 +796,16 @@ mod abi {
                 INVALID_INPUT
             }
         })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn easytier_validate_environment_update(pointer: u32, length: u32) -> i32 {
+        match read_guest_buffer(pointer, length, MAX_ENVIRONMENT_UPDATE_LEN)
+            .and_then(|payload| WasiCoreInstanceUpdateConfig::decode(&payload))
+        {
+            Ok(_) => 0,
+            Err(_) => INVALID_INPUT,
+        }
     }
 
     #[unsafe(no_mangle)]
