@@ -388,6 +388,16 @@ func (instance *Instance) ID() string {
 	return instance.id
 }
 
+// UpdateEnvironment queues a complete replacement snapshot for this instance.
+// The core pulls the latest snapshot on its next drive, so intervening updates
+// can be coalesced. The encoded update must fit in 64 KiB.
+func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platform.EnvironmentSnapshot) error {
+	if instance == nil || instance.engine == nil {
+		return fmt.Errorf("update environment on nil EasyTier instance")
+	}
+	return instance.engine.UpdateEnvironment(ctx, snapshot)
+}
+
 func (instance *Instance) Close(ctx context.Context) error {
 	if instance == nil || instance.engine == nil {
 		return nil

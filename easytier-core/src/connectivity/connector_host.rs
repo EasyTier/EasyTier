@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -102,6 +103,11 @@ pub trait ConnectorHostSocketBackend: HostSocketBackend + HostTcpListenerBackend
 
 impl<T> ConnectorHostSocketBackend for T where T: HostSocketBackend + HostTcpListenerBackend {}
 
+struct VersionedEnvironment {
+    generation: u64,
+    snapshot: HostConnectorEnvironmentSnapshot,
+}
+
 /// Adapts mechanical host sockets and captured environment state to the
 /// shared connector composition.
 pub struct HostConnectorRuntime<B, E>
@@ -112,7 +118,7 @@ where
     socket_runtime: HostSocketRuntime,
     sockets: HostSocketFactory<B>,
     listeners: HostTcpListenerFactory<B>,
-    environment: Arc<HostConnectorEnvironmentSnapshot>,
+    environment: ArcSwap<VersionedEnvironment>,
     environment_io: Arc<E>,
     external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
@@ -132,10 +138,25 @@ where
             socket_runtime: runtime.clone(),
             sockets: HostSocketFactory::new(runtime.clone(), backend.clone()),
             listeners: HostTcpListenerFactory::new(runtime, backend),
-            environment: Arc::new(environment),
+            environment: ArcSwap::from_pointee(VersionedEnvironment {
+                generation: 0,
+                snapshot: environment,
+            }),
             environment_io,
             external_tunnel_connector: None,
         }
+    }
+
+    #[cfg(any(test, target_os = "wasi"))]
+    pub(crate) fn update_environment(
+        &self,
+        generation: u64,
+        snapshot: HostConnectorEnvironmentSnapshot,
+    ) {
+        self.environment.store(Arc::new(VersionedEnvironment {
+            generation,
+            snapshot,
+        }));
     }
 
     pub fn with_external_tunnel_connector(
@@ -233,7 +254,11 @@ where
     }
 
     async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-        self.environment.ip_list()
+        self.environment.load().snapshot.ip_list()
+    }
+
+    fn environment_epoch(&self) -> u64 {
+        self.environment.load().generation
     }
 
     async fn preferred_ipv6_source(
@@ -241,7 +266,7 @@ where
         ip: Ipv6Addr,
         _context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
-        self.environment.preferred_ipv6_source(ip)
+        self.environment.load().snapshot.preferred_ipv6_source(ip)
     }
 }
 
@@ -255,11 +280,11 @@ where
     }
 
     fn mapped_listeners(&self) -> Vec<Url> {
-        self.environment.mapped_listeners.clone()
+        self.environment.load().snapshot.mapped_listeners.clone()
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
-        self.environment.local_ips.contains(ip)
+        self.environment.load().snapshot.local_ips.contains(ip)
     }
 }
 
@@ -338,6 +363,40 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn updated_snapshot_replaces_cached_addresses_for_all_connector_paths() {
+        let runtime = Arc::new(HostConnectorRuntime::new(
+            HostSocketRuntime::new(),
+            Arc::new(UnsupportedBackend::default()),
+            test_environment_snapshot(),
+            Arc::new(TestEnvironmentIo::default()),
+        ));
+        let host = ConnectorHostAdapter::new(runtime.clone(), runtime.clone());
+        let context = SocketContext::default();
+        assert_eq!(
+            host.collect_ip_addrs(&context).await,
+            test_environment_snapshot().ip_list()
+        );
+
+        let next = HostConnectorEnvironmentSnapshot {
+            interface_ipv4s: vec![Ipv4Addr::new(192, 0, 2, 2)],
+            ..Default::default()
+        };
+        runtime.update_environment(7, next.clone());
+        assert_eq!(runtime.environment_epoch(), 7);
+        assert_eq!(
+            host.interface_addrs().await.unwrap().interface_ipv4s,
+            next.interface_ipv4s
+        );
+        assert_eq!(
+            host.collect_foreign_ip_addrs(&context).await,
+            next.ip_list()
+        );
+        assert_eq!(host.collect_ip_addrs(&context).await, next.ip_list());
+        assert!(host.mapped_listeners().is_empty());
+        assert!(!host.is_local_ip(&"192.0.2.1".parse().unwrap()));
+    }
 
     #[derive(Default)]
     struct UnsupportedBackend {

@@ -41,6 +41,12 @@ pub(super) type WasiCore = crate::instance::CoreInstance<
 
 pub(super) struct WasiCoreRuntime {
     socket_runtime: crate::host::socket::HostSocketRuntime,
+    connector: std::sync::Arc<
+        crate::connectivity::connector_host::HostConnectorRuntime<
+            crate::wasi::adapter::socket::backend::WasiHostSocketBackend,
+            crate::wasi::adapter::environment::WasiHostConnectorEnvironmentIo,
+        >,
+    >,
     #[cfg(all(
         feature = "wasm-host-tunnel",
         not(feature = "wasm-host-tunnel-outbound")
@@ -99,10 +105,7 @@ pub(super) fn new_wasi_core_runtime(
         },
     };
 
-    #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    use crate::connectivity::connector_host::new_connector_host;
-    #[cfg(feature = "wasm-host-tunnel-outbound")]
-    use crate::connectivity::connector_host::new_connector_host_with_external_tunnel;
+    use crate::connectivity::connector_host::{ConnectorHost, HostConnectorRuntime};
 
     let socket_runtime = HostSocketRuntime::new();
     let socket_backend = Arc::new(WasiHostSocketBackend::default());
@@ -111,25 +114,22 @@ pub(super) fn new_wasi_core_runtime(
     let host_tunnel_schemes: Arc<[String]> = Arc::from(["ws".to_owned(), "wss".to_owned()]);
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     let tunnel_io = Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelIo::default());
-    #[cfg(feature = "wasm-host-tunnel-outbound")]
-    let host = Arc::new(new_connector_host_with_external_tunnel(
+    let connector = HostConnectorRuntime::new(
         socket_runtime.clone(),
         socket_backend,
         environment_snapshot,
         environment_io,
-        Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelConnector::new(
+    );
+    #[cfg(feature = "wasm-host-tunnel-outbound")]
+    let connector = connector.with_external_tunnel_connector(Arc::new(
+        crate::wasi::adapter::tunnel::WasiHostTunnelConnector::new(
             socket_runtime.clone(),
             tunnel_io,
             host_tunnel_schemes.clone(),
-        )),
+        ),
     ));
-    #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    let host = Arc::new(new_connector_host(
-        socket_runtime.clone(),
-        socket_backend,
-        environment_snapshot,
-        environment_io,
-    ));
+    let connector = Arc::new(connector);
+    let host = Arc::new(ConnectorHost::new(connector.clone(), connector.clone()));
     let dns = Arc::new(HostDnsResolver::new(
         socket_runtime.clone(),
         Arc::new(WasiHostDnsIo),
@@ -182,6 +182,7 @@ pub(super) fn new_wasi_core_runtime(
 
     Ok(WasiCoreRuntime {
         socket_runtime,
+        connector,
         #[cfg(all(
             feature = "wasm-host-tunnel",
             not(feature = "wasm-host-tunnel-outbound")
@@ -213,9 +214,9 @@ mod abi {
     };
 
     use super::{WasiCoreRuntime, new_wasi_core_runtime};
-    use crate::wasi::schema::WasiCoreInstanceCreateConfig;
     #[cfg(feature = "wasm-host-tunnel")]
     use crate::wasi::schema::WasiHostTunnelMetadata;
+    use crate::wasi::schema::{WasiCoreInstanceCreateConfig, WasiCoreInstanceUpdateConfig};
 
     #[cfg(feature = "proxy-smoltcp-stack")]
     mod data_plane;
@@ -225,6 +226,7 @@ mod abi {
     mod web_client;
 
     const MAX_CREATE_CONFIG_LEN: usize = 16 * 1024 * 1024;
+    const MAX_ENVIRONMENT_UPDATE_LEN: usize = 64 * 1024;
     #[cfg(feature = "wasm-host-tunnel")]
     const MAX_HOST_TUNNEL_METADATA_LEN: usize = 16 * 1024;
     const MAX_GUEST_BUFFER_LEN: usize = MAX_CREATE_CONFIG_LEN;
@@ -308,10 +310,12 @@ mod abi {
         execution: Mutex<WasiExecution>,
         #[cfg(feature = "management-rpc")]
         rpc_operations: crate::rpc::operation::RpcOperationSession,
-        _protected_tcp_port_leases: Vec<ProtectedTcpPortLease>,
     }
 
     struct WasiExecution {
+        environment_generation: u64,
+        environment_buffer: Vec<u8>,
+        protected_tcp_port_leases: Vec<ProtectedTcpPortLease>,
         runtime: tokio::runtime::Runtime,
         runtime_driver: RuntimeDriver,
         drive_again: bool,
@@ -379,6 +383,9 @@ mod abi {
                 domain: context.domain,
                 core,
                 execution: Mutex::new(WasiExecution {
+                    environment_generation: 0,
+                    environment_buffer: vec![0; size_of::<u64>() + MAX_ENVIRONMENT_UPDATE_LEN],
+                    protected_tcp_port_leases: protected_tcp_ports,
                     runtime,
                     runtime_driver,
                     drive_again: false,
@@ -387,7 +394,6 @@ mod abi {
                 }),
                 #[cfg(feature = "management-rpc")]
                 rpc_operations,
-                _protected_tcp_port_leases: protected_tcp_ports,
             }))
         }
     }
@@ -499,10 +505,53 @@ mod abi {
             }));
         }
 
+        fn pull_environment(&self, execution: &mut WasiExecution) -> anyhow::Result<()> {
+            let buffer = &mut execution.environment_buffer;
+            let read = unsafe {
+                crate::wasi::imports::take_environment_update(
+                    self.domain,
+                    execution.environment_generation,
+                    buffer.as_mut_ptr() as u32,
+                    buffer.len() as u32,
+                )
+            };
+            if read == 0 {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                read > 0 && read as usize <= buffer.len(),
+                "invalid environment update length: {read}"
+            );
+            let (generation, payload) = buffer[..read as usize]
+                .split_first_chunk::<8>()
+                .ok_or_else(|| anyhow::anyhow!("missing environment generation"))?;
+            let generation = u64::from_le_bytes(*generation);
+            if generation <= execution.environment_generation {
+                return Ok(());
+            }
+            execution.environment_generation = generation;
+            let update = WasiCoreInstanceUpdateConfig::decode(payload)?;
+            execution.protected_tcp_port_leases = CONTEXT.with(|context| {
+                update
+                    .environment
+                    .protected_tcp_ports
+                    .iter()
+                    .map(|port| context.factory.process_runtime.protect_tcp_port(*port))
+                    .collect()
+            });
+            self.core
+                .connector
+                .update_environment(generation, update.environment);
+            Ok(())
+        }
+
         fn drive(&self) -> anyhow::Result<()> {
             let _domain = enter_domain(self.domain);
             let advance_timers = next_deadline_millis(self.domain) == Some(0);
             let mut execution = self.execution.lock().unwrap();
+            if let Err(error) = self.pull_environment(&mut execution) {
+                tracing::warn!(%error, "ignore invalid environment update from host");
+            }
             execution.drive_again = execution
                 .runtime_driver
                 .drive(&execution.runtime, advance_timers)
@@ -730,6 +779,16 @@ mod abi {
                 INVALID_INPUT
             }
         })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn easytier_validate_environment_update(pointer: u32, length: u32) -> i32 {
+        match read_guest_buffer(pointer, length, MAX_ENVIRONMENT_UPDATE_LEN)
+            .and_then(|payload| WasiCoreInstanceUpdateConfig::decode(&payload))
+        {
+            Ok(_) => 0,
+            Err(_) => INVALID_INPUT,
+        }
     }
 
     #[unsafe(no_mangle)]

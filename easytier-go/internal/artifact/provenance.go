@@ -3,6 +3,6 @@
 package artifact
 
 const (
-	Commit = "5f1eaa7c9f9d3e89e9b75a6d87531a436fae40c4"
-	SHA256 = "de332a01eb4141e2e86ecee89500c40cc7d07a822a381868f95bb231bfc3739c"
+	Commit = "66e0fc8b6586f89b3998534971ca0ace9d2f0acb"
+	SHA256 = "d44d721aaa002605815f51ef07586558a247574fe8fa0bbdd98108214a2da4ec"
 )

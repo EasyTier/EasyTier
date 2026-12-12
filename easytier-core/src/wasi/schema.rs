@@ -11,6 +11,26 @@ pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
 #[cfg(all(target_os = "wasi", feature = "management"))]
 pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
 
+/// Versioned dynamic environment update payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WasiCoreInstanceUpdateConfig {
+    pub version: u32,
+    pub environment: HostConnectorEnvironmentSnapshot,
+}
+
+impl WasiCoreInstanceUpdateConfig {
+    pub fn decode(payload: &[u8]) -> anyhow::Result<Self> {
+        let update: Self = serde_json::from_slice(payload)?;
+        if update.version != crate::wasi::abi::CORE_INSTANCE_UPDATE_CONFIG_VERSION {
+            anyhow::bail!(
+                "unsupported host core instance update config version: {}",
+                update.version
+            );
+        }
+        Ok(update)
+    }
+}
+
 /// Versioned payload accepted by host-driven instance frontends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WasiCoreInstanceCreateConfig {
@@ -81,10 +101,31 @@ impl WasiHostTunnelMetadata {
     }
 }
 
-#[cfg(all(test, feature = "wasm-host-tunnel"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn environment_update_checks_version_and_snapshot_together() {
+        let environment = HostConnectorEnvironmentSnapshot {
+            mapped_listeners: vec!["wss://relay.example.org/".parse().unwrap()],
+            protected_tcp_ports: vec![443],
+            ..Default::default()
+        };
+        let version = crate::wasi::abi::CORE_INSTANCE_UPDATE_CONFIG_VERSION;
+        let mut payload = serde_json::json!({"version": version, "environment": environment});
+        let decode = |value: &serde_json::Value| {
+            WasiCoreInstanceUpdateConfig::decode(&serde_json::to_vec(value).unwrap())
+        };
+        assert_eq!(decode(&payload).unwrap().environment, environment);
+        payload["version"] = (version + 1).into();
+        assert!(decode(&payload).is_err());
+        payload["version"] = version.into();
+        payload["environment"]["mapped_listeners"][0] = "wss://192.0.2.999:443/".into();
+        assert!(decode(&payload).is_err());
+    }
+
+    #[cfg(feature = "wasm-host-tunnel")]
     #[test]
     fn host_tunnel_metadata_accepts_transport_neutral_urls() {
         let metadata = WasiHostTunnelMetadata {
