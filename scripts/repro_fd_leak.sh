@@ -124,7 +124,7 @@ START=$(date +%s)
 sample() {
     local label=$1 now output matching total
     now=$(date +%s)
-    output=$(lsof -nP -p "$B_PID" 2>/dev/null || true)
+    output=$(lsof -nP -p "$B_PID" 2>/dev/null)
     matching=$(printf '%s\n' "$output" | grep ' TCP ' | grep -c -- "->127.0.0.1:$DST_PORT" || true)
     total=$(printf '%s\n' "$output" | grep -c '^' || true)
     if ((total > 0)); then total=$((total - 1)); fi
