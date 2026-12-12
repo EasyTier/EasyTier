@@ -1274,6 +1274,11 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
@@ -1281,7 +1286,11 @@ async fn run_main(
     let result = run_with_manager(cli, manager.clone(), stop_notify).await;
     // DNS restoration needs the instance runtime and its interface to remain
     // alive until the existing asynchronous stop path has finished.
+    #[cfg(target_os = "linux")]
+    let _mutation = manager.mutation_lock().lock_owned().await;
     let stopped = manager.retain_network_instances(&[]).await;
+    #[cfg(target_os = "linux")]
+    manager.wait().await;
     result?;
     stopped?;
     Ok(())
