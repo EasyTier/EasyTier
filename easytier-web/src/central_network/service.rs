@@ -19,8 +19,8 @@ use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder a
 use uuid::Uuid;
 
 use super::model::{
-    AclPolicy, CentralNetworkIntent, CredentialGrant, NetworkCredentialIntent, NetworkMemberIntent,
-    NetworkMode, member_group_name,
+    AclPolicy, CREDENTIAL_NO_EXPIRY_UNIX, CentralNetworkIntent, CredentialGrant,
+    NetworkCredentialIntent, NetworkMemberIntent, NetworkMode, api_expiry_unix, member_group_name,
 };
 pub use super::temporary_peers::TemporaryPeerInfo;
 use crate::{
@@ -109,6 +109,8 @@ pub struct AddMembersReq {
     #[serde(default)]
     pub temporary: bool,
     pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub never_expires: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -120,7 +122,10 @@ pub struct UpdateMemberReq {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GenerateCredentialReq {
-    pub ttl_seconds: u32,
+    #[serde(default)]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub never_expires: bool,
     pub credential_id: Option<String>,
     #[serde(default = "default_true")]
     pub reusable: bool,
@@ -196,7 +201,7 @@ pub struct MembersView {
 pub struct NetworkCredentialInfo {
     pub credential_id: String,
     pub credential_secret: String,
-    pub expiry_unix: i64,
+    pub expiry_unix: Option<i64>,
     pub reusable: bool,
     pub online_peers: Vec<TemporaryPeerInfo>,
 }
@@ -588,14 +593,16 @@ impl CentralNetworkService {
                 "temporary members require secure mode".into(),
             ));
         }
-        let ttl = request
-            .ttl_seconds
-            .unwrap_or(TEMPORARY_MEMBER_DEFAULT_TTL_SECONDS);
-        if request.temporary && !(1..=MAX_CREDENTIAL_TTL_SECONDS).contains(&ttl) {
-            return Err(CentralNetworkServiceError::Invalid(
-                "temporary member TTL must be between 1 second and 365 days".into(),
-            ));
-        }
+        let temporary_expiry_unix = if request.temporary {
+            Some(resolve_credential_expiry_unix(
+                request.ttl_seconds,
+                request.never_expires,
+                Some(TEMPORARY_MEMBER_DEFAULT_TTL_SECONDS),
+                "temporary member",
+            )?)
+        } else {
+            None
+        };
         for raw_device_id in request.device_ids {
             let device_id = Uuid::parse_str(&raw_device_id).map_err(|_| {
                 CentralNetworkServiceError::Invalid(format!("invalid device id: {raw_device_id}"))
@@ -618,7 +625,7 @@ impl CentralNetworkService {
                 intent.credentials.push(NetworkCredentialIntent {
                     id: credential_id.clone(),
                     secret: random_secret(),
-                    expiry_unix: chrono::Utc::now().timestamp() + i64::from(ttl),
+                    expiry_unix: temporary_expiry_unix.expect("checked above"),
                     grant: CredentialGrant {
                         acl_groups: vec![member_group_name(member_id)],
                         allow_relay: false,
@@ -773,11 +780,12 @@ impl CentralNetworkService {
                 "credentials require secure mode".into(),
             ));
         }
-        if !(1..=MAX_CREDENTIAL_TTL_SECONDS).contains(&request.ttl_seconds) {
-            return Err(CentralNetworkServiceError::Invalid(
-                "credential TTL must be between 1 second and 365 days".into(),
-            ));
-        }
+        let expiry_unix = resolve_credential_expiry_unix(
+            request.ttl_seconds,
+            request.never_expires,
+            None,
+            "credential",
+        )?;
         let credential_id = request
             .credential_id
             .filter(|id| !id.trim().is_empty())
@@ -794,7 +802,7 @@ impl CentralNetworkService {
         intent.credentials.push(NetworkCredentialIntent {
             id: credential_id.clone(),
             secret: random_secret(),
-            expiry_unix: chrono::Utc::now().timestamp() + i64::from(request.ttl_seconds),
+            expiry_unix,
             grant: CredentialGrant {
                 acl_groups: Vec::new(),
                 allow_relay: false,
@@ -960,7 +968,7 @@ impl CentralNetworkService {
                 .credentials
                 .iter()
                 .find(|credential| credential.id == credential_id)
-                .map(|credential| credential.expiry_unix)
+                .and_then(|credential| api_expiry_unix(credential.expiry_unix))
         });
         Ok(MemberInfo {
             member_id: member.id.to_string(),
@@ -1011,7 +1019,7 @@ impl CentralNetworkService {
         NetworkCredentialInfo {
             credential_id: credential.id.clone(),
             credential_secret: credential.secret.clone(),
-            expiry_unix: credential.expiry_unix,
+            expiry_unix: api_expiry_unix(credential.expiry_unix),
             reusable: credential.grant.reusable,
             online_peers: Vec::new(),
         }
@@ -1155,6 +1163,33 @@ fn member_position(
         .iter()
         .position(|member| member.device_id == device_id.to_string())
         .ok_or_else(|| CentralNetworkServiceError::NotFound(device_id.to_string()))
+}
+
+fn resolve_credential_expiry_unix(
+    ttl_seconds: Option<u32>,
+    never_expires: bool,
+    default_ttl: Option<u32>,
+    label: &str,
+) -> Result<i64, CentralNetworkServiceError> {
+    if never_expires {
+        if ttl_seconds.is_some() {
+            return Err(CentralNetworkServiceError::Invalid(format!(
+                "{label} cannot set both ttl_seconds and never_expires"
+            )));
+        }
+        return Ok(CREDENTIAL_NO_EXPIRY_UNIX);
+    }
+    let ttl = ttl_seconds.or(default_ttl).ok_or_else(|| {
+        CentralNetworkServiceError::Invalid(format!(
+            "{label} TTL must be between 1 second and 365 days"
+        ))
+    })?;
+    if !(1..=MAX_CREDENTIAL_TTL_SECONDS).contains(&ttl) {
+        return Err(CentralNetworkServiceError::Invalid(format!(
+            "{label} TTL must be between 1 second and 365 days"
+        )));
+    }
+    Ok(chrono::Utc::now().timestamp() + i64::from(ttl))
 }
 
 fn credential_peers(
@@ -1707,6 +1742,7 @@ mod tests {
                     device_ids: devices.iter().map(ToString::to_string).collect(),
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -1805,6 +1841,7 @@ mod tests {
                         device_ids: vec![device.to_string()],
                         temporary: false,
                         ttl_seconds: None,
+                        never_expires: false,
                     },
                 )
                 .await
@@ -1870,6 +1907,7 @@ mod tests {
                     device_ids: devices.iter().map(ToString::to_string).collect(),
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2049,6 +2087,7 @@ mod tests {
                     device_ids: vec![device.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2104,6 +2143,7 @@ mod tests {
                     device_ids: vec![replacement.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2137,6 +2177,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2157,6 +2198,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2177,6 +2219,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2276,6 +2319,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2371,6 +2415,7 @@ mod tests {
                     device_ids: vec![permanent_device.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2391,6 +2436,7 @@ mod tests {
                     device_ids: vec![temporary_device.to_string()],
                     temporary: true,
                     ttl_seconds: Some(300),
+                    never_expires: false,
                 },
             )
             .await
@@ -2446,6 +2492,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
                     ttl_seconds: Some(300),
+                    never_expires: false,
                 },
             )
             .await
@@ -2538,6 +2585,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2621,6 +2669,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2664,6 +2713,7 @@ mod tests {
                         device_ids: vec![valid_device.to_string(), Uuid::new_v4().to_string()],
                         temporary: false,
                         ttl_seconds: None,
+                        never_expires: false,
                     },
                 )
                 .await,
@@ -2704,6 +2754,7 @@ mod tests {
                             device_ids: vec![first_device.to_string()],
                             temporary: false,
                             ttl_seconds: None,
+                            never_expires: false,
                         },
                     )
                     .await
@@ -2720,6 +2771,7 @@ mod tests {
                             device_ids: vec![second_device.to_string()],
                             temporary: false,
                             ttl_seconds: None,
+                            never_expires: false,
                         },
                     )
                     .await
@@ -2755,6 +2807,7 @@ mod tests {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
                     ttl_seconds: None,
+                    never_expires: false,
                 },
             )
             .await
@@ -2969,6 +3022,7 @@ mod tests {
                         device_ids: vec![device_id.to_string()],
                         temporary: false,
                         ttl_seconds: None,
+                        never_expires: false,
                     },
                 )
                 .await
@@ -3098,6 +3152,7 @@ mod tests {
                         device_ids: vec![device_id.to_string()],
                         temporary: is_temporary,
                         ttl_seconds: None,
+                        never_expires: false,
                     },
                 )
                 .await
@@ -3142,5 +3197,155 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn generate_credential_supports_never_expires_and_validates_ttl() {
+        use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
+        let (service, user_id, _) = service().await;
+        let permanent_device = Uuid::new_v4();
+        register_device(&service, user_id, permanent_device).await;
+        let mut settings = standalone_settings();
+        settings.secure_mode = true;
+        let network = service
+            .create_network(user_id, settings, None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user_id,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![permanent_device.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                    never_expires: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let created = service
+            .generate_credential(
+                user_id,
+                network_id,
+                GenerateCredentialReq {
+                    ttl_seconds: None,
+                    never_expires: true,
+                    credential_id: Some("forever-cred".to_owned()),
+                    reusable: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.credential_id, "forever-cred");
+        assert_eq!(created.expiry_unix, None);
+
+        let intent = service.load(user_id, network_id).await.unwrap();
+        assert_eq!(intent.credentials.len(), 1);
+        assert_eq!(intent.credentials[0].expiry_unix, CREDENTIAL_NO_EXPIRY_UNIX);
+
+        let published = service
+            .db
+            .get_network_config((user_id, permanent_device), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let managed = &published.get_network_config().unwrap().managed_credentials;
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].expiry_unix, CREDENTIAL_NO_EXPIRY_UNIX);
+
+        let listed = service.list_credentials(user_id, network_id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].expiry_unix, None);
+
+        for invalid in [
+            GenerateCredentialReq {
+                ttl_seconds: Some(3600),
+                never_expires: true,
+                credential_id: None,
+                reusable: true,
+            },
+            GenerateCredentialReq {
+                ttl_seconds: None,
+                never_expires: false,
+                credential_id: None,
+                reusable: true,
+            },
+            GenerateCredentialReq {
+                ttl_seconds: Some(0),
+                never_expires: false,
+                credential_id: None,
+                reusable: true,
+            },
+            GenerateCredentialReq {
+                ttl_seconds: Some(MAX_CREDENTIAL_TTL_SECONDS + 1),
+                never_expires: false,
+                credential_id: None,
+                reusable: true,
+            },
+        ] {
+            assert!(matches!(
+                service
+                    .generate_credential(user_id, network_id, invalid)
+                    .await,
+                Err(CentralNetworkServiceError::Invalid(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn temporary_member_supports_never_expires_and_rejects_conflicting_ttl() {
+        let (service, user_id, _) = service().await;
+        let device_id = Uuid::new_v4();
+        register_device(&service, user_id, device_id).await;
+        let mut settings = standalone_settings();
+        settings.secure_mode = true;
+        let network = service
+            .create_network(user_id, settings, None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+
+        assert!(matches!(
+            service
+                .add_members(
+                    user_id,
+                    network_id,
+                    AddMembersReq {
+                        device_ids: vec![device_id.to_string()],
+                        temporary: true,
+                        ttl_seconds: Some(3600),
+                        never_expires: true,
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+
+        service
+            .add_members(
+                user_id,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![device_id.to_string()],
+                    temporary: true,
+                    ttl_seconds: None,
+                    never_expires: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        let intent = service.load(user_id, network_id).await.unwrap();
+        assert_eq!(intent.credentials.len(), 1);
+        assert_eq!(intent.credentials[0].expiry_unix, CREDENTIAL_NO_EXPIRY_UNIX);
+
+        let view = service.list_members(user_id, network_id).await.unwrap();
+        assert_eq!(view.members.len(), 1);
+        assert!(view.members[0].temporary);
+        assert!(view.members[0].credential_id.is_some());
+        assert_eq!(view.members[0].credential_expiry_unix, None);
     }
 }
