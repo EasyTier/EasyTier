@@ -567,14 +567,20 @@ impl SessionRpcService {
         }
     }
 
+    fn same_reconcile_capabilities(a: &HeartbeatRequest, b: &HeartbeatRequest) -> bool {
+        (a.support_dns_config_patch == Some(true)) == (b.support_dns_config_patch == Some(true))
+            && a.support_port_forward_comments == b.support_port_forward_comments
+    }
+
     fn store_latest_heartbeat_req(
         data: &mut SessionData,
         req: HeartbeatRequest,
     ) -> HeartbeatRequest {
-        if data.req.as_ref().is_some_and(|previous| {
-            (previous.support_dns_config_patch == Some(true))
-                != (req.support_dns_config_patch == Some(true))
-        }) {
+        if data
+            .req
+            .as_ref()
+            .is_some_and(|previous| !Self::same_reconcile_capabilities(previous, &req))
+        {
             let mut runtime = data.managed_runtime();
             runtime.applied_config_revision = None;
             runtime.applied_config_revision_known = true;
@@ -613,8 +619,7 @@ impl SessionRpcService {
             Self::storage_token_matches_heartbeat(storage_token, req)
                 && data.req.as_ref().is_some_and(|current_req| {
                     Self::storage_token_matches_heartbeat(storage_token, current_req)
-                        && (current_req.support_dns_config_patch == Some(true))
-                            == (req.support_dns_config_patch == Some(true))
+                        && Self::same_reconcile_capabilities(current_req, req)
                 })
                 && data.auth_state.is_authorized()
                 && data.storage.upgrade().is_some_and(|storage| {

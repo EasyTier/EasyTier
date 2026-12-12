@@ -3,7 +3,7 @@ use crate::{
     common::{
         config::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
-            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
+            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardRule, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
             load_config_from_file, load_toml_config_from_path,
             load_toml_config_from_str_with_source, parse_mapped_listener_urls,
@@ -904,11 +904,12 @@ impl NetworkOptions {
                     panic!("failed to parse remote destination addr {}", example_str)
                 });
 
-            let port_forward_item = PortForwardConfig {
+            let port_forward_item = PortForwardRule {
                 bind_addr,
                 dst_addr,
                 proto: port_forward.scheme().to_string(),
-            };
+            }
+            .into();
 
             let mut old = cfg.get_port_forwards();
             old.push(port_forward_item);
@@ -1274,6 +1275,11 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
@@ -1281,7 +1287,11 @@ async fn run_main(
     let result = run_with_manager(cli, manager.clone(), stop_notify).await;
     // DNS restoration needs the instance runtime and its interface to remain
     // alive until the existing asynchronous stop path has finished.
+    #[cfg(target_os = "linux")]
+    let _mutation = manager.mutation_lock().lock_owned().await;
     let stopped = manager.retain_network_instances(&[]).await;
+    #[cfg(target_os = "linux")]
+    manager.wait().await;
     result?;
     stopped?;
     Ok(())

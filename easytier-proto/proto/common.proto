@@ -274,6 +274,9 @@ message PortForwardConfigPb {
   SocketAddr bind_addr = 1;
   SocketAddr dst_addr = 2;
   SocketType socket_type = 3;
+  optional string comment = 4;
+  uint32 bind_scope_id = 5;
+  uint32 dst_scope_id = 6;
 }
 
 message ProxyDstInfo { SocketAddr dst_addr = 1; }
