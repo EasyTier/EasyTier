@@ -121,6 +121,9 @@ logging_copy_dir: Copy Log Path
 vpn_tile_no_network: No configured network
 vpn_tile_no_network_description: Configure a network in EasyTier before using the VPN tile.
 vpn_tile_started: VPN network started
+management_warning: Network management warning
+management_persistence_warning: Configuration could not be saved; this does not undo the runtime operation
+management_reconciliation_warning: Runtime or VPN state needs reconciliation
 vpn_tile_stopped: VPN network stopped
 vpn_tile_action_failed: 'VPN tile action failed: {error}'
 disable_auto_launch: Disable Launch on Reboot
@@ -278,6 +281,7 @@ exit_nodes_help: Exit nodes to forward all traffic to, a virtual ipv4 address, p
 port_forwards: Port Forward
 port_forwards_help: "forward local port to remote port in virtual network. e.g.: udp://0.0.0.0:12345/10.126.126.1:23456, means forward local udp port 12345 to 10.126.126.1:23456 in the virtual network. can specify multiple."
 port_forwards_bind_addr: "Bind address, e.g.: 0.0.0.0"
+port_forwards_comment: "Comment (optional)"
 port_forwards_dst_addr: "Destination address, e.g.: 10.126.126.1"
 port_forwards_add_btn: "Add"
 edit_port_forward: "Edit Port Forward"
@@ -511,7 +515,8 @@ web:
     virtual_cidr_hint: Defaults to /24 when the subnet mask is omitted. When set, members get static IPs assigned from this subnet in join order (.1, .2, ...); leave empty for node-negotiated DHCP
     virtual_cidr_placeholder: e.g. 10.200.0.0 (defaults to /24), empty for auto
     peer_urls_placeholder: One peer URL per line, e.g. tcp://10.0.0.1:11010
-    create_hint: The network secret is generated automatically and can be viewed or reset in the network detail page
+    network_secret_placeholder: Leave empty to generate automatically
+    create_hint: Enter your own network secret or leave it empty to generate one. It can be changed or reset later in network settings
     gateway_mode: Gateway
     gateway_hint: Members are meshed automatically through this console's built-in gateway (discovery and hole-punch assistance, no data relay by default)
     advanced_mode: "Advanced: specify initial nodes manually"

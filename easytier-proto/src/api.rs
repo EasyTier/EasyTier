@@ -48,6 +48,14 @@ pub mod config {
     where
         T: PartialEq,
     {
+        patch_vec_by(v, patches, T::eq)
+    }
+
+    pub fn patch_vec_by<T>(
+        v: &mut Vec<T>,
+        patches: Vec<Patchable<T>>,
+        matches: impl Fn(&T, &T) -> bool,
+    ) {
         for patch in patches {
             match patch.action {
                 Some(ConfigPatchAction::Add) => {
@@ -57,7 +65,7 @@ pub mod config {
                 }
                 Some(ConfigPatchAction::Remove) => {
                     if let Some(value) = patch.value {
-                        v.retain(|x| x != &value);
+                        v.retain(|x| !matches(x, &value));
                     }
                 }
                 Some(ConfigPatchAction::Clear) => {
@@ -88,6 +96,23 @@ pub mod instance {
         }
     }
 
+    impl From<crate::core_peer::peer::PeerConnFecStats> for PeerConnFecStats {
+        fn from(value: crate::core_peer::peer::PeerConnFecStats) -> Self {
+            Self {
+                active: value.active,
+                tx_sources: value.tx_sources,
+                tx_repairs: value.tx_repairs,
+                tx_source_bytes: value.tx_source_bytes,
+                tx_repair_bytes: value.tx_repair_bytes,
+                rx_sources: value.rx_sources,
+                rx_repairs: value.rx_repairs,
+                recovered: value.recovered,
+                duplicates: value.duplicates,
+                invalid_packets: value.invalid_packets,
+            }
+        }
+    }
+
     impl From<crate::core_peer::peer::PeerConnInfo> for PeerConnInfo {
         fn from(value: crate::core_peer::peer::PeerConnInfo) -> Self {
             Self {
@@ -97,6 +122,7 @@ pub mod instance {
                 features: value.features,
                 tunnel: value.tunnel,
                 stats: value.stats.map(Into::into),
+                fec: value.fec.map(Into::into),
                 loss_rate: value.loss_rate,
                 is_client: value.is_client,
                 network_name: value.network_name,
@@ -331,9 +357,27 @@ pub mod logger {
 }
 
 pub mod manage {
+    use std::net::SocketAddr;
+
     include!(concat!(env!("OUT_DIR"), "/api.manage.rs"));
     #[cfg(feature = "json-rpc")]
     include!(concat!(env!("OUT_DIR"), "/api.manage.serde.rs"));
+
+    impl PortForwardConfig {
+        pub fn socket_addrs(&self) -> Option<(SocketAddr, SocketAddr)> {
+            fn endpoint(ip: &str, port: u32) -> Option<SocketAddr> {
+                if ip.starts_with('[') {
+                    return format!("{ip}:{port}").parse().ok();
+                }
+                Some(SocketAddr::new(ip.parse().ok()?, port.try_into().ok()?))
+            }
+
+            Some((
+                endpoint(&self.bind_ip, self.bind_port)?,
+                endpoint(&self.dst_ip, self.dst_port)?,
+            ))
+        }
+    }
 
     impl std::fmt::Debug for ManagedCredentialConfig {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

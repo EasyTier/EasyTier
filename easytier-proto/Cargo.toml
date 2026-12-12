@@ -3,7 +3,7 @@ name = "easytier-proto"
 description = "EasyTier protobuf and generated RPC types."
 homepage = "https://github.com/EasyTier/EasyTier"
 repository = "https://github.com/EasyTier/EasyTier"
-version = "2.7.0"
+version = "2.7.1"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["kkrainbow"]
@@ -53,7 +53,7 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 reqwest = { workspace = true, default-features = true, features = ["blocking"] }
-zip = "8.6.0"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = [

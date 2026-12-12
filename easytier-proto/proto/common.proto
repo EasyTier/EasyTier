@@ -89,6 +89,9 @@ message Flags {
   // Prefer direct credential peers that already relay to a destination over
   // advertising another direct edge to the same destination.
   bool prefer_peer_relay = 44 [(easytier.flag) = { default: "false" }];
+  bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
+  bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
+  bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -271,6 +274,9 @@ message PortForwardConfigPb {
   SocketAddr bind_addr = 1;
   SocketAddr dst_addr = 2;
   SocketType socket_type = 3;
+  optional string comment = 4;
+  uint32 bind_scope_id = 5;
+  uint32 dst_scope_id = 6;
 }
 
 message ProxyDstInfo { SocketAddr dst_addr = 1; }

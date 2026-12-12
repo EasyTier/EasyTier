@@ -15,8 +15,8 @@ use optionize::{Optionizable, Optionized};
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
-        VpnPortalClientConfig, VpnPortalConfig,
+        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, PortForwardRule,
+        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
     },
 };
 
@@ -85,6 +85,9 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.disable_relay_data = flags.disable_relay_data;
     result.prefer_peer_relay = flags.prefer_peer_relay;
     result.enable_udp_broadcast_relay = flags.enable_udp_broadcast_relay;
+    result.enable_udp_fec = flags.enable_udp_fec;
+    result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
+    result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -244,6 +247,29 @@ fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Erro
     Ok(peers)
 }
 
+impl From<PortForwardConfig> for manage::PortForwardConfig {
+    fn from(config: PortForwardConfig) -> Self {
+        fn host(addr: SocketAddr) -> String {
+            match addr {
+                SocketAddr::V6(ipv6) if ipv6.scope_id() != 0 => {
+                    format!("[{}%{}]", ipv6.ip(), ipv6.scope_id())
+                }
+                _ => addr.ip().to_string(),
+            }
+        }
+
+        let rule = config.rule;
+        Self {
+            comment: config.comment,
+            proto: rule.proto,
+            bind_ip: host(rule.bind_addr),
+            bind_port: rule.bind_addr.port() as u32,
+            dst_ip: host(rule.dst_addr),
+            dst_port: rule.dst_addr.port() as u32,
+        }
+    }
+}
+
 impl NetworkConfigExt for NetworkConfig {
     #[allow(deprecated)]
     fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
@@ -362,21 +388,16 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_port_forwards(
                 self.port_forwards
                     .iter()
-                    .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
-
-                        match (bind_addr, dst_addr) {
-                            (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
+                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
+                        Some(PortForwardConfig {
+                            comment: pf.comment.clone(),
+                            rule: PortForwardRule {
                                 bind_addr,
                                 dst_addr,
                                 proto: pf.proto.clone(),
-                            }),
-                            _ => None,
-                        }
+                            },
+                        })
                     })
                     .collect::<Vec<_>>(),
             );
@@ -554,6 +575,9 @@ impl NetworkConfigExt for NetworkConfig {
             disable_relay_data: self.disable_relay_data,
             prefer_peer_relay: self.prefer_peer_relay,
             enable_udp_broadcast_relay: self.enable_udp_broadcast_relay,
+            enable_udp_fec: self.enable_udp_fec,
+            enable_udp_fec_kcp: self.enable_udp_fec_kcp,
+            enable_udp_fec_quic: self.enable_udp_fec_quic,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -636,16 +660,7 @@ impl NetworkConfigExt for NetworkConfig {
 
         let port_forwards = config.get_port_forwards();
         if !port_forwards.is_empty() {
-            result.port_forwards = port_forwards
-                .iter()
-                .map(|f| manage::PortForwardConfig {
-                    proto: f.proto.clone(),
-                    bind_ip: f.bind_addr.ip().to_string(),
-                    bind_port: f.bind_addr.port() as u32,
-                    dst_ip: f.dst_addr.ip().to_string(),
-                    dst_port: f.dst_addr.port() as u32,
-                })
-                .collect();
+            result.port_forwards = port_forwards.into_iter().map(Into::into).collect();
         }
 
         if let Some(vpn_config) = config.get_vpn_portal_config() {
@@ -709,6 +724,37 @@ mod tests {
     use easytier_proto::common::Flags;
 
     #[test]
+    fn port_forward_comment_round_trips_through_toml() {
+        let input = NetworkConfig {
+            port_forwards: vec![manage::PortForwardConfig {
+                bind_ip: "127.0.0.1".into(),
+                bind_port: 8080,
+                dst_ip: "10.0.0.2".into(),
+                dst_port: 80,
+                proto: "tcp".into(),
+                comment: Some("管理页面".into()),
+            }],
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let output = NetworkConfig::new_from_config(&restored).unwrap();
+        assert_eq!(output.port_forwards, input.port_forwards);
+        #[cfg(feature = "proxy-smoltcp-stack")]
+        {
+            let gateway = crate::instance::CoreInstanceConfig::from_toml(&restored)
+                .unwrap()
+                .connectivity
+                .runtime
+                .gateway;
+            assert_eq!(
+                gateway.port_forwards,
+                vec![restored.get_port_forwards().remove(0).rule]
+            );
+        }
+    }
+
+    #[test]
     fn dns_records_survive_toml_and_form_edits() {
         for dns in [
             "",
@@ -754,7 +800,7 @@ origin = 'example.test.'
 ttl = 60
 records = [
     { name = '@', type = 'MX', value = '10 mail' },
-    { name = 'info', type = 'TXT', ttl = 0, txt = { segments = ['quote" slash\ ;', '', 'tail'] } },
+    { name = 'info', type = 'TXT', ttl = 0, value = '"quote\" slash\\ ;" "" "tail"' },
 ]
 "#,
         ] {
@@ -825,7 +871,7 @@ records = [
             "[[dns.zone]]\norigin = 'example.test.'\nttl = -1\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'A', value = '192.0.2.1', txt = { segments = ['x'] } }]\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'UNKNOWN', value = 'x' }]\n",
-            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'TXT', value = 'x' }]\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'TXT', value = '' }]\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = ['@ IN A 192.0.2.1']\n",
         ] {
             assert!(
@@ -837,6 +883,7 @@ records = [
 
     #[test]
     fn dns_alpn_errors_use_file_and_management_field_paths() {
+        let long_alpn = format!("1 . \"alpn=a ( {})\"", "b ".repeat(1500));
         for kind in ["HTTPS", "SVCB"] {
             for (value, valid) in [
                 ("1 . alpn=,", false),
@@ -848,15 +895,19 @@ records = [
                 (r#"1 . "alpn=;h2""#, false),
                 (r#"1 . "alpn= h2""#, false),
                 (r#"1 . alpn=\"unterminated"#, false),
+                ("1 . alpn=\\\"\\\\\u{0663}ab\\\"", false),
+                ("1 . alpn=\"\\\"\\\\\u{0663}ab\\\"\"", false),
                 ("1 . alpn=\"", false),
                 ("1 . port=\"", false),
                 (r#"1 target key65400="unterminated"#, false),
                 (r#"1 target key65400="tail\""#, false),
                 ("1 target alpn=h2,h3 port=443", true),
+                ("1 target alpn=h\u{0663} port=443", true),
                 (r#"1 target alpn="h2,h3" port=443"#, true),
                 (r#"1 target alpn="f\\\\oo\,bar,h2" port=443"#, true),
                 (r"1 target alpn=\, port=443", true),
                 ("1 target alpn=h2, port=443", true),
+                (long_alpn.as_str(), true),
                 (r#"1 target key65400="complete""#, true),
                 (r#"1 target key65400="tail\\""#, true),
             ] {
@@ -904,6 +955,62 @@ records = [
         NetworkConfig {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn udp_fec_flags_preserve_presence_through_api_and_toml() {
+        let values = |config: &NetworkConfig| {
+            [
+                config.enable_udp_fec,
+                config.enable_udp_fec_kcp,
+                config.enable_udp_fec_quic,
+            ]
+        };
+        for enabled in [
+            [None; 3],
+            [Some(false); 3],
+            [Some(true); 3],
+            [Some(true), None, None],
+            [None, Some(true), None],
+            [None, None, Some(true)],
+            [Some(true), Some(false), Some(true)],
+        ] {
+            let input = NetworkConfig {
+                enable_udp_fec: enabled[0],
+                enable_udp_fec_kcp: enabled[1],
+                enable_udp_fec_quic: enabled[2],
+                ..standalone_config()
+            };
+            let config = input.gen_config().unwrap();
+            let patch = config.get_flags_patch();
+            assert_eq!(
+                [
+                    patch.enable_udp_fec,
+                    patch.enable_udp_fec_kcp,
+                    patch.enable_udp_fec_quic,
+                ],
+                enabled
+            );
+            let flags = config.get_flags();
+            assert_eq!(
+                [
+                    flags.enable_udp_fec,
+                    flags.enable_udp_fec_kcp,
+                    flags.enable_udp_fec_quic,
+                ],
+                enabled.map(|value| value.unwrap_or(false))
+            );
+            #[cfg(feature = "config-write")]
+            {
+                let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+                assert_eq!(
+                    values(&NetworkConfig::new_from_config(restored).unwrap()),
+                    enabled
+                );
+            }
+            let output = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(values(&output), enabled);
         }
     }
 

@@ -16,7 +16,6 @@ use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
 use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
-use axum_messages::MessagesManagerLayer;
 use easytier::common::config::{ConfigLoader, NetworkConfig, NetworkConfigExt, TomlConfigLoader};
 use easytier::proto::rpc_types;
 use network::NetworkApi;
@@ -50,6 +49,9 @@ pub struct RestfulServer {
     webhook_config: SharedWebhookConfig,
     config_server_protocol: String,
     config_server_port: u16,
+    /// Address advertised in the device enrollment command. When unset the
+    /// dashboard falls back to the origin the browser used.
+    config_server_host: Option<String>,
     db: Db,
     oidc_config: oidc::OidcConfig,
     web_router: Option<Router>,
@@ -70,6 +72,7 @@ struct GetSummaryJsonResp {
 struct ConsoleInfoConfig {
     config_server_protocol: String,
     config_server_port: u16,
+    config_server_host: Option<String>,
     webhook_auth: bool,
 }
 
@@ -78,6 +81,8 @@ struct GetConsoleInfoJsonResp {
     username: String,
     config_server_protocol: String,
     config_server_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_server_host: Option<String>,
     webhook_auth: bool,
 }
 
@@ -122,9 +127,10 @@ pub fn other_error<T: ToString>(error_message: T) -> Error {
     }
 }
 
-fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleError> {
+async fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleError> {
     auth_session
-        .user
+        .user()
+        .await
         .as_ref()
         .map(|user| user.id())
         .ok_or_else(|| {
@@ -155,6 +161,7 @@ impl RestfulServer {
         webhook_config: SharedWebhookConfig,
         config_server_protocol: String,
         config_server_port: u16,
+        config_server_host: Option<String>,
     ) -> anyhow::Result<Self> {
         assert!(client_mgr.is_running());
 
@@ -166,6 +173,9 @@ impl RestfulServer {
             webhook_config,
             config_server_protocol,
             config_server_port,
+            config_server_host: config_server_host
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty()),
             db,
             oidc_config,
             web_router,
@@ -176,7 +186,7 @@ impl RestfulServer {
         auth_session: AuthSession,
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
         let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
@@ -189,7 +199,7 @@ impl RestfulServer {
         Extension(config): Extension<ConsoleInfoConfig>,
         Extension(service): Extension<Arc<CentralNetworkService>>,
     ) -> Result<Json<GetSummaryJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
@@ -214,7 +224,7 @@ impl RestfulServer {
         auth_session: AuthSession,
         Extension(config): Extension<ConsoleInfoConfig>,
     ) -> Result<Json<GetConsoleInfoJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
@@ -222,6 +232,7 @@ impl RestfulServer {
             username: user.db_user.username,
             config_server_protocol: config.config_server_protocol,
             config_server_port: config.config_server_port,
+            config_server_host: config.config_server_host,
             webhook_auth: config.webhook_auth,
         }
         .into())
@@ -361,9 +372,9 @@ impl RestfulServer {
             .layer(Extension(ConsoleInfoConfig {
                 config_server_protocol: self.config_server_protocol.clone(),
                 config_server_port: self.config_server_port,
+                config_server_host: self.config_server_host.clone(),
                 webhook_auth: self.webhook_config.has_external_endpoint(),
             }))
-            .layer(MessagesManagerLayer)
             .layer(auth_layer)
             .layer(tower_http::cors::CorsLayer::very_permissive())
             .layer(compression_layer);

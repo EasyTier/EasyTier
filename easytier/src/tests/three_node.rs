@@ -27,7 +27,7 @@ use super::*;
 
 use crate::{
     common::{
-        config::{ConfigLoader, NetworkIdentity, PortForwardConfig, TomlConfigLoader},
+        config::{ConfigLoader, NetworkIdentity, PortForwardRule, TomlConfigLoader},
         netns::{NetNS, ROOT_NETNS_NAME},
     },
     instance::config::test_runtime_instance_config,
@@ -1834,9 +1834,10 @@ pub async fn proxy_three_node_disconnect_test(#[values("tcp", "wg")] proto: &str
     let task_network = network.clone();
     let task = tokio::spawn(async move {
         let network = task_network;
-        for _ in 1..=2 {
-            // inst4 should be in inst1's route list
-            wait_for_condition(
+        // During the 15s disconnect and 7s route-withdrawal waits, inst4 can reach
+        // a 16s retry delay. Allow that delay plus route propagation after link-up.
+        for route_timeout in [Duration::from_secs(8), Duration::from_secs(30)] {
+            wait_for_condition_named(
                 || async {
                     insts[0]
                         .get_core_instance()
@@ -1845,7 +1846,8 @@ pub async fn proxy_three_node_disconnect_test(#[values("tcp", "wg")] proto: &str
                         .iter()
                         .any(|r| r.peer_id == inst4.peer_id())
                 },
-                Duration::from_secs(8),
+                route_timeout,
+                "inst1 to learn the route to inst4",
             )
             .await;
 
@@ -3137,29 +3139,33 @@ pub async fn port_forward_test(
             if cfg.get_inst_name() == "inst1" {
                 cfg.set_port_forwards(vec![
                     // test port forward to other virtual node
-                    PortForwardConfig {
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23456".parse().unwrap(),
                         dst_addr: "10.144.144.3:23456".parse().unwrap(),
                         proto: "tcp".to_string(),
-                    },
+                    }
+                    .into(),
                     // test port forward to subnet proxy
-                    PortForwardConfig {
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23457".parse().unwrap(),
                         dst_addr: "10.1.2.4:23457".parse().unwrap(),
                         proto: "tcp".to_string(),
-                    },
+                    }
+                    .into(),
                     // test udp port forward to other virtual node
-                    PortForwardConfig {
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23458".parse().unwrap(),
                         dst_addr: "10.144.144.3:23458".parse().unwrap(),
                         proto: "udp".to_string(),
-                    },
+                    }
+                    .into(),
                     // test udp port forward to subnet proxy
-                    PortForwardConfig {
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23459".parse().unwrap(),
                         dst_addr: "10.1.2.4:23459".parse().unwrap(),
                         proto: "udp".to_string(),
-                    },
+                    }
+                    .into(),
                 ]);
 
                 let mut flags = cfg.get_flags();
@@ -3295,16 +3301,18 @@ pub async fn port_forward_with_inbound_default_drop_acl_test(
                 }
                 cfg.set_acl(Some(acl.clone()));
                 cfg.set_port_forwards(vec![
-                    PortForwardConfig {
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23456".parse().unwrap(),
                         dst_addr: "10.144.144.3:23456".parse().unwrap(),
                         proto: "tcp".to_string(),
-                    },
-                    PortForwardConfig {
+                    }
+                    .into(),
+                    PortForwardRule {
                         bind_addr: "0.0.0.0:23457".parse().unwrap(),
                         dst_addr: "10.1.2.4:23457".parse().unwrap(),
                         proto: "tcp".to_string(),
-                    },
+                    }
+                    .into(),
                 ]);
 
                 let mut flags = cfg.get_flags();
@@ -5113,6 +5121,7 @@ pub async fn config_patch_test() {
                 bind_addr: Some("0.0.0.0:23458".parse::<SocketAddr>().unwrap().into()),
                 dst_addr: Some("10.144.144.3:23457".parse::<SocketAddr>().unwrap().into()),
                 socket_type: SocketType::Tcp as i32,
+                ..Default::default()
             }),
         }],
         ..Default::default()
