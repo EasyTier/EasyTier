@@ -30,6 +30,7 @@ use crate::{
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
         toml::ManagedCredentialConfig,
     },
+    connectivity::hole_punch::policy::share_p2p_zone,
     events::CoreEventSink,
     foundation::task::ExternalTaskSignal,
     host::packet::{HostPacket, HostPacketSender},
@@ -1103,6 +1104,22 @@ impl PeerManagerCore {
             recent_traffic.clone(),
         );
         let route = route_algo_inst.route_arc();
+        let (gate_context, gate_route) = (Arc::downgrade(&context), Arc::downgrade(&route));
+        let rpc_registry = peer_rpc_mgr.rpc_server().registry();
+        let _ = rpc_registry.gate.set(Box::new(move |desc, peer_id| {
+            // Automatic P2P is for peers that share a zone, whoever starts it.
+            let p2p = ["DirectConnectorRpc", "UdpHolePunchRpc", "TcpHolePunchRpc"];
+            let checked = p2p.contains(&desc.service_name.as_str());
+            let (context, route) = (gate_context.upgrade(), gate_route.upgrade());
+            Box::pin(async move {
+                let (true, Some(context), Some(route)) = (checked, context, route) else {
+                    return !checked;
+                };
+                let info = route.get_peer_info(peer_id).await.unwrap_or_default();
+                let zones = info.feature_flag.unwrap_or_default().p2p_zones;
+                share_p2p_zone(&context.flags().p2p_zones, &zones)
+            })
+        }));
         let outbound_packet_router = PeerOutboundPacketRouter::new(
             my_peer_id,
             context.clone(),
@@ -1505,6 +1522,7 @@ impl PeerManagerCore {
             lazy_p2p: flags.lazy_p2p,
             disable_p2p: flags.disable_p2p,
             need_p2p: flags.need_p2p,
+            p2p_zones: flags.p2p_zones,
         }
     }
 

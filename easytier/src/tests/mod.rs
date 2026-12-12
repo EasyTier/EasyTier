@@ -8,6 +8,7 @@ mod network;
 mod shared_virtual_nic;
 
 mod ipv6_test;
+mod p2p_zones;
 
 #[cfg(target_os = "linux")]
 mod credential_tests;

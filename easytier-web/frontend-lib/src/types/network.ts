@@ -512,6 +512,7 @@ export interface NodeInfo {
   stun_info: StunInfo
   listeners: Url[]
   peer_id: number
+  feature_flag?: PeerFeatureFlag
 }
 
 export interface StunInfo {

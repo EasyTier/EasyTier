@@ -856,7 +856,8 @@ impl PeerContext for CorePeerContext {
 
     fn feature_flags(&self) -> PeerFeatureFlag {
         let snapshot = self.snapshot();
-        let mut flags = snapshot.runtime.feature_flags;
+        let mut flags = snapshot.runtime.feature_flags.clone();
+        flags.p2p_zones = snapshot.flags.p2p_zones.clone();
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();

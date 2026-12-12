@@ -221,6 +221,12 @@ impl Server {
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
     ) -> Result<Bytes> {
+        if let Some(gate) = reg.gate.get()
+            && !gate(&descriptor, packet.from_peer).await
+        {
+            let denied = anyhow::anyhow!("peer {} may not call this service", packet.from_peer);
+            return Err(denied.into());
+        }
         let body = if let Some(compression_info) = packet.compression_info {
             decompress_packet(
                 compression_info.algo.try_into().unwrap_or_default(),

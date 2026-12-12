@@ -228,6 +228,8 @@ relay_all_peer_rpc_help: |
   This can help peers not in relay network whitelist to establish p2p connection.
 
 need_p2p: Need P2P
+p2p_zones: P2P Zones
+p2p_zones_help: Comma-separated zones (default main). Automatic P2P only starts between nodes sharing a zone.
 need_p2p_help: Ask other peers to proactively establish P2P connections to this node even when they enable lazy P2P.
 
 multi_thread: Multi Thread

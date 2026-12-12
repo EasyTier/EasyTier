@@ -22,7 +22,7 @@ use crate::{
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{BackOff, should_p2p_with_peer},
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
         stun::StunInfoProvider,
@@ -745,20 +745,8 @@ where
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
-            let static_allowed = should_background_p2p_with_peer(
-                candidate.feature_flag.as_ref(),
-                false,
-                policy.lazy_p2p,
-                policy.disable_p2p,
-                policy.need_p2p,
-            );
-            let dynamic_allowed = should_try_p2p_with_peer(
-                candidate.feature_flag.as_ref(),
-                false,
-                policy.disable_p2p,
-                policy.need_p2p,
-            ) && candidate.has_recent_traffic;
-            if !static_allowed && !dynamic_allowed {
+            let flags = candidate.feature_flag.as_ref();
+            if !should_p2p_with_peer(&policy, flags, false, candidate.has_recent_traffic) {
                 continue;
             }
 

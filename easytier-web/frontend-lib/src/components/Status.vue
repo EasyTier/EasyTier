@@ -26,7 +26,8 @@ const peerRouteInfos = computed(() => {
         ipv4_addr: my_node_info?.virtual_ipv4,
         hostname: my_node_info?.hostname,
         version: my_node_info?.version,
-        stun_info: my_node_info?.stun_info
+        stun_info: my_node_info?.stun_info,
+        feature_flag: { p2p_zones: my_node_info?.feature_flag?.p2p_zones },
       },
     }, ...(props.curNetworkInst.detail?.peer_route_pairs || [])]
   }
@@ -447,6 +448,7 @@ function showEventLogs() {
             <Column :field="rxBytes" :header="t('download_bytes')" />
             <Column :field="lossRate" :header="t('loss_rate')" />
             <Column :field="natType" :header="t('nat_type')" />
+            <Column :field="(info: PeerRoutePair) => info.route?.feature_flag?.p2p_zones" :header="t('p2p_zones')" />
             <Column :header="t('status.version')">
               <template #body="slotProps">
                 <span>{{ version(slotProps.data) }}</span>
