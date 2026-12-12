@@ -24,8 +24,7 @@ pub struct StartVpnRequest {
     pub ipv4_addr: Option<String>,
     pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
-    pub dns: Option<String>,
-    pub dns_servers: Option<Vec<String>>,
+    pub dns: Option<Vec<String>>,
     pub search_domains: Option<Vec<String>>,
     pub disallowed_applications: Option<Vec<String>>,
     pub mtu: Option<u32>,
@@ -44,8 +43,7 @@ pub struct VpnStatus {
     pub ipv4_addr: Option<String>,
     pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
-    pub dns: Option<String>,
-    pub dns_servers: Option<Vec<String>>,
+    pub dns: Option<Vec<String>>,
     pub search_domains: Option<Vec<String>>,
 }
 

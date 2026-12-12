@@ -67,7 +67,7 @@ vi.mock('./backend', () => ({
 function makeMobileTunConfig(instanceIds: string[]): MobileTunConfig {
   const addresses: string[] = []
   const routes = new Set<string>()
-  let dns: string | undefined
+  let dns: string[] = []
   for (const id of instanceIds) {
     const config = mocks.configs.get(id)!
     const info = mocks.networkInfo.get(id) as any
@@ -93,10 +93,10 @@ function makeMobileTunConfig(instanceIds: string[]): MobileTunConfig {
     configuredRoutes.forEach((route: string) => routes.add(route.includes('/') ? route : `${route}/32`))
     if (config.enable_magic_dns && ipv4?.address?.addr) {
       routes.add('100.100.100.101/32')
-      dns = '100.100.100.101'
+      dns = ['100.100.100.101']
     }
   }
-  return { instance_ids: [...instanceIds].sort(), addresses: addresses.sort(), routes: [...routes].sort(), dns, rejected: [] }
+  return { instance_ids: [...instanceIds].sort(), addresses: addresses.sort(), routes: [...routes].sort(), dns, search_domains: [], rejected: [] }
 }
 
 function setConfig(instanceId: string, noTun = false, devName?: string) {
@@ -183,7 +183,7 @@ describe('mobile VPN reconciliation', () => {
     expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
       ipv4Addrs: ['fd12::7/64'],
       routes: ['fd12:0:0:0:0:0:0:0/64'],
-      dns: undefined,
+      dns: [],
     }))
     expect(mocks.setTunFd).toHaveBeenCalledWith(1, ['A'])
   })
@@ -787,10 +787,8 @@ describe('mobile VPN reconciliation', () => {
       instance_ids: ['A'],
       addresses: ['10.0.0.1/24', 'fd12::7/64'],
       routes: ['10.0.0.0/24', '100.100.100.101/32', 'fd00::53/128', 'fd12::/64'],
-      dns: '100.100.100.101',
-      dns_servers: ['100.100.100.101', 'fd00::53'],
+      dns: ['100.100.100.101', 'fd00::53'],
       search_domains: ['et.net'],
-      match_domains: ['et.net', 'corp.internal'],
       rejected: [],
     }
     mocks.getMobileTunConfig.mockResolvedValue(configWithMultiDns)
@@ -801,8 +799,7 @@ describe('mobile VPN reconciliation', () => {
 
     expect(mocks.startVpn).toHaveBeenCalledOnce()
     expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
-      dns: '100.100.100.101',
-      dnsServers: ['100.100.100.101', 'fd00::53'],
+      dns: ['100.100.100.101', 'fd00::53'],
       searchDomains: ['et.net'],
     }))
   })

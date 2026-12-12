@@ -25,7 +25,7 @@ class EasyTierVpnService : VpnService() {
         // 获取传入的参数
         val ipv4Address = intent?.getStringExtra("ipv4_address")
         val proxyCidrs = intent?.getStringArrayListExtra("proxy_cidrs") ?: arrayListOf()
-        val dnsServers = intent?.getStringArrayListExtra("dns_servers") ?: arrayListOf("100.100.100.101")
+        val dns = intent?.getStringArrayListExtra("dns") ?: arrayListOf("100.100.100.101")
         val searchDomains = intent?.getStringArrayListExtra("search_domains") ?: arrayListOf("et.net")
         instanceName = intent?.getStringExtra("instance_name")
 
@@ -37,12 +37,12 @@ class EasyTierVpnService : VpnService() {
 
         Log.i(
                 TAG,
-                "启动 VPN Service - IPv4: $ipv4Address, Proxy CIDRs: $proxyCidrs, DNS: $dnsServers, SearchDomains: $searchDomains, Instance: $instanceName"
+                "启动 VPN Service - IPv4: $ipv4Address, Proxy CIDRs: $proxyCidrs, DNS: $dns, SearchDomains: $searchDomains, Instance: $instanceName"
         )
 
         thread {
             try {
-                setupVpnInterface(ipv4Address, proxyCidrs, dnsServers, searchDomains)
+                setupVpnInterface(ipv4Address, proxyCidrs, dns, searchDomains)
             } catch (t: Throwable) {
                 Log.e(TAG, "VPN 设置失败", t)
                 stopSelf()
@@ -55,7 +55,7 @@ class EasyTierVpnService : VpnService() {
     private fun setupVpnInterface(
             ipv4Address: String,
             proxyCidrs: List<String>,
-            dnsServers: List<String>,
+            dns: List<String>,
             searchDomains: List<String>,
     ) {
         try {
@@ -68,7 +68,7 @@ class EasyTierVpnService : VpnService() {
                     .addAddress(ip, networkLength)
                     .addDisallowedApplication("com.easytier.easytiervpn")
 
-            dnsServers.forEach { server ->
+            dns.forEach { server ->
                 val clean = server.trim()
                 if (clean.isNotEmpty()) {
                     builder.addDnsServer(clean)

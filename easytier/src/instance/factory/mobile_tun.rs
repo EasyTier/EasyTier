@@ -17,10 +17,8 @@ pub struct MobileTunConfig {
     pub instance_ids: Vec<uuid::Uuid>,
     pub addresses: Vec<String>,
     pub routes: Vec<String>,
-    pub dns: Option<String>,
-    pub dns_servers: Vec<String>,
+    pub dns: Vec<String>,
     pub search_domains: Vec<String>,
-    pub match_domains: Vec<String>,
     pub rejected: Vec<MobileTunMemberError>,
 }
 
@@ -124,9 +122,6 @@ fn config_for_members(
     let has_ipv6 = members
         .iter()
         .any(|member| !member.claims.ipv6_addresses.is_empty());
-    let mut dns_servers = Vec::new();
-    let mut search_domains = Vec::new();
-    let mut match_domains = Vec::new();
     for member in members {
         config.instance_ids.push(member.instance_id);
         for address in &member.claims.ipv4_addresses {
@@ -170,32 +165,26 @@ fn config_for_members(
                 };
             if routable {
                 let server = ip.to_string();
-                if !dns_servers.contains(&server) {
-                    dns_servers.push(server);
+                if !config.dns.contains(&server) {
+                    config.dns.push(server);
                 }
                 member_has_dns = true;
             }
         }
-        if member_has_dns && let Some(dns) = &member.dns {
-            if let Some(domain) = dns.search_domain().map(domain_name)
-                && !search_domains.contains(&domain)
-            {
-                search_domains.push(domain);
-            }
-            for domain in dns.match_domains().map(domain_name) {
-                if !match_domains.contains(&domain) {
-                    match_domains.push(domain);
-                }
-            }
+        if member_has_dns
+            && let Some(domain) = member
+                .dns
+                .as_ref()
+                .and_then(DnsConfig::search_domain)
+                .map(domain_name)
+            && !config.search_domains.contains(&domain)
+        {
+            config.search_domains.push(domain);
         }
     }
     config.instance_ids.sort();
     config.addresses = addresses.into_iter().collect();
     config.routes = routes.into_iter().collect();
-    config.dns = dns_servers.first().cloned();
-    config.dns_servers = dns_servers;
-    config.search_domains = search_domains;
-    config.match_domains = match_domains;
     config
 }
 
@@ -372,25 +361,13 @@ mod tests {
     #[test]
     fn routes_every_dns_address_but_serves_only_port_53() {
         let mut member = member(1, "10.0.1.1/24");
-        member.dns = Some(
-            DnsConfig::try_from(easytier_proto::core_config::DnsConfigRaw {
-                domain: Some("et.net".to_owned()),
-                addresses: Some(easytier_proto::common::RepeatedString {
-                    items: vec![
-                        "udp://100.100.100.101:53".to_owned(),
-                        "udp://100.100.100.102:5353".to_owned(),
-                        "udp://0.0.0.0:53".to_owned(),
-                    ],
-                }),
-                zone: Some(easytier_proto::core_config::RepeatedDnsZoneConfigRaw {
-                    items: vec![easytier_proto::core_config::DnsZoneConfigRaw {
-                        origin: Some("lab.internal".to_owned()),
-                        ..Default::default()
-                    }],
-                }),
-                ..Default::default()
-            })
-            .unwrap(),
+        member.dns = dns_config(
+            &[
+                "udp://100.100.100.101:53",
+                "udp://100.100.100.102:5353",
+                "udp://0.0.0.0:53",
+            ],
+            "et.net",
         );
         let config = config_for_members(&[member], Vec::new());
         assert!(config.routes.contains(&"100.100.100.101/32".to_owned()));
@@ -401,12 +378,8 @@ mod tests {
                 .iter()
                 .any(|route| route.starts_with("0.0.0.0"))
         );
-        assert_eq!(config.dns_servers, vec!["100.100.100.101".to_owned()]);
+        assert_eq!(config.dns, vec!["100.100.100.101".to_owned()]);
         assert_eq!(config.search_domains, vec!["et.net".to_owned()]);
-        assert_eq!(
-            config.match_domains,
-            vec!["et.net".to_owned(), "lab.internal".to_owned()]
-        );
     }
 
     #[test]
@@ -490,13 +463,11 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(config.dns.as_deref(), Some("100.100.100.101"));
         assert_eq!(
-            config.dns_servers,
+            config.dns,
             vec!["100.100.100.101".to_owned(), "fd00::53".to_owned()]
         );
         assert_eq!(config.search_domains, vec!["et.net".to_owned()]);
-        assert_eq!(config.match_domains, vec!["et.net".to_owned()]);
         assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(3));
 
         // An IPv6-only VPN must not project IPv4 DNS servers/routes without an IPv4 interface address.
@@ -513,8 +484,7 @@ mod tests {
         let config = config_for_members(&members, rejected);
         assert!(!config.routes.contains(&"100.100.100.101/32".to_owned()));
         assert!(config.routes.contains(&"fd00::53/128".to_owned()));
-        assert_eq!(config.dns.as_deref(), Some("fd00::53"));
-        assert_eq!(config.dns_servers, vec!["fd00::53".to_owned()]);
+        assert_eq!(config.dns, vec!["fd00::53".to_owned()]);
 
         let mut route_owner = member(2, "10.0.2.1/24");
         route_owner.claims.ipv4_routes.insert(SharedIpv4Route::new(
