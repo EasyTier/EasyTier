@@ -683,12 +683,7 @@ mod tests {
         let key = SessionKey::new("net".to_string(), 20);
 
         let pending = store
-            .prepare_responder_session(
-                &key,
-                None,
-                "aes-gcm".to_string(),
-                "aes-gcm".to_string(),
-            )
+            .prepare_responder_session(&key, None, "aes-gcm".to_string(), "aes-gcm".to_string())
             .unwrap();
         assert_eq!(pending.action, PeerSessionAction::Create);
         assert!(pending.root_key.is_some());
@@ -710,20 +705,10 @@ mod tests {
         let key = SessionKey::new("net".to_string(), 20);
 
         let pending1 = store
-            .prepare_responder_session(
-                &key,
-                None,
-                "aes-gcm".to_string(),
-                "aes-gcm".to_string(),
-            )
+            .prepare_responder_session(&key, None, "aes-gcm".to_string(), "aes-gcm".to_string())
             .unwrap();
         let pending2 = store
-            .prepare_responder_session(
-                &key,
-                None,
-                "aes-gcm".to_string(),
-                "aes-gcm".to_string(),
-            )
+            .prepare_responder_session(&key, None, "aes-gcm".to_string(), "aes-gcm".to_string())
             .unwrap();
         let rk2 = pending2.root_key.unwrap();
 

@@ -177,22 +177,54 @@ impl EpochRxSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SyncRxGrace {
     slots: [[EpochRxSlot; 2]; 2],
+    root_key: [u8; 32],
+    generation: u32,
+    key_cache: [[EpochKeySlot; 2]; 2],
     expires_at_ms: u64,
     valid: bool,
+}
+
+impl std::fmt::Debug for SyncRxGrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncRxGrace")
+            .field("slots", &self.slots)
+            .field("root_key", &"[REDACTED]")
+            .field("generation", &self.generation)
+            .field("key_cache", &self.key_cache)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("valid", &self.valid)
+            .finish()
+    }
 }
 
 impl SyncRxGrace {
     fn clear(&mut self) {
         self.slots = [[EpochRxSlot::default(), EpochRxSlot::default()]; 2];
+        self.root_key.fill(0);
+        self.generation = 0;
+        self.key_cache = [
+            [EpochKeySlot::default(), EpochKeySlot::default()],
+            [EpochKeySlot::default(), EpochKeySlot::default()],
+        ];
         self.expires_at_ms = 0;
         self.valid = false;
     }
 
-    fn refresh(&mut self, slots: [[EpochRxSlot; 2]; 2], expires_at_ms: u64) {
+    fn refresh(
+        &mut self,
+        slots: [[EpochRxSlot; 2]; 2],
+        root_key: [u8; 32],
+        generation: u32,
+        key_cache: [[EpochKeySlot; 2]; 2],
+        expires_at_ms: u64,
+    ) {
         self.slots = slots;
+        self.root_key = root_key;
+        self.generation = generation;
+        self.key_cache = key_cache;
         self.expires_at_ms = expires_at_ms;
         self.valid = true;
     }
@@ -202,6 +234,14 @@ impl SyncRxGrace {
             self.clear();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayCheck {
+    Rejected,
+    Current,
+    Grace,
+    CurrentOrGrace,
 }
 
 pub struct SecureDatagramSession {
@@ -349,7 +389,7 @@ impl SecureDatagramSession {
         preserve_rx_grace: bool,
     ) {
         let old_root_key = self.root_key();
-        let can_preserve_rx_grace = preserve_rx_grace && old_root_key == root_key;
+        let old_generation = self.session_generation();
         {
             let mut g = self.root_key.write().unwrap();
             *g = root_key;
@@ -367,9 +407,16 @@ impl SecureDatagramSession {
         {
             let mut rx = self.rx_slots.lock().unwrap();
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
-            if can_preserve_rx_grace {
+            let mut key_cache = self.key_cache.lock().unwrap();
+            if preserve_rx_grace {
                 let expires_at_ms = now_ms().saturating_add(Self::SYNC_RX_GRACE_AFTER_MS);
-                sync_rx_grace.refresh(*rx, expires_at_ms);
+                sync_rx_grace.refresh(
+                    *rx,
+                    old_root_key,
+                    old_generation,
+                    key_cache.clone(),
+                    expires_at_ms,
+                );
                 self.sync_rx_grace_expires_at_ms
                     .store(expires_at_ms, Ordering::Relaxed);
             } else {
@@ -380,19 +427,18 @@ impl SecureDatagramSession {
                 rx[dir][0].clear();
                 rx[dir][1].clear();
             }
+            key_cache.fill([EpochKeySlot::default(), EpochKeySlot::default()]);
         }
-
-        self.key_cache
-            .lock()
-            .unwrap()
-            .fill([EpochKeySlot::default(), EpochKeySlot::default()]);
     }
 
-    fn hkdf_traffic_key(&self, epoch: u32, dir: SecureDatagramDirection) -> [u8; 32] {
-        let root_key = self.root_key();
+    fn hkdf_traffic_key_for_root_key(
+        root_key: &[u8; 32],
+        epoch: u32,
+        dir: SecureDatagramDirection,
+    ) -> [u8; 32] {
         let salt = [0u8; 32];
         let mut extract = HmacSha256::new_from_slice(&salt).unwrap();
-        extract.update(&root_key);
+        extract.update(root_key);
         let prk = extract.finalize().into_bytes();
 
         let mut info = Vec::with_capacity(9 + 4 + 1);
@@ -407,6 +453,52 @@ impl SecureDatagramSession {
         let mut key = [0u8; 32];
         key.copy_from_slice(&okm[..32]);
         key
+    }
+
+    fn hkdf_traffic_key(&self, epoch: u32, dir: SecureDatagramDirection) -> [u8; 32] {
+        let root_key = self.root_key();
+        Self::hkdf_traffic_key_for_root_key(&root_key, epoch, dir)
+    }
+
+    fn get_or_create_grace_decryptor(
+        &self,
+        epoch: u32,
+        dir: SecureDatagramDirection,
+        now_ms: u64,
+    ) -> Option<Arc<dyn Encryptor>> {
+        let dir_idx = dir.idx();
+        let mut grace = self.sync_rx_grace.lock().unwrap();
+        grace.maybe_expire(now_ms);
+        if !grace.valid {
+            self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
+            return None;
+        }
+        let generation = grace.generation;
+        for slot in grace.key_cache[dir_idx].iter() {
+            if slot.valid && slot.epoch == epoch && slot.generation == generation {
+                return Some(slot.get_encryptor(false));
+            }
+        }
+
+        let key = Self::hkdf_traffic_key_for_root_key(&grace.root_key, epoch, dir);
+        let mut key_128 = [0u8; 16];
+        key_128.copy_from_slice(&key[..16]);
+        let recv_cipher = create_encryptor(&self.recv_cipher_algorithm, key_128, key);
+        let slot = EpochKeySlot {
+            epoch,
+            generation,
+            valid: true,
+            send_cipher: None,
+            recv_cipher: Some(recv_cipher.clone()),
+        };
+
+        if !grace.key_cache[dir_idx][0].valid || grace.key_cache[dir_idx][0].epoch == epoch {
+            grace.key_cache[dir_idx][0] = slot;
+        } else {
+            grace.key_cache[dir_idx][1] = slot;
+        }
+
+        Some(recv_cipher)
     }
 
     fn get_or_create_encryptor(
@@ -536,41 +628,13 @@ impl SecureDatagramSession {
         }
     }
 
-    fn precheck_replay(
+    fn precheck_current_rx(
         &self,
+        rx: &[[EpochRxSlot; 2]; 2],
         epoch: u32,
         seq: u64,
-        dir: SecureDatagramDirection,
-        now_ms: u64,
+        dir_idx: usize,
     ) -> bool {
-        let dir_idx = dir.idx();
-        let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
-        let sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
-            let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
-            sync_rx_grace.maybe_expire(now_ms);
-            if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
-                Some(sync_rx_grace)
-            } else {
-                self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
-                None
-            }
-        } else {
-            None
-        };
-
-        if sync_rx_grace
-            .as_ref()
-            .is_some_and(|g| Self::epoch_in_slots(&g.slots[dir_idx], epoch))
-        {
-            for slot in sync_rx_grace.as_ref().unwrap().slots[dir_idx].iter() {
-                if slot.valid && slot.epoch == epoch {
-                    return slot.window.can_accept(seq);
-                }
-            }
-        }
-
         if !rx[dir_idx][0].valid {
             return true;
         }
@@ -603,12 +667,56 @@ impl SecureDatagramSession {
         false
     }
 
+    fn precheck_replay(
+        &self,
+        epoch: u32,
+        seq: u64,
+        dir: SecureDatagramDirection,
+        now_ms: u64,
+    ) -> ReplayCheck {
+        let dir_idx = dir.idx();
+        let mut rx = self.rx_slots.lock().unwrap();
+        Self::evict_old_rx_slots(&mut rx, now_ms);
+        let sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
+            let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
+            sync_rx_grace.maybe_expire(now_ms);
+            if sync_rx_grace.valid {
+                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
+                Some(sync_rx_grace)
+            } else {
+                self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
+                None
+            }
+        } else {
+            None
+        };
+
+        let grace_can_accept = sync_rx_grace
+            .as_ref()
+            .and_then(|g| {
+                g.slots[dir_idx]
+                    .iter()
+                    .find(|slot| slot.valid && slot.epoch == epoch)
+            })
+            .is_some_and(|slot| slot.window.can_accept(seq));
+
+        let current_can_accept = self.precheck_current_rx(&rx, epoch, seq, dir_idx);
+
+        match (current_can_accept, grace_can_accept) {
+            (true, true) => ReplayCheck::CurrentOrGrace,
+            (true, false) => ReplayCheck::Current,
+            (false, true) => ReplayCheck::Grace,
+            (false, false) => ReplayCheck::Rejected,
+        }
+    }
+
     fn commit_replay(
         &self,
         epoch: u32,
         seq: u64,
         dir: SecureDatagramDirection,
         now_ms: u64,
+        use_grace: bool,
     ) -> bool {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock().unwrap();
@@ -627,19 +735,20 @@ impl SecureDatagramSession {
             None
         };
 
-        let accepted = if sync_rx_grace
-            .as_ref()
-            .is_some_and(|g| Self::epoch_in_slots(&g.slots[dir_idx], epoch))
-        {
-            let mut accepted = false;
-            for slot in sync_rx_grace.as_mut().unwrap().slots[dir_idx].iter_mut() {
-                if slot.valid && slot.epoch == epoch {
-                    slot.last_rx_ms = now_ms;
-                    accepted = slot.window.accept(seq);
-                    break;
+        let accepted = if use_grace {
+            if let Some(grace) = sync_rx_grace.as_mut() {
+                let mut accepted = false;
+                for slot in grace.slots[dir_idx].iter_mut() {
+                    if slot.valid && slot.epoch == epoch {
+                        slot.last_rx_ms = now_ms;
+                        accepted = slot.window.accept(seq);
+                        break;
+                    }
                 }
+                accepted
+            } else {
+                false
             }
-            accepted
         } else {
             if !rx[dir_idx][0].valid {
                 rx[dir_idx][0] = EpochRxSlot {
@@ -687,6 +796,17 @@ impl SecureDatagramSession {
         accepted
     }
 
+    fn record_decrypt_failure(&self) {
+        let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= Self::DECRYPT_FAIL_THRESHOLD {
+            self.invalidate();
+            tracing::warn!(
+                count,
+                "secure datagram session auto-invalidated after consecutive decrypt failures"
+            );
+        }
+    }
+
     pub fn encrypt_payload(
         &self,
         dir: SecureDatagramDirection,
@@ -719,25 +839,52 @@ impl SecureDatagramSession {
         let seq = u64::from_be_bytes(nonce_bytes[4..].try_into().unwrap());
 
         let now_ms = now_ms();
-        if !self.precheck_replay(epoch, seq, dir, now_ms) {
-            return Err(anyhow!("replay rejected"));
-        }
-
-        let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
-        if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
-            let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if count >= Self::DECRYPT_FAIL_THRESHOLD {
-                self.invalidate();
-                tracing::warn!(
-                    count,
-                    "secure datagram session auto-invalidated after consecutive decrypt failures"
-                );
+        let replay_check = self.precheck_replay(epoch, seq, dir, now_ms);
+        let used_grace = match replay_check {
+            ReplayCheck::Rejected => return Err(anyhow!("replay rejected")),
+            ReplayCheck::Current => {
+                let encryptor =
+                    self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
+                if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
+                    self.record_decrypt_failure();
+                    return Err(e.into());
+                }
+                false
             }
-            return Err(e.into());
-        }
+            ReplayCheck::Grace => {
+                let Some(encryptor) = self.get_or_create_grace_decryptor(epoch, dir, now_ms) else {
+                    return Err(anyhow!("replay rejected"));
+                };
+                if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
+                    self.record_decrypt_failure();
+                    return Err(e.into());
+                }
+                true
+            }
+            ReplayCheck::CurrentOrGrace => {
+                let current_encryptor =
+                    self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
+                let mut candidate = ciphertext_with_tail.clone();
+                if current_encryptor.decrypt(&mut candidate).is_ok() {
+                    *ciphertext_with_tail = candidate;
+                    false
+                } else if let Some(grace_encryptor) =
+                    self.get_or_create_grace_decryptor(epoch, dir, now_ms)
+                {
+                    if let Err(e) = grace_encryptor.decrypt(ciphertext_with_tail) {
+                        self.record_decrypt_failure();
+                        return Err(e.into());
+                    }
+                    true
+                } else {
+                    self.record_decrypt_failure();
+                    return Err(anyhow!("decrypt failed"));
+                }
+            }
+        };
         self.decrypt_fail_count.store(0, Ordering::Relaxed);
 
-        if !self.commit_replay(epoch, seq, dir, now_ms) {
+        if !self.commit_replay(epoch, seq, dir, now_ms, used_grace) {
             return Err(anyhow!("replay rejected"));
         }
 
@@ -777,11 +924,13 @@ mod tests {
             dir: SecureDatagramDirection,
             now_ms: u64,
         ) -> bool {
-            if self.precheck_replay(epoch, seq, dir, now_ms) {
-                return self.commit_replay(epoch, seq, dir, now_ms);
+            match self.precheck_replay(epoch, seq, dir, now_ms) {
+                ReplayCheck::Rejected => false,
+                ReplayCheck::Current => self.commit_replay(epoch, seq, dir, now_ms, false),
+                ReplayCheck::Grace | ReplayCheck::CurrentOrGrace => {
+                    self.commit_replay(epoch, seq, dir, now_ms, true)
+                }
             }
-
-            false
         }
     }
 
@@ -1020,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_root_key_does_not_preserve_previous_epochs_when_root_key_changes() {
+    fn sync_root_key_does_not_preserve_previous_epochs_when_grace_disabled() {
         let s = SecureDatagramSession::new(
             SecureDatagramSession::new_root_key(),
             1,
@@ -1033,9 +1182,97 @@ mod tests {
         assert!(s.check_replay_for_test(0, 0, SecureDatagramDirection::AToB, now));
         assert!(s.check_replay_for_test(1, 0, SecureDatagramDirection::AToB, now + 1));
 
-        s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, true);
+        s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, false);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    fn sync_root_key_preserves_old_key_decryptors_in_grace_window_across_root_key_rotation() {
+        use crate::packet::PacketType;
+
+        let old_root_key = [0x11u8; 32];
+        let new_root_key = [0x22u8; 32];
+
+        let old_sender = SecureDatagramSession::new(
+            old_root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let receiver = SecureDatagramSession::new(
+            old_root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        // Establish initial rx_slot on epoch 0 under old_root_key.
+        let mut init_pkt = ZCPacket::new_with_payload(b"init");
+        init_pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        old_sender
+            .encrypt_payload(SecureDatagramDirection::AToB, &mut init_pkt)
+            .unwrap();
+        receiver
+            .decrypt_payload(SecureDatagramDirection::AToB, &mut init_pkt)
+            .unwrap();
+        assert_eq!(init_pkt.payload(), b"init");
+
+        // Encrypt 20 in-flight packets under old_root_key before rotation.
+        let mut in_flight = Vec::with_capacity(20);
+        for i in 0..20u32 {
+            let payload = format!("inflight-{i}");
+            let mut pkt = ZCPacket::new_with_payload(payload.as_bytes());
+            pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+            old_sender
+                .encrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                .unwrap();
+            in_flight.push((payload, pkt));
+        }
+
+        // Rotate receiver to a brand new root_key with preserve_rx_grace = true.
+        receiver.sync_root_key(new_root_key, 2, 2, true);
+        let new_sender = SecureDatagramSession::new(
+            new_root_key,
+            2,
+            2,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        // All 20 in-flight old-key packets decrypt cleanly within the 5s grace window.
+        for (expected, mut pkt) in in_flight {
+            receiver
+                .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                .unwrap();
+            assert_eq!(pkt.payload(), expected.as_bytes());
+        }
+        assert!(receiver.is_valid());
+        assert_eq!(receiver.decrypt_fail_count.load(Ordering::Relaxed), 0);
+
+        // New-key packets also decrypt cleanly.
+        let mut new_pkt = ZCPacket::new_with_payload(b"after-rotation");
+        new_pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        new_sender
+            .encrypt_payload(SecureDatagramDirection::AToB, &mut new_pkt)
+            .unwrap();
+        receiver
+            .decrypt_payload(SecureDatagramDirection::AToB, &mut new_pkt)
+            .unwrap();
+        assert_eq!(new_pkt.payload(), b"after-rotation");
+        assert!(receiver.is_valid());
+
+        // Debug output must not leak either root_key (including the snapshotted grace root_key).
+        let debug_output = format!("{receiver:?}");
+        assert!(!debug_output.contains("17, 17, 17, 17"));
+        assert!(!debug_output.contains("34, 34, 34, 34"));
     }
 
     #[test]
