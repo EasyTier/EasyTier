@@ -75,6 +75,7 @@ COMMON=(
     --network-name "$NETWORK_NAME"
     --network-secret fdleak-test-only
     --no-tun true
+    --bind-device false
     --latency-first true
     --enable-kcp-proxy true
     --disable-kcp-input false
@@ -144,18 +145,28 @@ concurrency = int(os.environ["FD_LEAK_CONCURRENCY"])
 socks_port = int(os.environ["FD_LEAK_SOCKS_PORT"])
 dst_ip = os.environ["FD_LEAK_DST_IP"]
 dst_port = int(os.environ["FD_LEAK_DST_PORT"])
+
+def recv_exact(stream, size):
+    reply = bytearray()
+    while len(reply) < size:
+        chunk = stream.recv(size - len(reply))
+        if not chunk:
+            raise EOFError(f"SOCKS reply ended after {len(reply)} of {size} bytes")
+        reply.extend(chunk)
+    return reply
+
 def connect_and_abandon(i):
-    stream = socket.create_connection(("127.0.0.1", socks_port), timeout=15)
-    stream.settimeout(15)
-    stream.sendall(b"\x05\x01\x00")
-    assert stream.recv(2) == b"\x05\x00"
-    request = b"\x05\x01\x00\x01" + socket.inet_aton(dst_ip) + struct.pack("!H", dst_port)
-    stream.sendall(request)
-    response = stream.recv(10)
-    assert response[1] == 0, (i, response)
-    stream.sendall(b"x")
-    stream.close()
+    with socket.create_connection(("127.0.0.1", socks_port), timeout=15) as stream:
+        stream.sendall(b"\x05\x01\x00")
+        method = recv_exact(stream, 2)
+        assert method == b"\x05\x00", (i, method)
+        request = b"\x05\x01\x00\x01" + socket.inet_aton(dst_ip) + struct.pack("!H", dst_port)
+        stream.sendall(request)
+        response = recv_exact(stream, 10)
+        assert response[1] == 0, (i, response)
+        stream.sendall(b"x")
     return i
+
 with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
     completed = len(list(pool.map(connect_and_abandon, range(connections))))
 print(f"connections_completed={completed}", flush=True)
