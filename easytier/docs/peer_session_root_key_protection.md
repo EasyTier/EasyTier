@@ -3,9 +3,9 @@
 ## TL;DR
 
 - **问题**　secure mode 直连使用 Noise XX。服务端在 Msg2 发送会话密钥，直到 Msg3 才认证客户端。SYNC 可能把仍在使用的 root 交给未经授权的握手对端。relay 已在 IK Msg1 核对公钥，两条路径共用会话（第 1、2 节）。
-- **方案**　双方都是新版时，直连和 relay 一律自动保护 root，无需配置。服务端在 Msg1 验明身份和授权，Msg2 直接发 CREATE 的新 root 或 SYNC 的已有 root。匹配的 JOIN 不发 root。旧协议不能访问新版会话（第 3、4 节）。
-- **时延目标**　admin 自动发送首包 HMAC，保留 XX 三条消息。credential peer 已知可信 admin 公钥时自动走 IK，保留两条消息。两条路径均为 1 RTT 收到 root，不增加握手消息。首次接触缺少可信公钥又没有其他首包证明时，现有凭据不足以完成这一步（第 3.3 节）。
-- **兼容与成本**　正常回滚重启会换 peer ID，按 ID 保护不会挡住新实例的 CREATE。建议保留旧端互通，未升级的旧会话仍有未经认证的 SYNC 风险。预计改动 5～8 个源码文件、数百至约 1000 行生产代码，尚未实现（第 5、6 节）。
+- **方案 A**　新版直连保留 XX 三条消息，自动用一次性 Noise N 单独加密 Msg2 中的 root。服务端先核对接收公钥的授权和会话原绑定，等 Msg3 证明客户端持有对应私钥后再提交。JOIN 不传 root。relay 保留 IK，和直连共用防降级标签（第 3、4 节）。
+- **时延与多 admin**　客户端仍在 1 RTT 收到 CREATE 或 SYNC 的 root。A 签发的 credential 可以直接连接已同步授权的 B，客户端无需预知 B 的公钥。沿用现有 credential 格式和 OSPF 授权分发（第 3.1 节）。
+- **兼容与成本**　保留未升级 ID 的旧端互通，旧会话仍有未经认证的 SYNC 风险。首次升级换 root，已升级的 ID 拒绝旧协议。预计涉及 5～7 个文件、300～600 行生产代码，不含测试。方案尚未实现，XX 与 N 组合后的安全性待评审（第 5、6 节）。
 
 本文核对的 `upstream/main` 为 `0d77b453e3b0aaa391bb7503f8b9feaa002d175c`，旧端为 `v2.6.4`（`8428a89d`）。**源码**指这两个版本可直接确认的行为，**推导**指据此得出的影响，**设计**和**估算**均待验证。未做完整攻击复现、互通测试或时延测量。
 
@@ -49,67 +49,85 @@
 
 **源码与推导**　relay 的发起方预先取得目标公钥，接收方解开 IK Msg1 后先把发起方静态公钥与该 peer ID 的路由公钥核对，再选择动作并生成 Msg2。只要路由公钥可信，就没有上述 XX 的认证顺序问题。但直连仍可能访问同一把 root，切到 relay 也不会自动换密钥。见 `relay_peer_map.rs:176`、`relay_peer_map.rs:389`、`relay_peer_map.rs:620`、`relay_peer_map.rs:633`、`relay_peer_map.rs:648`、`relay_peer_map.rs:663`。
 
-## 3. 按当前身份信息自动选择握手路径
+## 3. 方案 A 只对 XX Msg2 中的 root 额外加密
 
-**设计原则**　新版双方之间的 root 保护无条件生效。实现只根据当前会话和可信身份信息自动决定握手路径与交付时机，不增加配置项，也不需要管理员决定是否保护。
+**设计原则**　新版双方无条件自动保护 root，无需配置。直连保留现有 XX 三步握手，只有 CREATE 和 SYNC 需要用一次性 Noise N 加密 root。JOIN 不传 root。整个连接只维护一套交互式握手状态，不引入 IX，也不增加网络消息。
 
-**设计**　每次发 root 前，B 都要回答两个问题。A 是否证明了自己的身份并通过当前网络的准入？若请求涉及已有会话，认证公钥是否与该网络、该 peer ID 的原绑定一致？仅仅命中可信公钥列表、声明相同 peer ID 或给出相同 generation 都不足以取得已有 root。现有接口分别见 `context.rs:956`、`peer_session.rs:326`、`peer_session.rs:161`。
+**已有 root 必须加密给该会话原先绑定且仍然获准的公钥。绝不能直接信任 Msg1 自报的公钥。** 缺少可信的历史绑定时，禁止先补填公钥再交付已有 root。`peer_session.rs:326` 的公钥比较逻辑可以复用，但该方法也会写入空绑定，发出 Msg2 前只做比较，不写入绑定。
 
-### 3.1 自动分流和时延
+### 3.1 多 admin 网络的首次直连
 
-**设计**　Msg1 足以核实接收资格时，B 直接用本次 Noise 握手的加密 Msg2 发 root。证明无效、缺少新版必需字段或超时时，终止本次握手，不能据此改走旧协议。版本识别见第 5.3 节。
+设 admin A 签发 credential 给客户端 C，C 首次直接连接同网的 admin B。
 
-| 场景 | B 如何处理 Msg1 | Msg2 与握手时序 |
-| --- | --- | --- |
-| 已有匹配的新版会话 | 按身份和会话绑定检查 JOIN | 不带 root，沿用原时序。relay 缓存命中无需握手 |
-| 同网 admin 之间 | 验证 network secret 的 HMAC、网络、ID 与现有身份绑定 | CREATE 或 SYNC 在 Msg2 发 root，A 在 1 RTT 收到。保留 XX 原有 Msg3 |
-| credential peer 已知可信 admin 公钥 | 自动走 Noise IK。B 验证 A 的静态公钥、凭据授权和已有绑定 | CREATE 或 SYNC 在 Msg2 发 root，1 RTT 完成两条消息 |
-| 首次接触，A 不知道 B 的可信公钥，也没有其他首包证明 | 无法从普通 XX Msg1 认证 A | 不发 root。优先通过原有凭据交付渠道补齐目标公钥，见第 3.3 节 |
+**源码**　A 通过 OSPF 发布带 HMAC 的授权记录。B 用同网 `network_secret` 校验记录，按公钥汇总尚未过期的授权。签发接口返回 credential ID、私钥和到期时间。见 `credential_manager.rs:121`、`credential_manager.rs:564`、`peer_ospf_route.rs:826`、`peer_ospf_route.rs:979`、`peer_ospf_route.rs:1031`、`easytier-proto/proto/api_instance.proto:369`。已有跨 admin 用例见 `easytier/src/tests/credential_tests.rs:2695`、`easytier/src/tests/credential_tests.rs:2749`、`easytier/src/tests/credential_tests.rs:2762`，本次未运行。
 
-RTT 按 A 与 B 端到端计算，不含底层建连和重试。**1 RTT 衡量 A 收到 root 的时间**。按双向时延相同估算，原有 XX Msg3 抵达 B 约需累计 1.5 RTT。时延从消息依赖推导，现有调用顺序见 `peer_conn.rs:856`、`peer_conn.rs:917`、`relay_peer_map.rs:309`、`relay_peer_map.rs:424`、`relay_peer_map.rs:677`。
+**设计**　B 已同步 A 的授权后，C 无需先连接 A，也无需预知 B 的静态公钥。签发时预置特定入口公钥的做法已否决，因为签发者和接入节点可以不同。方案 A 沿用 credential 格式和 OSPF 授权分发。B 尚未取得可信授权时拒绝交付，不能用 C 的声明补齐授权。
 
-### 3.2 admin 之间提前验证 network secret
+```text
+C ── XX Msg1（client_static_pubkey）────► B   核对 credential 授权和会话原绑定
+C ◄─ XX Msg2（encrypted_root_key）────── B   用获准的 C 公钥加密 root，累计 1 RTT
+C ── XX Msg3（原有身份认证）────────────► B   核对实际公钥与 Msg1 一致，复查并提交
+```
 
-**源码**　主线通过 HMAC-SHA256 计算 `secret_proof`，B 在 Msg2、A 在 Msg3 使用。Snow 在 `write_message()` 内生成临时密钥，此时 EasyTier 已编码 protobuf。见 `context.rs:750`、`peer_conn.rs:1113`、`peer_conn.rs:900`、`peer_conn.rs:708`、Snow `handshakestate.rs:240`。
+1. **Msg1**　C 声明自己的 32 字节 X25519 静态公钥。B 在获准网络内查本地签发记录或已验证的 `OspfCredential` 授权，核对有效期、撤销状态和原绑定。任意可信节点公钥、peer ID 或 generation 单独都不能授权 SYNC（`context.rs:956`、`context.rs:964`、`peer_session.rs:161`）。
+2. **Msg2**　B 为 CREATE 生成本次握手私有的新 root。SYNC 只读取原绑定会话的 root。两者都按第 3.2 节加密。C 先验证 XX 响应、服务端身份依据及字段组合，成功解密后才发送 Msg3。主线在发送 Msg3 后才验证服务端和处理 root，实现要调整顺序（`peer_conn.rs:879`、`peer_conn.rs:917`、`peer_conn.rs:938`、`peer_conn.rs:961`）。
+3. **Msg3**　B 验证 XX、双方连接 ID 和身份，逐字节核对 XX 认证的客户端静态公钥与 Msg1 声明、预期接收公钥一致。全部通过后按第 4 节提交（`peer_conn.rs:1174`、`peer_conn.rs:1180`、`peer_conn.rs:1192`、`peer_conn.rs:1208`）。
 
-**设计**　A 持有 `network_secret` 就自动在首包携带证明。A 先让 Snow 生成完整 XX Msg1，再在同一首包中附上 HMAC。证明使用独立用途标识，覆盖协议、方向、网络、源 peer ID、声明的静态公钥、已知目标及完整 Noise Msg1 原始字节，包括实际临时公钥和 `a_conn_id`。B 按收到的原始字节验证。这样无需在构造 protobuf 时预取 Snow 临时密钥。
+**时延推导**　按 C ↔ B 端到端计算，不含底层建连、授权同步和重试。C 在 1 RTT 收到并解密 root。若双向时延相同，B 在约 1.5 RTT 收到 Msg3。C 收到 root 时还不能认定 B 已提交。收发顺序见 `peer_conn.rs:856`、`peer_conn.rs:1157`、`peer_conn.rs:917`。
 
-第 1 节的信任模型把所有持有该网络 secret 的 admin 视为可信。B 据此采信通过 HMAC 认证的 admin 身份声明，核对准入与已有绑定后，在 Msg2 下发 root。SYNC 还要求原绑定属于该 admin 身份，不能用网络级证明代替另一份 credential 的持有证明。B 在原有 Msg3 核实实际静态公钥与声明一致后提交。**这里依赖对 admin 的信任**。共享 secret 的 HMAC 本身无法证明某一台设备独占静态私钥，Msg3 也无法收回已发送的 root（`peer_conn.rs:1192`、`peer_conn.rs:1203`）。
+### 3.2 用一次性 Noise N 加密 32 字节 root
 
-**弱口令风险与实现要求**　明文首包中的 HMAC 会让弱口令面临离线猜测风险。建议在 secret 的生成和校验环节统一处理。新生成的 secret 使用高熵随机值，配置校验拒绝已知弱值并报告迁移原因。代价是现有弱口令网络需要协调换密钥。格式校验无法证明任意人工口令都有足够熵，单独增加口令派生计算也只能提高猜测成本。
+**为什么单独生成临时密钥**　B 先构造 Msg2 protobuf，再编码并调用 Snow 的 `write_message()`（`peer_conn.rs:1140`、`peer_conn.rs:1157`、`peer_conn.rs:708`、`peer_conn.rs:711`）。此时 Snow 才为 XX 生成服务端临时密钥。填充密文字段时该密钥尚未生成，Snow 也没有公开读取临时私钥的常规接口（Snow `handshakestate.rs:36`、`handshakestate.rs:240`）。因此每次封装都使用独立的新临时密钥，不改 Snow，不跨用途复用 XX 临时密钥。
 
-把证明放进 IK 加密首包能避免明文暴露证明，代价是依赖可信目标公钥。未知目标和既有弱口令同时存在时，仍需解决首包证明的保密性，不能静默省略证明或降低认证要求。
+**规范与设计**　使用 Snow 0.10 原生支持的 `Noise_N_25519_ChaChaPoly_SHA256`。在这次单向加密中，B 是发送方，C 是接收方。B 以核准的 C 静态公钥初始化 N，写入一次 32 字节 root。C 用对应静态私钥读取一次。双方随即释放 N 对象，密文直接放进原 XX Msg2。见 [Noise §7.4](https://noiseprotocol.org/noise.html#one-way-handshake-patterns)、[§14](https://noiseprotocol.org/noise.html#security-considerations) 和 Snow `params/patterns.rs:311`、`handshakestate.rs:170`。
 
-### 3.3 credential peer 如何在首包证明身份
+**上下文绑定**　双方在 XX 写完或读完 Msg1 后立即保存当时的 `get_handshake_hash()`。B 在构造 Msg2 时已有其余参数，C 从本地状态和通过 XX 校验的 Msg2 取得相同参数。不能用包含密文本身的 Msg2 完成后的哈希来构造这份密文。见 `peer_conn.rs:865`、`peer_conn.rs:1083`、`peer_conn.rs:1117`、`peer_conn.rs:1139`、`peer_conn.rs:1148`、`peer_conn.rs:873`。
 
-**源码**　IK 要求发起方 A 事先知道接收方 B 的静态公钥。Snow 缺少这个参数时会返回 `Prerequisite::RemotePublicKey`。relay 先查目标公钥，再构造 IK 发起方。现有 credential 签发接口只返回 credential ID、私钥和到期时间，没有 admin 静态公钥。见 Snow `params/patterns.rs:146`、`builder.rs:213`、`params/patterns.rs:376`，以及 `relay_peer_map.rs:389`、`relay_peer_map.rs:400`、`easytier-proto/proto/api_instance.proto:369`。
+双方按相同顺序和无歧义的定长或长度前缀编码，把以下数据作为 N 的 `prologue`。
 
-**已知目标公钥**　A 从目标专用的 pin 或可信路由取得 B 的公钥后，自动使用 Noise IK。直连 IK 与 relay 分开标识握手用途。B 从 IK Msg1 取得 A 的静态公钥，核对本地签发记录或可信授权、有效期、撤销状态、网络和已有 ID 绑定，验证通过即用 Msg2 交付 root。其他 credential peer 也要有可信授权依据。见 `context.rs:900`、`relay_peer_map.rs:620`、`relay_peer_map.rs:632`、`peer_session.rs:326`。
+- 独立的 root 加密用途标识、协议版本和发送方向 B → C。
+- XX 完成 Msg1 后的握手哈希、会话所属网络名、C 和 B 的实际 peer ID。
+- `a_conn_id`、`b_conn_id`、C 的静态公钥。
+- 本次 CREATE 或 SYNC 动作、`b_session_generation` 和 `initial_epoch`。
 
-**首次接触没有可信目标公钥**　把 A 的公钥放进 Msg1 无法补齐 B 的公钥。现有 X25519 credential 用于密钥协商，没有提供签名和验签机制。仅出示公钥也不能证明持有私钥。普通 XX 要到 Msg3 才向 B 证明 A 的静态身份。即使改用首包携带两个公钥的 Noise IX，首包也只有 A 的临时公钥和静态公钥，不能让 B 在回复前确认私钥持有权。见 `credential_manager.rs:10`、`credential_manager.rs:376`、`peer_conn.rs:1192`、Snow `params/patterns.rs:351`、`params/patterns.rs:381`。
+Snow 将 `prologue` 纳入握手哈希，并用该哈希作为 AEAD 的关联数据。密钥派生和完整性校验分别由 Noise 的 HKDF 和 ChaCha20-Poly1305 完成。上下文不符或标签校验失败时终止握手。见 [Noise §6](https://noiseprotocol.org/noise.html#prologue)、Snow `handshakestate.rs:81`、`symmetricstate.rs:47`、`symmetricstate.rs:108`。
 
-**推导**　如果 B 已有 A 经授权的签名公钥，就能在回复前验证 A 对本次 Msg1 的签名。这条路需要补充签名凭据和可信绑定，与现有 IK 的前提不同。
+**开销推导**　`encrypted_root_key` 含 32 字节一次性临时公钥、32 字节密文和 16 字节 AEAD 标签，共 80 字节。替代原 32 字节字段后，Msg2 净增约 48 字节，不含 protobuf 编码和能力声明。Msg1 另带 32 字节客户端公钥。见 `src/tunnel/secure_datagram.rs:308`、Snow `handshakestate.rs:242`、`handshakestate.rs:316`、`constants.rs:3`。
 
-**设计建议，尚未实现**　优先在可信渠道交付 credential 时一并提供目标入口与对应公钥，复用现有 pin 读取逻辑。连接签发节点以外的入口时，必须取得该入口自己的可信公钥。这样首次连接也能自动走两条消息的 IK，无需新增握手消息。只有旧 credential 和地址、没有可信绑定的节点无法直接使用这个方案。在取得可信公钥前，不能承诺仅凭现有凭据首次连接成功，也不能向未认证的客户端下发 root。
+### 3.3 能保护什么
 
-**信任边界**　公共共享节点按外网准入核对实际身份与原绑定，不用外网摘要代替 admin 证明。需要核对指定身份时，证据不足就拒绝。见 `peer_conn.rs:779`、`peer_conn.rs:1217`、`foreign_network/mod.rs:904`、`foreign_network/mod.rs:1072`。
+**规范**　XX Msg1 的发送方认证等级为 0。B 此时只能确认某把公钥有资格接收 root。即使发出密文，B 也要等 XX Msg3 验证成功才能确认对端持有该私钥。若要求在发送任何密文前就确认持钥，方案 A 不满足该要求。
+
+| 场景 | 在密钥安全、授权和绑定检查正确的前提下，方案 A 的预期结果 |
+| --- | --- |
+| 只知道 C 的公钥 | 即使能读取外层 XX 响应，也无法解密给 C 的 root |
+| 持有另一份有效 credential D | D 的私钥无法解密给 C 的 root |
+| D 的公钥与 C 的已有会话绑定不符 | B 拒绝发送该会话的 root，保留原绑定 |
+| 重复收到 Msg1 | B 不发布候选，不改写已建立的共享会话 |
+| Msg3 认证的公钥与 Msg1 声明不同 | B 拒绝提交并丢弃候选 |
+
+**前向保密边界**　[Noise §7.7](https://noiseprotocol.org/noise.html#payload-security-properties) 将独立 N 的接收方保密性列为等级 2，IX Msg2 为等级 3。单独保存的 N 密文在 C 静态私钥日后泄露时没有接收方前向保密。正常传输还受外层 XX 临时密钥交换保护。**XX 与 N 的组合需要独立安全评审，不能宣称与 IX 密码学等价，也不能直接套用 IX 的等级。**
+
+**身份边界**　N 单独不认证发送方。C 仍按 XX 和已有可信依据验证 B。首次连接没有可信绑定时，不能仅凭能解密 root 认定对方就是指定 admin。新增公钥在 XX Msg1 中明文可见，同一 credential 的连接可能被关联。见 `peer_conn.rs:761`、`peer_conn.rs:779`、[Noise §3](https://noiseprotocol.org/noise.html#message-format) 和 [§7.7](https://noiseprotocol.org/noise.html#payload-security-properties)。
+
+**其他身份**　admin 间保留自动首包 HMAC 和原有 Msg2、Msg3 的 `secret_proof`。网络级证明只用于判断 admin 权限，不能代替会话原绑定或静态私钥证明。新版直连的 CREATE 和 SYNC 同样只发送加密字段。公共共享节点按实际外网准入和原绑定判断，不能用外网摘要替代 admin 证明（`context.rs:750`、`peer_conn.rs:1113`、`peer_conn.rs:900`、`foreign_network/mod.rs:904`、`foreign_network/mod.rs:1072`）。
+
+**实现待核实**　首包 HMAC 属于 admin 身份设计，主线只在后两条消息使用 `secret_proof`。明文首包证明有弱口令离线猜测风险。建议生成高熵随机 secret，在校验时拒绝已知弱值并给出迁移提示。存量弱口令网络需要协调换密钥，单独增加派生计算只能提高猜测成本。
 
 ## 4. 何时改变共享会话
 
-**设计**　Msg1 验证通过并完成下发前的准入检查后，B 在 Msg2 发 root。共享会话的写入还要避免重复提交和并发覆盖。现有 `upsert_responder_session` 会在选择 CREATE 时写表，`apply_initiator_action` 也会更新已有对象。两侧都要调整（`peer_session.rs:148`、`peer_session.rs:235`）。
+**设计**　B 在 Msg2 交付密文，在 Msg3 完成持钥认证后才发布会话。现有 `upsert_responder_session` 在 CREATE 时就更新共享表，`apply_initiator_action` 也会改写已有对象。两侧都要将准备候选和提交分开（`peer_session.rs:148`、`peer_session.rs:235`）。
 
 1. **只读选择。** 按准入认可的网络和远端 peer ID 记录本次握手看到的会话、绑定公钥、协议标签和本地修订号，包括查无会话的情况。CREATE 的随机 root 和候选对象仅由本次握手持有。此时不设公钥、不刷新旧对象寿命、不修改 epoch，也不向其他连接开放候选。
-2. **发出前检查。** 将现有同网、Attached、外网和 private mode 的准入判断与连接登记分开。在发 root 前核对当前授权、身份与预期绑定。已有 root 只发给第 3 节核实的原绑定身份。没有可信旧绑定时，禁止由新请求补填公钥后取走旧 root。首次升级一律创建新对象和新 root，舍弃可能已交给旧协议的密钥。依据见 `peer_manager.rs:382`、`peer_manager.rs:2119`、`peer_manager.rs:2138`、`foreign_network/mod.rs:1024`、`peer_session.rs:326`。
-3. **处理重复消息。** 同一身份的同一握手重复到达时，按已认证的连接 ID 和首包内容识别重复请求。去重记录过期或丢失后，单靠这些字段无法判断请求是否来过。因此即使去重未命中，也不能仅凭首包替换当前 root、重置收发状态或撤销连接。SYNC 读取已有 root，不能把缺少 generation 当作重置会话的命令。见 `peer_session.rs:170`、`src/tunnel/secure_datagram.rs:344`。
+2. **发出前检查。** 将同网、Attached、外网和 private mode 的准入判断与连接登记分开。先核对接收公钥的授权和原绑定，需要 Msg3 才能完成的身份认证留到提交前。首次升级一律准备新对象和新 root，即使 generation 相同也不能沿用旧协议的密钥。依据见 `peer_manager.rs:382`、`peer_manager.rs:2119`、`peer_manager.rs:2138`、`foreign_network/mod.rs:1024`、`peer_session.rs:326`。
+3. **处理重复消息。** Msg1 中的连接 ID 和首包内容只能辅助去重。B 收到 Msg1 后才生成 `b_conn_id`，原有 XX Msg3 回显双方连接 ID。即使去重记录丢失，也不能仅凭首包替换 root、重置收发状态或撤销连接。SYNC 缺少 generation 不代表应重置会话（`peer_conn.rs:841`、`peer_conn.rs:1139`、`peer_conn.rs:1185`、`peer_session.rs:170`、`src/tunnel/secure_datagram.rs:344`）。
 4. **条件提交。** 在同一把短时锁下复查授权和预期修订号，原子发布会话、绑定公钥与协议标签。回收重建也必须能识别旧修订。排入发送队列与升级提交按同一顺序检查资格，锁外做网络 I/O。竞争失败、超时或认证失败时丢弃未提交候选，迟到的直连或 relay 结果不得覆盖当前对象。依据见 `peer_session.rs:48`、`peer_session.rs:210`、`relay_peer_map.rs:675`。
 
-**首包绑定能证明什么**　A 生成临时密钥和 `a_conn_id`，B 收到并验证 Msg1，随后才生成 `b_conn_id`。若同一份 Msg1 因网络重复投递再次到达，临时公钥、连接 ID 和证明都原样不变，验证仍可通过。绑定这些字段能防止替换，无法单独证明 B 第一次收到它，也无法证明 A 已收到 B 的响应。XX 原有 Msg3 会回显 B 的连接 ID，IK 到 Msg2 就结束。这里用重复处理和条件提交保护状态，不为此延迟 Msg2 或增加握手消息。依据见 `peer_conn.rs:841`、`peer_conn.rs:1139`、`peer_conn.rs:1185`、`relay_peer_map.rs:409`、`relay_peer_map.rs:665`、Snow `params/patterns.rs:376`。
-
-**标签语义**　标签记录该 ID 已通过新版身份认证并在本端提交。两端各自在提交时设置。XX 发起方验证 Msg2 并发出原有 Msg3，接收方验证 Msg3 后提交。IK 接收方核实 Msg1 并在回复 Msg2 时条件提交，发起方验证 Msg2 后提交。两条路径都不另等回执。标签记录认证结果，首包的版本声明本身不能设置标签。
+**标签语义**　双方各自在完成新版认证并成功提交本地会话时设置标签。直连客户端验证 Msg2、按动作处理密钥并成功发送 Msg3 后提交，服务端验证 Msg3 后提交。relay IK 接收方核实新版 Msg1 后在回复时条件提交，发起方验证新版 Msg2 后提交。首包的版本声明本身不能设置标签。两条路径都不另等回执，标签只记录本端已确认的结果。
 
 **设计**　标签与公钥一起保存在 `PeerSessionStore` 对应的 `(network_name, remote_peer_id)` 条目中。共享节点使用实际获准的外网命名空间。直连、relay 在识别版本、交付 root 和提交结果时都检查同一条记录。已保护的 ID 拒绝旧握手，缺少证明不能清除标记。旧缓存和在途旧握手不能引用新 root。只要受保护的对象仍可用，保护就有效。回收前要使旧对象及未完成操作失效，清除标签后也不能恢复原 root。依据见 `peer_manager.rs:1088`、`peer_manager.rs:1096`、`peer_manager.rs:2082`、`peer_session.rs:105`。
 
-**relay 的改动边界**　复用现有 IK、路由公钥和会话缓存，保持两条握手消息。直连与 relay 共用标签和提交检查，只有当前有效会话才能放行队列中的业务。现有发送及队列放行位置见 `relay_peer_map.rs:656`、`relay_peer_map.rs:675`、`relay_peer_map.rs:685`。
+**relay 的改动边界**　保留 IK 的两条消息和路由公钥核对，不在 relay 中再封装 N。缓存命中可直接复用。新版 IK 须在认证载荷中标明支持共享会话保护，两端都核对标签、授权和绑定，提交成功后才能放行等待中的业务。旧 IK 不得读取或替换已升级的会话。见 `relay_peer_map.rs:337`、`relay_peer_map.rs:389`、`relay_peer_map.rs:490`、`relay_peer_map.rs:633`、`relay_peer_map.rs:648`、`relay_peer_map.rs:686`。
 
 ## 5. 为什么按 peer ID 保护可行
 
@@ -135,44 +153,77 @@ RTT 按 A 与 B 端到端计算，不含底层建连和重试。**1 RTT 衡量 A
 
 **推导**　同一个旧客户端断线后仍是 17，旧服务端还留着 `(N, 17)`，手动重连就可能走 SYNC。这解释了旧协议为什么会反复进入提前下发已有 root 的分支。它与回滚后使用新 ID 的 CREATE 并不冲突。实际触发比例没有统计数据。
 
-### 5.3 旧端版本兼容
+### 5.3 直连字段与旧端兼容
 
-**推荐**　保留尚未升级的 ID 与旧端互通，旧协议只能访问旧会话。首次成功使用新版协议时更换 root 并记录标签。新版双方始终按第 3 节处理，产品不提供改变这一行为的配置项。
+**设计**　保留原 XX 消息类型和字段含义。新版客户端在 Msg1 的 `features` 声明支持方案 A，新版服务端在 Msg2 的 `features` 确认，JOIN 也要确认。两个字段号按 `easytier-proto/proto/peer_rpc.proto:352`、`easytier-proto/proto/peer_rpc.proto:361` 核对，以下仅为拟议扩展。
 
-**源码**　v2.6.4 从 Msg2 读取 `root_key_32`。JOIN 要求本地有匹配会话，CREATE 和 SYNC 缺少 root 都会返回 `missing root_key`。见 `v2.6.4 peer_conn.rs:942`、`v2.6.4 peer_conn.rs:956`、`v2.6.4 peer_session.rs:167`、`v2.6.4 peer_session.rs:178`。主线仍有同一要求（`peer_session.rs:210`）。
-
-**推导**　旧端完整互通、原三步时序、认证后才下发已有 root，三者不可兼得。旧 XX 的 Msg1 没有新证明，Msg2 省略 root 会使旧端无法 SYNC。强制改答 JOIN 也无法让缺少会话的客户端恢复。
-
-**版本识别**　直连与 relay 都把协议版本绑定到认证过的握手记录。v2.6.4 的旧 relay 已经验证 IK Msg1 的静态公钥（`v2.6.4 relay_peer_map.rs:543`、`v2.6.4 relay_peer_map.rs:556`）。若仅凭 IK 认证就打新版标签，同一旧节点随后建立旧 XX 直连会被误拒。未通过新版身份验证的请求不能取得新版 root。
-
-| 双方版本 | 设计行为 | 保证与代价 |
+| 消息 | 新增 protobuf 字段 | 新版双方的规则 |
 | --- | --- | --- |
-| 新 ↔ 新 | 自动验证首包，首次建立新版会话使用全新 root | 标签覆盖同一 ID 的直连与 relay，旧协议无法访问新版 root |
-| 旧客户端 → 新服务端，ID 从未升级 | 沿用旧 CREATE、JOIN、SYNC，CREATE 的候选先私有化 | 旧会话仍有未经认证的 SYNC 泄露窗口 |
-| 新客户端 → 旧服务端，目标 ID 从未升级 | 识别到旧端后使用原有直连 XX 或 relay IK | 客户端单方无法改变旧服务端下发 root 的时序 |
-| 旧请求涉及已有新版标签的 ID | 两条路径都拒绝，保留原状态 | 省略证明不能清除标签 |
+| `PeerConnNoiseMsg1Pb` | `optional bytes client_static_pubkey = 7` | 填写与本次 XX 静态密钥对一致的 32 字节公钥 |
+| `PeerConnNoiseMsg2Pb` | `optional bytes encrypted_root_key = 12` | CREATE 和 SYNC 只填该字段，禁止填写 `root_key_32`。JOIN 两个字段都不填 |
 
-**取舍**　保留互通可以让旧端在同一实例内重连，也保留了旧会话的风险。要彻底消除所有未认证下发，必须拒绝不满足条件的旧 XX 请求，旧端的 CREATE 和 SYNC 会受影响。停止兼容旧版本属于产品发布决策。
+**源码与推导**　不得将 80 字节密文放进原 `root_key_32`。v2.6.4 仅接受 32 字节，CREATE 和 SYNC 缺少有效 root 时返回 `missing root_key`，JOIN 则要求本地已有匹配会话（`v2.6.4 peer_conn.rs:945`、`v2.6.4 peer_session.rs:167`、`v2.6.4 peer_session.rs:178`）。旧端先用 XX 读取整条消息，再用 Prost 解码 protobuf。Prost 跳过未知字段，因此可以保留同一首包格式（`v2.6.4 peer_conn.rs:1015`、`v2.6.4 peer_conn.rs:1053`、`v2.6.4 Cargo.lock:6820`、`prost-derive 0.13.5` 的 `src/lib.rs:194`）。
 
-**待验证**　兼容表描述目标。旧直连只认识 XX。首次拨号尚不知对端版本时，新增证明和直连 IK 的首包封装必须兼顾旧端解析，不能假定旧 XX 能直接读取 IK，也不能把超时当成版本证据。需要用 v2.6.4 验证首包互通。现有消息边界见 `peer_conn.rs:820`、`easytier-proto/proto/peer_rpc.proto:352`、`easytier-proto/proto/peer_rpc.proto:375`、`src/packet/mod.rs:108`。
+| 直连双方 | 拟议行为 | 兼容边界 |
+| --- | --- | --- |
+| 新客户端 → 新服务端 | 自动走 XX，按第 3 节用 N 加密 CREATE 或 SYNC 的 root | 首次升级换 root，认证提交后设置标签 |
+| 新客户端 → 旧服务端，目标 ID 未升级 | 旧端忽略新增字段，按原 XX 返回 Msg2。新客户端按旧字段处理 | 本次仅建立或复用旧会话，不能记为已升级 |
+| 旧客户端 → 新服务端，来源 ID 未升级 | 服务端沿用旧 XX，CREATE 或 SYNC 使用原 `root_key_32`，CREATE 候选在认证后发布 | 旧会话仍存在未经认证的 SYNC 风险 |
+| 旧客户端 → 旧服务端 | 沿用原协议 | 安全属性不变 |
+| 任一方向遇到已有新版标签的 ID 和旧协议 | 直连与 relay 都拒绝旧协议访问，保留原会话 | 不能清除标签、回写旧结果或交付新版 root |
 
-## 6. 工作范围与验证
+**推荐**　保留未升级 ID 的旧端互通。旧端完整互通、原三步时序、认证后才下发已有 root，三者不可兼得。要彻底消除未经认证的交付，必须拒绝不满足条件的旧请求。强制回复 JOIN 无法让丢失会话的旧客户端恢复。
 
-**必须做**　把版本和身份信息绑定到原有握手，自动处理首包 HMAC 和直连 IK。将准入检查移到 Msg2 下发前，私有化 CREATE 候选，给直连和 relay 增加统一的协议标签、重复请求处理、条件提交和旧结果隔离。保持原有消息轮次。日志和错误信息不得包含 root、私钥或完整证明。涉及的现有接口见 `easytier-proto/proto/peer_rpc.proto:361`、`src/packet/mod.rs:108`、`peer_conn.rs:693`、`peer_session.rs:116`、`peer_manager.rs:382`、`relay_peer_map.rs:648`。
+### 5.4 防降级与首次接触的边界
+
+**源码与推导**　XX 在 protobuf 解码前就把原始载荷纳入握手哈希，包括旧端忽略的字段。途中修改能力声明或公钥会影响后续认证。原始字节参与校验不代表 Msg1 已通过身份认证。见 `peer_conn.rs:708`、`peer_conn.rs:1049`、Snow `symmetricstate.rs:113`、`symmetricstate.rs:128` 和 [Noise §14](https://noiseprotocol.org/noise.html#security-considerations)。
+
+**设计**　仅当对端没有声明新版、消息符合旧格式且对应 ID 未升级时，才按第 5.3 节处理旧消息。对端声明新版却缺少必需字段，或出现字段冲突、长度不符、解密或认证失败时，立即终止。不得因错误或超时自动重试旧协议。双方在发送密钥、接受响应和提交时都要检查已有标签，包括没有 `peer_id_hint`、直到收到 Msg2 才知道目标 ID 的情况（`peer_conn.rs:873`）。
+
+**首次接触**　没有可信绑定或独立版本依据时，客户端无法仅凭旧格式响应确认对方确实是旧端。服务端也不能仅凭无声明的首包认定对方身份。握手哈希能保护本次交互的一致性，无法消除首次信任的限制。旧 relay 也会认证 IK 首包，只有确认新版语义并完成认证提交后才能打标签，避免误拒同一旧节点随后的 XX 直连（`v2.6.4 relay_peer_map.rs:543`、`v2.6.4 relay_peer_map.rs:556`）。
+
+## 6. 方案取舍、工作范围与验证
+
+### 6.1 为什么选方案 A
+
+**设计判断与估算**　比较的是首次直连时服务端如何保护 credential peer 的 root。三种方案都以客户端在 1 RTT 收到 root 为目标，均未实现或实测。
+
+| 对比项 | A. XX 单独加密 root | B. 完整 IX 兼容封装 | C. 独立签名 |
+| --- | --- | --- | --- |
+| 保留原有 XX | 是 | 新端切换到 IX | 是 |
+| 修改 credential 授权结构 | 不需要 | 不需要 | 通常需要增加验签公钥 |
+| Msg1 即完成持钥认证 | 否 | 否 | 是，需可信验签公钥且签名绑定本次首包 |
+| 并行维护两套交互式握手状态 | 不需要 | 需要，同时准备 XX 和 IX 首包 | 不需要 |
+| 旧版兼容 | 简单，扩展 protobuf | 较复杂，需封装 IX 首包和区分回复 | 简单，扩展 protobuf |
+| 生产代码粗估，不含测试 | 300～600 行 | 500～1000 行 | 500～1000 行 |
+
+**推荐 A**　目标是用小补丁限制 root 的接收者。A 保留现有 XX、credential、OSPF 授权分发和 RTT，改动集中在密钥交付和共享会话提交时机。B 需要在兼容旧端的同时处理两种握手。若必须在发出密文前验证持钥，应评估 C 及其验签公钥分发成本。现有模式和凭据结构见 Snow `params/patterns.rs:351`、`params/patterns.rs:381`、`credential_manager.rs:376`、`easytier-proto/proto/peer_rpc.proto:8`。
+
+### 6.2 实现范围
+
+**估算**　方案 A 预计涉及 5～7 个文件，约 300～600 行生产代码，不含测试。以下为预期改动位置，尚未实现验证。
+
+| 文件 | 主要改动 |
+| --- | --- |
+| `easytier-proto/proto/peer_rpc.proto:352` | 扩展直连字段，标明新版 relay 的共享会话语义 |
+| `peer_conn.rs:693` | 处理能力声明、一次性 N 加解密和 Msg3 公钥核对。日志及错误不得包含 root、私钥或完整证明 |
+| `peer_session.rs:116` | 只读检查原绑定，私有化候选，原子提交会话和标签，隔离迟到结果 |
+| `peer_manager.rs:382` | 将接收公钥的授权检查与认证后的连接登记分开 |
+| `relay_peer_map.rs:648` | 保留 IK，统一检查绑定、标签、提交和缓存复用条件 |
 
 **可以单独设计**　完整的 owner、state ID 和 session ID 仲裁，JOIN 双向持钥证明，relay 恢复流程重写，OSPF 路由准入重构，AEAD 与 nonce 生命周期重构，以及完整半开连接状态机。第 4 节中避免重复和迟到提交、限制候选寿命的检查仍然必需。
 
-**估算**　复用现有授权分发和 Snow，不引入证书体系，也不包含上述独立项目，预计涉及 5～8 个源码文件、数百至约 1000 行生产代码，不含测试。没有实现或测量支撑精确下限。此前另一方案在 `git diff --shortstat 6022db72 22e534c6` 中为 28 个文件、增加 7195 行、删除 1397 行，包含测试和其他目标，不能直接比较。
+**剩余风险**　`generation` 仍只用于选择分支。不同 CREATE 都可能从 1 开始，双方各自提交不同 root 时，本地修订号检查无法保证两端一致（`peer_session.rs:136`、`peer_session.rs:205`）。丢失发送计数或接收窗口后，身份认证也不能证明继续使用原 root 的 nonce 安全。无法确认安全复用时，停止复用并重新认证换密钥，不能只重置计数（`src/tunnel/secure_datagram.rs:314`、`src/tunnel/secure_datagram.rs:344`）。
 
-**剩余风险**　`generation` 仍只用于选择分支。不同 CREATE 都可能从 1 开始，双方各自提交不同 root 时，本地修订号检查无法保证两端一致（`peer_session.rs:136`、`peer_session.rs:205`）。丢失发送计数或接收窗口后，身份认证也不能证明继续使用原 root 的 nonce 安全。无法确认安全复用时，停止复用并重新认证换密钥，不能只重置计数（`src/tunnel/secure_datagram.rs:314`、`src/tunnel/secure_datagram.rs:344`）。实现仍需解决弱口令的首包证明风险、旧凭据首次接触时的可信目标公钥来源和未知版本的首包兼容问题。
-
-### 建议验收场景（尚未执行）
+### 6.3 建议验收场景（尚未执行）
 
 | 需要验证的判断 | 通过条件 |
 | --- | --- |
-| 身份和授权决定可否下发 | 未通过认证、授权已撤销、网络不符、其他有效凭据与原绑定不符时，均不交付受保护 root，原会话不变 |
-| 自动保护与消息轮次 | 不增加配置。admin 的 XX 共三条消息，已知可信目标公钥的 credential peer 使用两条消息的 IK。两者均在 Msg2 收到 CREATE 或 SYNC 的 root，JOIN 无 root |
-| 首次接触缺少可信目标公钥 | 仅持有旧 credential 和地址时，不把自报公钥当成持钥证明。通过可信渠道补齐目标公钥后，首次连接自动使用 IK |
+| 跨 admin 首次连接 | A 签发 credential，B 同步授权。C 无预置 B 公钥，首次直接连接 B 成功。授权缺失、过期、撤销或网络不符时拒绝交付 |
+| 自动保护与消息轮次 | 无需配置。直连 XX 共三条消息，CREATE 和 SYNC 在 Msg2 只带 80 字节加密字段，JOIN 两个密钥字段都不带。relay IK 仍为两条消息 |
+| 接收公钥与原绑定一致 | D 的合法公钥不能取得已绑定给 C 的 root。缺失历史绑定也不能补填后 SYNC。Msg3 与 Msg1 公钥不同时丢弃候选 |
+| 密文只在本次上下文中有效 | 用错误私钥解密、更改任一绑定字段或损坏 AEAD 标签均失败，不安装 root，不回退旧协议 |
+| 新旧双向互通 | 分别与 v2.6.4 互为客户端、服务端，核对第 5.3 节每种字段组合和标签状态 |
 | 共享会话不会被旧结果覆盖 | 中止握手、重复首包、并发直连与 relay 或迟到响应均不发布过期候选，不重置已有会话 |
 | 升级不影响独立 ID | 两台设备共用 credential，只升级其中一台。该 ID 换 root 并拒绝旧协议，另一台仍用旧协议互通 |
 | 旧 relay 不误打标签 | v2.6.4 先建立 relay，再以同一 ID 走无 hint 的旧 XX 直连。旧 IK 不产生新版标签，旧会话可继续 SYNC |
