@@ -10,6 +10,9 @@ pub mod darwin;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "linux")]
+pub mod resolv_conf;
+
 mod state;
 
 pub(crate) use state::{SystemDnsSlot, SystemDnsState};
