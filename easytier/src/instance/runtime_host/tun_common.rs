@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(not(mobile))]
 use crate::instance::shared_virtual_nic::ArcSharedVirtualNicRegistry;
+#[cfg(feature = "magic-dns")]
+use crate::{common::error::Error, instance::virtual_nic::NicBackend};
 use crate::{common::global_ctx::ArcGlobalCtx, instance::virtual_nic::NicCtx};
 
 enum NicCtxContainer {
@@ -30,6 +32,41 @@ impl NicCtxContainer {
 
     fn packet_drain(tasks: JoinSet<()>) -> Self {
         Self::PacketDrain(tasks)
+    }
+}
+
+// Desktop DnsServer binds real sockets, so each DNS address must be local to the
+// TUN. Mobile DnsServer hijacks packets with smoltcp, so the address only needs
+// to be routed into the TUN; assigning it would make the OS answer locally.
+#[cfg(all(feature = "magic-dns", not(mobile)))]
+async fn add_dns_ip(nic: &NicBackend, ip: IpAddr) -> Result<(), Error> {
+    match ip {
+        IpAddr::V4(ip) => nic.add_ip(ip, 32).await,
+        IpAddr::V6(ip) => nic.add_ipv6(ip, 128).await,
+    }
+}
+
+#[cfg(all(feature = "magic-dns", not(mobile)))]
+async fn remove_dns_ip(nic: &NicBackend, ip: IpAddr) -> Result<(), Error> {
+    match ip {
+        IpAddr::V4(ip) => nic.remove_ip(Some(cidr::Ipv4Inet::new_host(ip))).await,
+        IpAddr::V6(ip) => nic.remove_ipv6(Some(cidr::Ipv6Inet::new_host(ip))).await,
+    }
+}
+
+#[cfg(all(feature = "magic-dns", mobile))]
+async fn add_dns_ip(nic: &NicBackend, ip: IpAddr) -> Result<(), Error> {
+    match ip {
+        IpAddr::V4(ip) => nic.add_route(ip, 32).await,
+        IpAddr::V6(ip) => nic.add_ipv6_route(ip, 128).await,
+    }
+}
+
+#[cfg(all(feature = "magic-dns", mobile))]
+async fn remove_dns_ip(nic: &NicBackend, ip: IpAddr) -> Result<(), Error> {
+    match ip {
+        IpAddr::V4(ip) => nic.remove_route(ip, 32).await,
+        IpAddr::V6(ip) => nic.remove_ipv6_route(ip, 128).await,
     }
 }
 
@@ -74,12 +111,12 @@ impl TunNicState {
         let nic = self.nic_ctx.lock().await;
         if let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() {
             for ip in added {
-                if let Err(error) = nic_ctx.apply_dns_ip(ip).await {
+                if let Err(error) = add_dns_ip(nic_ctx.backend(), ip).await {
                     tracing::error!(?ip, ?error, "failed to add DNS address to TUN device");
                 }
             }
             for ip in removed {
-                if let Err(error) = nic_ctx.remove_dns_ip(ip).await {
+                if let Err(error) = remove_dns_ip(nic_ctx.backend(), ip).await {
                     tracing::error!(?ip, ?error, "failed to remove DNS address from TUN device");
                 }
             }
@@ -148,7 +185,7 @@ impl TunNicState {
         {
             let dns_ips = self.dns_ips.lock().await;
             for &ip in dns_ips.iter() {
-                if let Err(error) = nic.apply_dns_ip(ip).await {
+                if let Err(error) = add_dns_ip(nic.backend(), ip).await {
                     tracing::error!(?ip, ?error, "failed to reapply DNS address to TUN device");
                 }
             }

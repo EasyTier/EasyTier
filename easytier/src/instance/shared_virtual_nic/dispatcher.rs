@@ -190,25 +190,11 @@ impl SharedVirtualNicMemberSources {
             .ipv4_routes
             .iter()
             .filter_map(ipv4_route_to_inet)
-            .chain(
-                claims
-                    .dns_ipv4_routes
-                    .iter()
-                    .copied()
-                    .map(Ipv4Inet::new_host),
-            )
             .collect::<BTreeSet<_>>();
         let ipv6_routes = claims
             .ipv6_routes
             .iter()
             .filter_map(ipv6_route_to_inet)
-            .chain(
-                claims
-                    .dns_ipv6_routes
-                    .iter()
-                    .copied()
-                    .map(Ipv6Inet::new_host),
-            )
             .collect::<BTreeSet<_>>();
 
         Self {
@@ -1851,7 +1837,6 @@ mod tests {
                 })
                 .collect(),
             mtu: None,
-            ..Default::default()
         }
     }
 

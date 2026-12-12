@@ -447,8 +447,6 @@ fn dispatcher_claims_for_ifcfg_transition(
         ipv6_addresses: merged_items(&old_claims.ipv6_addresses, &next_claims.ipv6_addresses),
         ipv4_routes: merged_items(&old_claims.ipv4_routes, &next_claims.ipv4_routes),
         ipv6_routes: merged_items(&old_claims.ipv6_routes, &next_claims.ipv6_routes),
-        dns_ipv4_routes: merged_items(&old_claims.dns_ipv4_routes, &next_claims.dns_ipv4_routes),
-        dns_ipv6_routes: merged_items(&old_claims.dns_ipv6_routes, &next_claims.dns_ipv6_routes),
         mtu: None,
     }
 }
@@ -767,32 +765,6 @@ impl SharedVirtualNicMember {
             claims
                 .ipv6_routes
                 .retain(|route| route.address != address || route.prefix != cidr);
-        })
-        .await
-    }
-
-    #[cfg(mobile)]
-    pub async fn add_dns_route(&self, ip: std::net::IpAddr) -> Result<(), Error> {
-        self.update_claims(move |claims| match ip {
-            std::net::IpAddr::V4(v4) => {
-                claims.dns_ipv4_routes.insert(v4);
-            }
-            std::net::IpAddr::V6(v6) => {
-                claims.dns_ipv6_routes.insert(v6);
-            }
-        })
-        .await
-    }
-
-    #[cfg(mobile)]
-    pub async fn remove_dns_route(&self, ip: std::net::IpAddr) -> Result<(), Error> {
-        self.update_claims(move |claims| match ip {
-            std::net::IpAddr::V4(v4) => {
-                claims.dns_ipv4_routes.remove(&v4);
-            }
-            std::net::IpAddr::V6(v6) => {
-                claims.dns_ipv6_routes.remove(&v6);
-            }
         })
         .await
     }

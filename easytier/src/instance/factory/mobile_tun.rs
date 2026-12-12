@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, net::IpAddr};
 use super::{NativeInstanceManager, NativeInstanceRuntimeHost};
 #[cfg(any(mobile, test))]
 use crate::instance::shared_virtual_nic::{
-    SharedIfConfig, SharedIfConfigClaims, SharedIfConfigConflict,
+    SharedIfConfig, SharedIfConfigClaims, SharedIfConfigConflict, SharedIpv4Route, SharedIpv6Route,
 };
 #[cfg(mobile)]
 use easytier_core::instance::CoreInstanceState;
@@ -45,12 +45,37 @@ struct MobileTunMember {
     dns: MobileDnsClaims,
 }
 
+// The elected DNS server routes every DNS address into its own member at
+// runtime, so those host routes say nothing about the member's configuration.
 #[cfg(any(mobile, test))]
-fn comparable_claims(mut claims: SharedIfConfigClaims) -> SharedIfConfigClaims {
+fn comparable_claims(
+    mut claims: SharedIfConfigClaims,
+    dns_ips: &BTreeSet<IpAddr>,
+) -> SharedIfConfigClaims {
     claims.mtu = None;
-    claims.dns_ipv4_routes.clear();
-    claims.dns_ipv6_routes.clear();
     claims
+        .ipv4_routes
+        .retain(|route| route.prefix != 32 || !dns_ips.contains(&route.address.into()));
+    claims
+        .ipv6_routes
+        .retain(|route| route.prefix != 128 || !dns_ips.contains(&route.address.into()));
+    claims
+}
+
+#[cfg(any(mobile, test))]
+fn add_dns_route(claims: &mut SharedIfConfigClaims, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(ip) => {
+            claims
+                .ipv4_routes
+                .insert(SharedIpv4Route::new(ip, 32, None));
+        }
+        IpAddr::V6(ip) => {
+            claims
+                .ipv6_routes
+                .insert(SharedIpv6Route::new(ip, 128, None));
+        }
+    }
 }
 
 #[cfg(any(mobile, test))]
@@ -58,25 +83,32 @@ fn select_members(
     mut members: Vec<MobileTunMember>,
     mut rejected: Vec<MobileTunMemberError>,
 ) -> (Vec<MobileTunMember>, Vec<MobileTunMemberError>) {
+    let dns_ips: BTreeSet<IpAddr> = members
+        .iter()
+        .flat_map(|member| member.dns.route_ips.iter().copied())
+        .collect();
     // Keep unchanged attached members ahead of new or reconfigured members.
     members.sort_by_key(|member| {
         !member.current_claims.as_ref().is_some_and(|current| {
-            comparable_claims(current.clone()) == comparable_claims(member.claims.clone())
+            comparable_claims(current.clone(), &dns_ips)
+                == comparable_claims(member.claims.clone(), &dns_ips)
         })
     });
     let mut ifcfg = SharedIfConfig::default();
     let mut accepted = Vec::new();
+    let mut routed_dns_ips = BTreeSet::new();
     for member in members {
         let mut claims = member.claims.clone();
-        for &ip in &member.dns.route_ips {
-            match ip {
-                IpAddr::V4(v4) => {
-                    claims.dns_ipv4_routes.insert(v4);
-                }
-                IpAddr::V6(v6) => {
-                    claims.dns_ipv6_routes.insert(v6);
-                }
-            }
+        // Members share DNS addresses; only the first member to claim one
+        // must keep it disjoint from everyone else's destinations.
+        let new_dns_ips: Vec<IpAddr> = member
+            .dns
+            .route_ips
+            .difference(&routed_dns_ips)
+            .copied()
+            .collect();
+        for &ip in &new_dns_ips {
+            add_dns_route(&mut claims, ip);
         }
         if let Err(error) = ifcfg.ensure_disjoint(member.instance_id, &claims) {
             rejected.push(MobileTunMemberError {
@@ -86,6 +118,7 @@ fn select_members(
             continue;
         }
         ifcfg.apply_member_claims(member.instance_id, claims);
+        routed_dns_ips.extend(new_dns_ips);
         accepted.push(member);
     }
     (accepted, rejected)
@@ -324,7 +357,6 @@ async fn attach_member(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instance::shared_virtual_nic::{SharedIpv4Route, SharedIpv6Route};
 
     fn dns_claims(ips: &[&str], domain: &str) -> MobileDnsClaims {
         let parsed: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
@@ -358,6 +390,22 @@ mod tests {
         assert_eq!(config.instance_ids, vec![uuid::Uuid::from_u128(2)]);
         assert_eq!(config.addresses, vec!["10.126.126.2/24"]);
         assert_eq!(config.routes, vec!["10.126.126.0/24"]);
+        assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn runtime_dns_routes_do_not_displace_attached_member() {
+        let mut elected = member(2, "10.126.126.2/24");
+        elected.dns = dns_claims(&["100.100.100.101", "fd00::53"], "et.net");
+        let mut current = elected.claims.clone();
+        for &ip in &elected.dns.route_ips {
+            add_dns_route(&mut current, ip);
+        }
+        elected.current_claims = Some(current);
+        let (members, rejected) =
+            select_members(vec![member(1, "10.126.126.1/24"), elected], Vec::new());
+        let config = config_for_members(&members, rejected);
+        assert_eq!(config.instance_ids, vec![uuid::Uuid::from_u128(2)]);
         assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(1));
     }
 
