@@ -160,6 +160,14 @@ enum SubCommand {
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
+    #[command(
+        about = "update easytier to the latest release",
+        visible_alias = "upgrade",
+        short_flag = 'u'
+    )]
+    Update(UpdateArgs),
+    #[command(about = "manage the automatic update crontab entry")]
+    Crontab(CrontabArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
 }
@@ -568,6 +576,76 @@ enum CredentialSubCommand {
     /// Run on a node storing the credentials. Relayed users are not included;
     /// an empty peer list does not mean the credential is unused elsewhere.
     Peers,
+}
+
+#[derive(Args, Debug)]
+struct UpdateArgs {
+    #[arg(
+        long,
+        default_value = "false",
+        help = "only check whether a newer release is available"
+    )]
+    check: bool,
+
+    #[arg(
+        long,
+        default_value = "false",
+        help = "reinstall even when the current version is already the latest"
+    )]
+    force: bool,
+
+    #[arg(
+        long,
+        help = "override the release target, e.g. linux-x86_64 or windows-x86_64"
+    )]
+    target: Option<String>,
+
+    #[arg(
+        long,
+        default_value = "false",
+        help = "also install a crontab entry that runs this update periodically"
+    )]
+    crontab: bool,
+
+    #[arg(
+        long,
+        default_value = "0 4 * * *",
+        help = "cron schedule used together with --crontab"
+    )]
+    schedule: String,
+
+    #[arg(
+        short = 'y',
+        long,
+        default_value = "false",
+        help = "do not ask for confirmation (used by scheduled updates)"
+    )]
+    yes: bool,
+}
+
+#[derive(Args, Debug)]
+struct CrontabArgs {
+    #[command(subcommand)]
+    sub_command: CrontabSubCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CrontabSubCommand {
+    #[command(about = "install or replace the automatic update crontab entry")]
+    Install {
+        #[arg(
+            long,
+            default_value = "0 4 * * *",
+            help = "cron schedule for the automatic update"
+        )]
+        schedule: String,
+        #[arg(long, help = "path to easytier-cli used by the cron job")]
+        cli_path: Option<PathBuf>,
+    },
+    #[command(about = "remove the automatic update crontab entry")]
+    Remove,
+    #[command(about = "show the automatic update crontab entry")]
+    Status,
 }
 
 #[derive(Args, Debug)]
@@ -4313,6 +4391,40 @@ async fn main() -> Result<(), Error> {
             CredentialSubCommand::Peers => {
                 handler.handle_credential_peers().await?;
             }
+        },
+        SubCommand::Update(update_args) => {
+            let _ = update_args.yes;
+            easytier::update::run_update(&easytier::update::UpdateOptions {
+                check: update_args.check,
+                force: update_args.force,
+                target: update_args.target.clone(),
+            })?;
+            if update_args.crontab {
+                let cli_path = std::env::current_exe()
+                    .context("failed to locate easytier-cli for the crontab entry")?;
+                let entry = easytier::update::install_crontab(&update_args.schedule, &cli_path)?;
+                println!("Installed crontab entry: {entry}");
+            }
+        }
+        SubCommand::Crontab(crontab_args) => match crontab_args.sub_command {
+            CrontabSubCommand::Install { schedule, cli_path } => {
+                let cli_path = cli_path
+                    .or_else(|| std::env::current_exe().ok())
+                    .context("failed to locate easytier-cli for the crontab entry")?;
+                let entry = easytier::update::install_crontab(&schedule, &cli_path)?;
+                println!("Installed crontab entry: {entry}");
+            }
+            CrontabSubCommand::Remove => {
+                if easytier::update::remove_crontab()? {
+                    println!("Removed the automatic update crontab entry.");
+                } else {
+                    println!("No automatic update crontab entry is installed.");
+                }
+            }
+            CrontabSubCommand::Status => match easytier::update::crontab_entry()? {
+                Some(entry) => println!("{entry}"),
+                None => println!("No automatic update crontab entry is installed."),
+            },
         },
         SubCommand::GenAutocomplete { shell } => {
             let mut cmd = Cli::command();
