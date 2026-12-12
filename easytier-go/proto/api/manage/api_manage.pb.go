@@ -204,15 +204,16 @@ type NetworkConfig struct {
 	ManagedCredentials      []*ManagedCredentialConfig `protobuf:"bytes,71,rep,name=managed_credentials,json=managedCredentials,proto3" json:"managed_credentials,omitempty"`
 	PreferPeerRelay         *bool                      `protobuf:"varint,72,opt,name=prefer_peer_relay,json=preferPeerRelay,proto3,oneof" json:"prefer_peer_relay,omitempty"`
 	// Bootstrap subnet used when DHCP has not learned a subnet from peers.
-	DhcpIpv4Cidr     *string                   `protobuf:"bytes,74,opt,name=dhcp_ipv4_cidr,json=dhcpIpv4Cidr,proto3,oneof" json:"dhcp_ipv4_cidr,omitempty"`
-	Dhcpv6           *bool                     `protobuf:"varint,75,opt,name=dhcpv6,proto3,oneof" json:"dhcpv6,omitempty"`
-	DhcpIpv6Cidr     *string                   `protobuf:"bytes,76,opt,name=dhcp_ipv6_cidr,json=dhcpIpv6Cidr,proto3,oneof" json:"dhcp_ipv6_cidr,omitempty"`
-	Dns              *core_config.DnsConfigRaw `protobuf:"bytes,77,opt,name=dns,proto3" json:"dns,omitempty"`
-	EnableUdpFec     *bool                     `protobuf:"varint,78,opt,name=enable_udp_fec,json=enableUdpFec,proto3,oneof" json:"enable_udp_fec,omitempty"`
-	EnableUdpFecKcp  *bool                     `protobuf:"varint,79,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3,oneof" json:"enable_udp_fec_kcp,omitempty"`
-	EnableUdpFecQuic *bool                     `protobuf:"varint,80,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3,oneof" json:"enable_udp_fec_quic,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	DhcpIpv4Cidr               *string                   `protobuf:"bytes,74,opt,name=dhcp_ipv4_cidr,json=dhcpIpv4Cidr,proto3,oneof" json:"dhcp_ipv4_cidr,omitempty"`
+	Dhcpv6                     *bool                     `protobuf:"varint,75,opt,name=dhcpv6,proto3,oneof" json:"dhcpv6,omitempty"`
+	DhcpIpv6Cidr               *string                   `protobuf:"bytes,76,opt,name=dhcp_ipv6_cidr,json=dhcpIpv6Cidr,proto3,oneof" json:"dhcp_ipv6_cidr,omitempty"`
+	Dns                        *core_config.DnsConfigRaw `protobuf:"bytes,77,opt,name=dns,proto3" json:"dns,omitempty"`
+	EnableUdpFec               *bool                     `protobuf:"varint,78,opt,name=enable_udp_fec,json=enableUdpFec,proto3,oneof" json:"enable_udp_fec,omitempty"`
+	EnableUdpFecKcp            *bool                     `protobuf:"varint,79,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3,oneof" json:"enable_udp_fec_kcp,omitempty"`
+	EnableUdpFecQuic           *bool                     `protobuf:"varint,80,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3,oneof" json:"enable_udp_fec_quic,omitempty"`
+	DisableFaketcpHolePunching *bool                     `protobuf:"varint,81,opt,name=disable_faketcp_hole_punching,json=disableFaketcpHolePunching,proto3,oneof" json:"disable_faketcp_hole_punching,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *NetworkConfig) Reset() {
@@ -786,6 +787,13 @@ func (x *NetworkConfig) GetEnableUdpFecKcp() bool {
 func (x *NetworkConfig) GetEnableUdpFecQuic() bool {
 	if x != nil && x.EnableUdpFecQuic != nil {
 		return *x.EnableUdpFecQuic
+	}
+	return false
+}
+
+func (x *NetworkConfig) GetDisableFaketcpHolePunching() bool {
+	if x != nil && x.DisableFaketcpHolePunching != nil {
+		return *x.DisableFaketcpHolePunching
 	}
 	return false
 }
@@ -2254,7 +2262,7 @@ var File_api_manage_proto protoreflect.FileDescriptor
 const file_api_manage_proto_rawDesc = "" +
 	"\n" +
 	"\x10api_manage.proto\x12\n" +
-	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\xe0'\n" +
+	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\xca(\n" +
 	"\rNetworkConfig\x12$\n" +
 	"\vinstance_id\x18\x01 \x01(\tH\x00R\n" +
 	"instanceId\x88\x01\x01\x12\x17\n" +
@@ -2344,7 +2352,8 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x03dns\x18M \x01(\v2\x19.core_config.DnsConfigRawR\x03dns\x12)\n" +
 	"\x0eenable_udp_fec\x18N \x01(\bH>R\fenableUdpFec\x88\x01\x01\x120\n" +
 	"\x12enable_udp_fec_kcp\x18O \x01(\bH?R\x0fenableUdpFecKcp\x88\x01\x01\x122\n" +
-	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01B\x0e\n" +
+	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01\x12F\n" +
+	"\x1ddisable_faketcp_hole_punching\x18Q \x01(\bHAR\x1adisableFaketcpHolePunching\x88\x01\x01B\x0e\n" +
 	"\f_instance_idB\a\n" +
 	"\x05_dhcpB\x0f\n" +
 	"\r_virtual_ipv4B\x11\n" +
@@ -2409,7 +2418,8 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x0f_dhcp_ipv6_cidrB\x11\n" +
 	"\x0f_enable_udp_fecB\x15\n" +
 	"\x13_enable_udp_fec_kcpB\x16\n" +
-	"\x14_enable_udp_fec_quic\"\xa3\x02\n" +
+	"\x14_enable_udp_fec_quicB \n" +
+	"\x1e_disable_faketcp_hole_punching\"\xa3\x02\n" +
 	"\x17ManagedCredentialConfig\x12#\n" +
 	"\rcredential_id\x18\x01 \x01(\tR\fcredentialId\x12+\n" +
 	"\x11credential_secret\x18\x02 \x01(\tR\x10credentialSecret\x12\x16\n" +

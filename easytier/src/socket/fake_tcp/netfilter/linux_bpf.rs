@@ -6,7 +6,7 @@ use std::io;
 use std::mem;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
@@ -37,6 +37,14 @@ const BPF_JEQ: u16 = 0x10;
 const BPF_JSET: u16 = 0x40;
 
 const BPF_K: u16 = 0x00;
+const BPF_X: u16 = 0x08;
+
+const BPF_ALU: u16 = 0x04;
+const BPF_MISC: u16 = 0x07;
+const BPF_LEN: u16 = 0x80;
+const BPF_AND: u16 = 0x50;
+const BPF_RSH: u16 = 0x70;
+const BPF_TAX: u16 = 0x00;
 
 const SOL_PACKET: i32 = 263;
 const PACKET_STATISTICS: i32 = 6;
@@ -313,6 +321,65 @@ fn build_tcp_filter(
     b.finish()
 }
 
+fn attach_filter(fd: i32, filter: &[libc::sock_filter]) -> io::Result<()> {
+    let mut prog = libc::sock_fprog {
+        len: filter
+            .len()
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bpf program too long"))?,
+        filter: filter.as_ptr() as *mut libc::sock_filter,
+    };
+    let opt_ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            &mut prog as *mut _ as *mut libc::c_void,
+            mem::size_of::<libc::sock_fprog>() as u32,
+        )
+    };
+    if opt_ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Keeps pure ACKs away from the kernel side of an established FakeTCP connection.
+///
+/// The peer kernel ACKs our fake data. Those ACKs cover bytes our kernel never
+/// sent, so it answers with an ACK of its own, and the two kernels can keep
+/// bouncing ACKs. The fake stack captures packets before the kernel does, so it
+/// still sees every ACK. Handshake, close, reset and data segments still pass.
+///
+/// The ACK for our own FIN would be dropped as well, so the socket closes with
+/// a RST instead and leaves nothing waiting for an ACK.
+pub fn drop_kernel_pure_acks(stream: &impl AsFd) -> io::Result<()> {
+    const TCP_FIN_SYN_RST: u32 = 0x07;
+    const TCP_ACK: u32 = 0x10;
+    // A TCP socket filter sees the segment from the TCP header on, and `len`
+    // covers the header and the payload.
+    let filter = [
+        stmt(BPF_LD | BPF_B | BPF_ABS, 13),    // 0: A = flags
+        jset(TCP_FIN_SYN_RST, 8, 0),           // 1: -> 10 pass
+        jset(TCP_ACK, 0, 7),                   // 2: no ACK -> 10 pass
+        stmt(BPF_LD | BPF_B | BPF_ABS, 12),    // 3: A = data offset in the high nibble
+        stmt(BPF_ALU | BPF_AND | BPF_K, 0xf0), // 4
+        stmt(BPF_ALU | BPF_RSH | BPF_K, 2),    // 5: A = header length
+        stmt(BPF_MISC | BPF_TAX, 0),           // 6: X = header length
+        stmt(BPF_LD | BPF_W | BPF_LEN, 0),     // 7: A = segment length
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_X,
+            jt: 0, // 8: no payload -> 9 drop
+            jf: 1, //    payload -> 10 pass
+            k: 0,
+        },
+        stmt(BPF_RET | BPF_K, 0),        // 9: drop
+        stmt(BPF_RET | BPF_K, u32::MAX), // 10: pass
+    ];
+    attach_filter(stream.as_fd().as_raw_fd(), &filter)?;
+    socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO))
+}
+
 fn ether_type_for_ip(packet: &[u8]) -> io::Result<u16> {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => Ok(ETHERTYPE_IPV4),
@@ -431,25 +498,7 @@ impl LinuxBpfTun {
         let actual_rcvbuf = set_socket_rcvbuf(fd.as_ref().as_raw_fd(), DEFAULT_RCVBUF_BYTES)?;
 
         let filter = build_tcp_filter(src_addr, dst_addr)?;
-        let mut prog = libc::sock_fprog {
-            len: filter
-                .len()
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bpf program too long"))?,
-            filter: filter.as_ptr() as *mut libc::sock_filter,
-        };
-        let opt_ret = unsafe {
-            libc::setsockopt(
-                fd.as_ref().as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ATTACH_FILTER,
-                &mut prog as *mut _ as *mut libc::c_void,
-                mem::size_of::<libc::sock_fprog>() as u32,
-            )
-        };
-        if opt_ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        attach_filter(fd.as_ref().as_raw_fd(), &filter)?;
 
         let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
         addr.sll_family = libc::AF_PACKET as u16;
@@ -694,7 +743,61 @@ mod tests {
     use serial_test::serial;
     use std::env;
     use std::process::Command;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn kernel_socket_drops_pure_acks_but_keeps_data_and_fin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (peer, accepted) = tokio::join!(connect, listener.accept());
+        let (mut peer, (mut decoy, _)) = (peer.unwrap(), accepted.unwrap());
+        match drop_kernel_pure_acks(&decoy) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("skipped: attaching a TCP socket filter needs CAP_NET_ADMIN here");
+                return;
+            }
+            result => result.unwrap(),
+        }
+        // Bytes the decoy sent that its kernel has not seen acknowledged.
+        let unacked = |stream: &tokio::net::TcpStream| {
+            let mut bytes: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) },
+                0
+            );
+            bytes
+        };
+
+        decoy.write_all(b"x").await.unwrap();
+        peer.read_exact(&mut [0; 1]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            unacked(&decoy),
+            1,
+            "the peer's pure ACK must not reach the kernel"
+        );
+
+        peer.write_all(b"y").await.unwrap();
+        let data = timeout(Duration::from_secs(1), decoy.read_exact(&mut [0; 1])).await;
+        data.expect("data must reach the kernel").unwrap();
+        assert_eq!(
+            unacked(&decoy),
+            0,
+            "a data segment's ACK must reach the kernel"
+        );
+
+        peer.shutdown().await.unwrap();
+        let fin = timeout(Duration::from_secs(1), decoy.read(&mut [0; 1])).await;
+        assert_eq!(fin.expect("FIN must reach the kernel").unwrap(), 0);
+
+        drop(decoy);
+        let reset = timeout(Duration::from_secs(1), peer.read(&mut [0; 1])).await;
+        let reset = reset
+            .expect("closing must not wait for an ACK")
+            .unwrap_err();
+        assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
+    }
 
     fn is_root() -> bool {
         unsafe { libc::geteuid() == 0 }
