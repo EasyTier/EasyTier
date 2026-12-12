@@ -2972,7 +2972,6 @@ dependencies = [
  "easytier-proto",
  "flate2",
  "gethostname",
- "hickory-proto",
  "ipnet",
  "napi-build-ohos",
  "napi-derive-ohos",

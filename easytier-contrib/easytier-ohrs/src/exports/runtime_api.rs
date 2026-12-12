@@ -7,7 +7,7 @@ use crate::runtime::state::{
     is_tun_attached, mark_tun_attached, runtime_instance_from_config_snapshot,
     runtime_instance_from_running_info,
 };
-use crate::runtime::{ASYNC_RUNTIME, INSTANCE_MANAGER, local_dns, tun_watcher};
+use crate::runtime::{ASYNC_RUNTIME, INSTANCE_MANAGER, tun_watcher};
 
 pub(crate) fn stop_kernel(
     config_id: String,
@@ -17,7 +17,6 @@ pub(crate) fn stop_kernel(
     clear_tun_attached(&config_id);
     if stop_web_client(&config_id) {
         clear_runtime_config_snapshot(&config_id);
-        let _ = local_dns::refresh_all_sync();
         tun_watcher::bump_policy_revision();
         return true;
     }
@@ -36,7 +35,6 @@ pub(crate) fn stop_kernel(
     if ret {
         clear_runtime_config_snapshot(&config_id);
     }
-    let _ = local_dns::refresh_all_sync();
     tun_watcher::bump_policy_revision();
     ret
 }

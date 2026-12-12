@@ -1,4 +1,3 @@
-use super::local_dns;
 use super::state::mark_tun_attached;
 use super::{ASYNC_RUNTIME, INSTANCE_MANAGER};
 use easytier::common::global_ctx::GlobalCtxEvent;
@@ -57,9 +56,8 @@ fn attach_active_tun_fd(instance_id: Uuid) -> bool {
 
 /// Event-driven watcher that replaces the legacy 250ms Unix-socket polling thread.
 /// Automatically attaches (and re-attaches after DHCP IP assignment) the active
-/// ProxyHub virtual TUN fd, refreshes the local authoritative MagicDNS/custom-DNS
-/// catalog in-memory, and bumps atomic policy/topology revisions only when real
-/// network events fire (0 background wakeups when idle).
+/// ProxyHub virtual TUN fd, and bumps atomic policy/topology revisions only when
+/// real network events fire (0 background wakeups when idle).
 pub fn spawn_instance_watcher(instance_id: Uuid, tun_enabled: bool) {
     let Some(instance) = INSTANCE_MANAGER.instance(instance_id) else {
         return;
@@ -73,9 +71,6 @@ pub fn spawn_instance_watcher(instance_id: Uuid, tun_enabled: bool) {
     bump_policy_revision();
 
     ASYNC_RUNTIME.spawn(async move {
-        if local_dns::refresh_all_async().await {
-            bump_policy_revision();
-        }
         loop {
             match receiver.recv().await {
                 Ok(event) => match event {
@@ -83,7 +78,6 @@ pub fn spawn_instance_watcher(instance_id: Uuid, tun_enabled: bool) {
                         if tun_enabled {
                             let _ = attach_active_tun_fd(instance_id);
                         }
-                        let _ = local_dns::refresh_all_async().await;
                         bump_policy_revision();
                     }
                     GlobalCtxEvent::DhcpIpv4Changed(_, None)
@@ -92,7 +86,6 @@ pub fn spawn_instance_watcher(instance_id: Uuid, tun_enabled: bool) {
                     | GlobalCtxEvent::PublicIpv6RoutesUpdated(_, _)
                     | GlobalCtxEvent::PeerAdded(_)
                     | GlobalCtxEvent::PeerRemoved(_) => {
-                        let _ = local_dns::refresh_all_async().await;
                         bump_policy_revision();
                     }
                     GlobalCtxEvent::PeerConnAdded(_) | GlobalCtxEvent::PeerConnRemoved(_) => {
@@ -104,11 +97,9 @@ pub fn spawn_instance_watcher(instance_id: Uuid, tun_enabled: bool) {
                     if tun_enabled {
                         let _ = attach_active_tun_fd(instance_id);
                     }
-                    let _ = local_dns::refresh_all_async().await;
                     bump_policy_revision();
                 }
                 Err(RecvError::Closed) => {
-                    let _ = local_dns::refresh_all_async().await;
                     bump_policy_revision();
                     break;
                 }

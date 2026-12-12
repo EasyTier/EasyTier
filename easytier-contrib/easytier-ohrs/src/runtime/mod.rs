@@ -1,4 +1,3 @@
-pub mod local_dns;
 pub mod routing;
 pub mod socket_protector;
 pub mod state;

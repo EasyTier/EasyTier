@@ -49,8 +49,7 @@ use napi_derive_ohos::napi;
 use napi_types::{ConfigFieldMapping, KeyValuePair, SharedConfigLinkPayload};
 use runtime::state::RuntimeAggregateState;
 use runtime::{
-    ASYNC_RUNTIME, INSTANCE_MANAGER, flush_runtime_allocators, local_dns, socket_protector,
-    tun_watcher,
+    ASYNC_RUNTIME, INSTANCE_MANAGER, flush_runtime_allocators, socket_protector, tun_watcher,
 };
 use std::collections::{HashMap, HashSet};
 use std::format;
@@ -339,7 +338,6 @@ fn stop_runtime_inner() -> bool {
             && ok;
     }
     clear_all_runtime_config_snapshots();
-    local_dns::stop_all_sync();
     tun_watcher::clear_virtual_tun_fd();
     tun_watcher::bump_policy_revision();
     trim_memory_inner();
@@ -404,7 +402,6 @@ pub(crate) fn run_network_instance_from_json(cfg_json: &str, display_name: Optio
                 .unwrap_or_else(|| inst_id.to_string());
             cache_runtime_config_snapshot(inst_id.to_string(), label, config);
             tun_watcher::spawn_instance_watcher(inst_id, tun_enabled);
-            let _ = local_dns::refresh_all_sync();
             true
         }
         Err(err) => {
@@ -588,17 +585,6 @@ pub fn get_socket_protect_state_json() -> String {
 #[cfg_attr(not(test), napi)]
 pub fn refresh_physical_network() -> i32 {
     socket_protector::refresh_physical_network()
-}
-
-#[cfg_attr(not(test), napi)]
-pub fn set_custom_dns_servers(servers: Vec<String>) {
-    local_dns::set_custom_dns_servers(servers);
-}
-
-#[cfg_attr(not(test), napi)]
-pub fn get_local_dns_state_json() -> String {
-    let state = local_dns::local_dns_state();
-    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub(crate) fn collect_runtime_state_inner() -> RuntimeAggregateState {
