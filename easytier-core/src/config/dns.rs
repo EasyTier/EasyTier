@@ -182,14 +182,12 @@ impl DnsConfig {
         if self.disabled {
             return DnsExportConfig::default();
         }
-        let zones = self
-            .iter_zones(hostname, ipv4, ipv6)
-            .filter(|zone| zone.export)
-            .map(ZoneConfig::into_raw)
-            .collect::<Vec<_>>();
-
         DnsExportConfig {
-            zones: Some(zones.into()),
+            zones: self
+                .iter_zones(hostname, ipv4, ipv6)
+                .filter(|zone| zone.export)
+                .map(ZoneConfig::into_raw)
+                .collect(),
         }
     }
 }

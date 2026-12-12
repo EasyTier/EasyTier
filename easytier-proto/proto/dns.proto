@@ -8,7 +8,7 @@ package dns;
 message GetExportConfigRequest {}
 
 message GetExportConfigResponse {
-  core_config.RepeatedDnsZoneConfigRaw zones = 1;
+  repeated core_config.DnsZoneConfigRaw zones = 1;
 }
 
 service DnsPeerMgrRpc {
@@ -16,9 +16,9 @@ service DnsPeerMgrRpc {
 }
 
 message DnsSnapshot {
-  core_config.RepeatedDnsZoneConfigRaw zones = 1;
-  common.RepeatedUrl addresses = 2;
-  common.RepeatedUrl listeners = 3;
+  repeated core_config.DnsZoneConfigRaw zones = 1;
+  repeated common.Url addresses = 2;
+  repeated common.Url listeners = 3;
 }
 
 message HeartbeatRequest {

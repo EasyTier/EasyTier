@@ -294,4 +294,3 @@ message SecureModeConfig {
 // Collection wrappers preserve omitted versus explicitly empty input.
 // The items field number and wire type are part of the configuration contract.
 message RepeatedString { repeated string items = 1; }
-message RepeatedUrl { repeated Url items = 1; }

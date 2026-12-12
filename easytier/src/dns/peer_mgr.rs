@@ -12,7 +12,6 @@ use tracing::instrument;
 
 use crate::common::global_ctx::ArcGlobalCtx;
 use crate::dns::{DNS_PEER_REFRESH_ATTEMPTS, DNS_PEER_REFRESH_BACKOFF, DNS_PEER_TTI};
-use crate::proto::common::RepeatedUrl;
 use crate::proto::core_config::DnsZoneConfigRaw;
 use crate::proto::dns::{
     DnsPeerMgrRpc, DnsPeerMgrRpcClientFactory, DnsPeerMgrRpcServer, DnsSnapshot,
@@ -21,7 +20,6 @@ use crate::proto::dns::{
 use crate::proto::rpc_types;
 use crate::proto::rpc_types::controller::BaseController;
 use crate::utils::dirty::DirtyFlag;
-use easytier_core::config::dns::ZoneConfigGroup;
 use easytier_core::config::dns::{
     DnsExportConfig, NameServerAddr, NameServerAddrGroup, ZoneConfig,
 };
@@ -39,11 +37,10 @@ impl TryFrom<DnsExportConfig> for DnsPeerInfo {
 
     fn try_from(value: DnsExportConfig) -> Result<Self, Self::Error> {
         let digest = value.digest();
-        let zones = value.zones.unwrap_or_default();
-        let _ = ZoneConfigGroup::try_from(zones.clone())?;
+        let _: Vec<ZoneConfig> = value.zones.clone().try_convert()?;
         Ok(Self {
             digest,
-            zones: zones.items,
+            zones: value.zones,
         })
     }
 }
@@ -88,14 +85,13 @@ impl DnsPeerMgrInner {
             )
             .collect();
 
-        let endpoints = |list: &NameServerAddrGroup| RepeatedUrl {
-            items: list.iter().flat_map(NameServerAddr::endpoints).convert(),
-        };
+        let endpoints =
+            |list: &NameServerAddrGroup| list.iter().flat_map(NameServerAddr::endpoints).convert();
 
         DnsSnapshot {
-            zones: Some(zones.into()),
-            addresses: Some(endpoints(&config.addresses)),
-            listeners: Some(endpoints(&config.listeners)),
+            zones,
+            addresses: endpoints(&config.addresses),
+            listeners: endpoints(&config.listeners),
         }
     }
 
@@ -275,7 +271,6 @@ mod tests {
     use crate::instance::test_instance::TestInstance;
     use crate::proto::core_config::{
         DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw, RepeatedDnsRecordRaw,
-        RepeatedDnsZoneConfigRaw,
     };
     use crate::proto::dns::GetExportConfigRequest;
     use easytier_core::process_runtime::CoreProcessRuntime;
@@ -299,9 +294,7 @@ mod tests {
     }
 
     fn export_config(zones: Vec<DnsZoneConfigRaw>) -> DnsExportConfig {
-        DnsExportConfig {
-            zones: Some(RepeatedDnsZoneConfigRaw { items: zones }),
-        }
+        DnsExportConfig { zones }
     }
 
     fn peer_info(digest: u8, origin: &str, ip: &str) -> DnsPeerInfo {
@@ -446,13 +439,11 @@ listeners = []
         let got_addresses: HashSet<String> = snapshot
             .addresses
             .iter()
-            .flat_map(|urls| urls.items.iter())
             .map(|url| NameServerAddr::try_from(url).unwrap().to_string())
             .collect();
         let got_listeners: HashSet<String> = snapshot
             .listeners
             .iter()
-            .flat_map(|urls| urls.items.iter())
             .map(|url| NameServerAddr::try_from(url).unwrap().to_string())
             .collect();
 
@@ -548,7 +539,6 @@ listeners = []
         assert!(
             got.zones
                 .iter()
-                .flat_map(|zones| &zones.items)
                 .any(|zone| zone.origin.as_deref() == Some("exported-zone.test"))
         );
 

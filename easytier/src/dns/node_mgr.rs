@@ -35,21 +35,9 @@ impl TryFrom<&DnsSnapshot> for DnsNodeInfo {
     fn try_from(value: &DnsSnapshot) -> Result<Self, Self::Error> {
         Ok(Self {
             digest: value.digest(),
-            zones: value
-                .zones
-                .iter()
-                .flat_map(|zones| &zones.items)
-                .try_convert()?,
-            addresses: value
-                .addresses
-                .iter()
-                .flat_map(|urls| &urls.items)
-                .try_convert()?,
-            listeners: value
-                .listeners
-                .iter()
-                .flat_map(|urls| &urls.items)
-                .try_convert()?,
+            zones: value.zones.iter().try_convert()?,
+            addresses: value.addresses.iter().try_convert()?,
+            listeners: value.listeners.iter().try_convert()?,
         })
     }
 }
@@ -223,10 +211,10 @@ impl DnsNodeMgrRpc for DnsNodeMgr {
 mod tests {
     use super::*;
     use crate::dns::tests::{has_a_answer, new_request};
-    use crate::proto::common::{RepeatedString, RepeatedUrl, Url};
+    use crate::proto::common::{RepeatedString, Url};
     use crate::proto::core_config::{
         DnsRecordRaw, DnsRecordType, DnsResponseCode, DnsZoneConfigRaw, RepeatedDnsRecordRaw,
-        RepeatedDnsResponseCode, RepeatedDnsZoneConfigRaw,
+        RepeatedDnsResponseCode,
     };
     use hickory_net::runtime::TokioTime;
     use hickory_net::xfer::Protocol;
@@ -267,19 +255,15 @@ mod tests {
         listeners: Vec<&str>,
     ) -> DnsSnapshot {
         DnsSnapshot {
-            zones: Some(RepeatedDnsZoneConfigRaw { items: zones }),
-            addresses: Some(RepeatedUrl {
-                items: addresses
-                    .into_iter()
-                    .map(|a| Url::from_str(a).unwrap())
-                    .collect(),
-            }),
-            listeners: Some(RepeatedUrl {
-                items: listeners
-                    .into_iter()
-                    .map(|l| Url::from_str(l).unwrap())
-                    .collect(),
-            }),
+            zones,
+            addresses: addresses
+                .into_iter()
+                .map(|a| Url::from_str(a).unwrap())
+                .collect(),
+            listeners: listeners
+                .into_iter()
+                .map(|l| Url::from_str(l).unwrap())
+                .collect(),
         }
     }
 

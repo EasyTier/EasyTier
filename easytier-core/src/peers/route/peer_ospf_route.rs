@@ -836,11 +836,7 @@ pub fn new_updated_self_route_peer_info(
         dns: {
             use easytier_proto::utils::TransientDigest as _;
             let export = context.dns_export_config();
-            if export
-                .zones
-                .as_ref()
-                .is_none_or(|zones| zones.items.is_empty())
-            {
+            if export.zones.is_empty() {
                 Vec::new()
             } else {
                 export.digest().to_vec()

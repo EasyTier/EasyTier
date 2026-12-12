@@ -52,15 +52,11 @@ pub(crate) fn has_exported_zone(
     snapshot: &crate::proto::dns::DnsSnapshot,
     origin_prefix: &str,
 ) -> bool {
-    snapshot
-        .zones
-        .iter()
-        .flat_map(|zones| &zones.items)
-        .any(|zone| {
-            zone.origin
-                .as_deref()
-                .is_some_and(|origin| origin.starts_with(origin_prefix))
-        })
+    snapshot.zones.iter().any(|zone| {
+        zone.origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with(origin_prefix))
+    })
 }
 
 fn cfg_with_listener(name: &str, ipv4: &str, domain: &str, listener_port: u16) -> String {
