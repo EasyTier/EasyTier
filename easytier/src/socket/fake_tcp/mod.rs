@@ -208,8 +208,14 @@ impl FakeTcpSocketListener {
     }
 }
 
-fn build_os_socket_reader_task(mut socket: TcpStream) -> AbortOnDropHandle<()> {
+async fn build_os_socket_reader_task(socket: TcpStream) -> AbortOnDropHandle<()> {
+    let pure_ack_guard = netfilter::drop_kernel_pure_acks(&socket)
+        .await
+        .inspect_err(|e| tracing::warn!(?e, "FakeTCP kernel socket will see pure ACKs"))
+        .ok();
     AbortOnDropHandle::new(tokio::spawn(async move {
+        let _pure_ack_guard = pure_ack_guard;
+        let mut socket = socket;
         // read the os socket until it's closed
         let mut buf = [0u8; 1024];
         while let Ok(size) = socket.read(&mut buf).await {
@@ -376,7 +382,7 @@ impl FakeTcpSocketListener {
         Ok(FakeTcpSocket::new(
             socket,
             transport_label,
-            (build_os_socket_reader_task(res.socket), stack),
+            (build_os_socket_reader_task(res.socket).await, stack),
         ))
     }
 
@@ -482,7 +488,7 @@ async fn connect_socket_with_cache(
     Ok(FakeTcpSocket::new(
         socket,
         transport_label,
-        (build_os_socket_reader_task(os_stream), stack),
+        (build_os_socket_reader_task(os_stream).await, stack),
     ))
 }
 
