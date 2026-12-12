@@ -1,7 +1,5 @@
 //! Conversion between the management NetworkConfig schema and shared TOML.
 
-use std::net::SocketAddr;
-
 use anyhow::Context;
 use easytier_proto::{api::manage, common::FlagsPatch};
 
@@ -379,24 +377,16 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_port_forwards(
                 self.port_forwards
                     .iter()
-                    .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
-
-                        match (bind_addr, dst_addr) {
-                            (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
-                                comment: pf.comment.clone(),
-                                rule: PortForwardRule {
-                                    bind_addr,
-                                    dst_addr,
-                                    proto: pf.proto.clone(),
-                                },
-                            }),
-                            _ => None,
-                        }
+                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
+                        Some(PortForwardConfig {
+                            comment: pf.comment.clone(),
+                            rule: PortForwardRule {
+                                bind_addr,
+                                dst_addr,
+                                proto: pf.proto.clone(),
+                            },
+                        })
                     })
                     .collect::<Vec<_>>(),
             );

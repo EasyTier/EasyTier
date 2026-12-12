@@ -357,9 +357,27 @@ pub mod logger {
 }
 
 pub mod manage {
+    use std::net::SocketAddr;
+
     include!(concat!(env!("OUT_DIR"), "/api.manage.rs"));
     #[cfg(feature = "json-rpc")]
     include!(concat!(env!("OUT_DIR"), "/api.manage.serde.rs"));
+
+    impl PortForwardConfig {
+        pub fn socket_addrs(&self) -> Option<(SocketAddr, SocketAddr)> {
+            fn endpoint(ip: &str, port: u32) -> Option<SocketAddr> {
+                if ip.starts_with('[') {
+                    return format!("{ip}:{port}").parse().ok();
+                }
+                Some(SocketAddr::new(ip.parse().ok()?, port.try_into().ok()?))
+            }
+
+            Some((
+                endpoint(&self.bind_ip, self.bind_port)?,
+                endpoint(&self.dst_ip, self.dst_port)?,
+            ))
+        }
+    }
 
     impl std::fmt::Debug for ManagedCredentialConfig {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

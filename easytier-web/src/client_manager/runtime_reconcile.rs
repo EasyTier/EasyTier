@@ -1063,14 +1063,30 @@ mod tests {
 
     #[test]
     fn editing_a_port_forward_comment_preserves_list_order() {
-        let current =
-            config_with_port_forwards(vec![port_forward(8000, 80), port_forward(8001, 81)]);
+        let original = easytier::common::config::TomlConfigLoader::new_from_str(
+            r#"
+            [[port_forward]]
+            proto = "tcp"
+            bind_addr = "127.0.0.1:8000"
+            dst_addr = "10.144.0.1:80"
+
+            [[port_forward]]
+            proto = "udp"
+            bind_addr = "[::1]:8002"
+            dst_addr = "[2001:db8::2]:82"
+            comment = "IPv6"
+            "#,
+        )
+        .unwrap();
+        let current = NetworkConfig::new_from_config(&original).unwrap();
         let mut desired = current.clone();
         desired.port_forwards[0].comment = Some("Admin".into());
         let patch = web_source_runtime_patch(&current, &desired, false, true)
             .unwrap()
             .unwrap();
-        let mut rules = normalized_port_forwards(&current).unwrap();
+        let mut rules = original.get_port_forwards();
+        let mut expected = rules.clone();
+        expected[0].comment = Some("Admin".into());
         easytier::proto::api::config::patch_vec(
             &mut rules,
             patch
@@ -1082,7 +1098,7 @@ mod tests {
                 })
                 .collect(),
         );
-        assert_eq!(rules, normalized_port_forwards(&desired).unwrap());
+        assert_eq!(rules, expected);
     }
 
     #[test]

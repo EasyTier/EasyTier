@@ -623,14 +623,17 @@ impl
                 }
                 if retain_comments {
                     for rule in &mut config.port_forwards {
-                        if let Some(index) = saved.port_forwards.iter().position(|r| {
-                            r.proto.eq_ignore_ascii_case(&rule.proto)
-                                && r.bind_ip == rule.bind_ip
-                                && r.bind_port == rule.bind_port
-                                && r.dst_ip == rule.dst_ip
-                                && r.dst_port == rule.dst_port
+                        let Some(endpoints) = rule.socket_addrs() else {
+                            continue;
+                        };
+                        if let Some(index) = saved.port_forwards.iter().position(|candidate| {
+                            candidate.proto.eq_ignore_ascii_case(&rule.proto)
+                                && candidate.socket_addrs() == Some(endpoints)
                         }) {
-                            rule.comment = saved.port_forwards.remove(index).comment;
+                            let matched = saved.port_forwards.remove(index);
+                            rule.bind_ip = matched.bind_ip;
+                            rule.dst_ip = matched.dst_ip;
+                            rule.comment = matched.comment;
                         }
                     }
                 }
@@ -1365,7 +1368,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dns_edit_readback_preserves_saved_intent_without_replacing_observed_fields() {
+    async fn edit_readback_preserves_saved_dns_and_port_forward_comments_on_legacy_cores() {
         use easytier::proto::{
             api::manage::{
                 GetNetworkInstanceConfigRequest, GetNetworkInstanceConfigResponse,
@@ -1471,9 +1474,9 @@ mod tests {
             hostname: Some("dns-capability-host".to_owned()),
             port_forwards: vec![PortForwardConfig {
                 proto: "tcp".into(),
-                bind_ip: "127.0.0.1".into(),
+                bind_ip: "[::1]".into(),
                 bind_port: 8000,
-                dst_ip: "10.0.0.1".into(),
+                dst_ip: "[2001:db8::2]".into(),
                 dst_port: 80,
                 comment: Some("Admin".into()),
             }],
@@ -1536,6 +1539,8 @@ mod tests {
             let mut observed = requests.lock().unwrap();
             let config = observed.runtime_config.as_mut().unwrap();
             config.dns = None;
+            config.port_forwards[0].bind_ip = "::1".into();
+            config.port_forwards[0].dst_ip = "2001:db8::2".into();
             config.port_forwards[0].comment = None;
             config.hostname = Some("observed-before-heartbeat".to_owned());
         }
@@ -1589,6 +1594,8 @@ mod tests {
             {
                 let mut observed = requests.lock().unwrap();
                 let config = observed.runtime_config.as_mut().unwrap();
+                config.port_forwards[0].bind_ip = "::1".into();
+                config.port_forwards[0].dst_ip = "2001:db8::2".into();
                 config.port_forwards[0].comment = supported.then(|| "Observed".into());
                 config.dns = supported.then(|| easytier::proto::core_config::DnsConfigRaw {
                     domain: Some("observed.test".to_owned()),
@@ -1652,6 +1659,10 @@ mod tests {
             }
             let restarted = &observed.runs[3];
             assert_eq!(restarted.config.as_ref().unwrap().dns, saved.dns);
+            assert_eq!(
+                restarted.config.as_ref().unwrap().port_forwards,
+                saved.port_forwards
+            );
             assert_eq!(restarted.inst_id.map(uuid::Uuid::from), Some(instance_id));
             assert!(restarted.overwrite);
             assert!(observed.runs.iter().all(|request| {
