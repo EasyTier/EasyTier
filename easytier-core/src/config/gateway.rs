@@ -21,9 +21,10 @@ pub struct PortForwardConfig {
 
 impl From<PortForwardConfigPb> for PortForwardConfig {
     fn from(config: PortForwardConfigPb) -> Self {
+        let (bind_addr, dst_addr) = config.socket_addrs();
         Self {
-            bind_addr: config.bind_addr.unwrap_or_default().into(),
-            dst_addr: config.dst_addr.unwrap_or_default().into(),
+            bind_addr,
+            dst_addr,
             proto: match SocketType::try_from(config.socket_type) {
                 Ok(SocketType::Tcp) => "tcp".to_string(),
                 Ok(SocketType::Udp) => "udp".to_string(),
@@ -35,16 +36,12 @@ impl From<PortForwardConfigPb> for PortForwardConfig {
 
 impl From<PortForwardConfig> for PortForwardConfigPb {
     fn from(config: PortForwardConfig) -> Self {
-        Self {
-            bind_addr: Some(config.bind_addr.into()),
-            dst_addr: Some(config.dst_addr.into()),
-            socket_type: match config.proto.to_lowercase().as_str() {
-                "tcp" => SocketType::Tcp as i32,
-                "udp" => SocketType::Udp as i32,
-                _ => SocketType::Tcp as i32,
-            },
-            ..Default::default()
-        }
+        let socket_type = if config.proto.eq_ignore_ascii_case("udp") {
+            SocketType::Udp
+        } else {
+            SocketType::Tcp
+        };
+        Self::new(socket_type, config.bind_addr, Some(config.dst_addr), None)
     }
 }
 

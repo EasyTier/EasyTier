@@ -515,6 +515,46 @@ impl Display for SocketAddr {
     }
 }
 
+impl PortForwardConfigPb {
+    pub fn new(
+        socket_type: SocketType,
+        bind_addr: std::net::SocketAddr,
+        dst_addr: Option<std::net::SocketAddr>,
+        comment: Option<String>,
+    ) -> Self {
+        fn scope_id(addr: std::net::SocketAddr) -> u32 {
+            match addr {
+                std::net::SocketAddr::V4(_) => 0,
+                std::net::SocketAddr::V6(addr) => addr.scope_id(),
+            }
+        }
+
+        Self {
+            socket_type: socket_type.into(),
+            bind_addr: Some(bind_addr.into()),
+            dst_addr: dst_addr.map(Into::into),
+            bind_scope_id: scope_id(bind_addr),
+            dst_scope_id: dst_addr.map_or(0, scope_id),
+            comment,
+        }
+    }
+
+    pub fn socket_addrs(&self) -> (std::net::SocketAddr, std::net::SocketAddr) {
+        fn endpoint(addr: Option<SocketAddr>, scope_id: u32) -> std::net::SocketAddr {
+            let mut addr = std::net::SocketAddr::from(addr.unwrap_or_default());
+            if let std::net::SocketAddr::V6(ipv6) = &mut addr {
+                ipv6.set_scope_id(scope_id);
+            }
+            addr
+        }
+
+        (
+            endpoint(self.bind_addr, self.bind_scope_id),
+            endpoint(self.dst_addr, self.dst_scope_id),
+        )
+    }
+}
+
 impl TunnelInfo {
     pub fn effective_remote_addr(&self) -> Option<&Url> {
         self.resolved_remote_addr

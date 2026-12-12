@@ -1,5 +1,7 @@
 //! Conversion between the management NetworkConfig schema and shared TOML.
 
+use std::net::SocketAddr;
+
 use anyhow::Context;
 use easytier_proto::{api::manage, common::FlagsPatch};
 
@@ -247,13 +249,22 @@ fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Erro
 
 impl From<PortForwardConfig> for manage::PortForwardConfig {
     fn from(config: PortForwardConfig) -> Self {
+        fn host(addr: SocketAddr) -> String {
+            match addr {
+                SocketAddr::V6(ipv6) if ipv6.scope_id() != 0 => {
+                    format!("[{}%{}]", ipv6.ip(), ipv6.scope_id())
+                }
+                _ => addr.ip().to_string(),
+            }
+        }
+
         let rule = config.rule;
         Self {
             comment: config.comment,
             proto: rule.proto,
-            bind_ip: rule.bind_addr.ip().to_string(),
+            bind_ip: host(rule.bind_addr),
             bind_port: rule.bind_addr.port() as u32,
-            dst_ip: rule.dst_addr.ip().to_string(),
+            dst_ip: host(rule.dst_addr),
             dst_port: rule.dst_addr.port() as u32,
         }
     }

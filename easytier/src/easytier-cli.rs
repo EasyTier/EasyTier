@@ -2814,12 +2814,12 @@ impl<'a> CommandHandler<'a> {
             patch: Some(InstanceConfigPatch {
                 port_forwards: vec![PortForwardPatch {
                     action: action.into(),
-                    cfg: Some(PortForwardConfigPb {
+                    cfg: Some(PortForwardConfigPb::new(
+                        socket_type,
+                        bind_addr,
+                        dst_addr,
                         comment,
-                        bind_addr: Some(bind_addr.into()),
-                        dst_addr: dst_addr.map(Into::into),
-                        socket_type: socket_type.into(),
-                    }),
+                    )),
                 }],
                 ..Default::default()
             }),
@@ -2889,20 +2889,17 @@ impl<'a> CommandHandler<'a> {
                 .cfgs
                 .iter()
                 .cloned()
-                .map(|rule| PortForwardTableItem {
-                    comment: rule.comment.unwrap_or_default(),
-                    protocol: format!(
-                        "{:?}",
-                        SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
-                    ),
-                    bind_addr: rule
-                        .bind_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
-                    dst_addr: rule
-                        .dst_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
+                .map(|rule| {
+                    let (bind_addr, dst_addr) = rule.socket_addrs();
+                    PortForwardTableItem {
+                        comment: rule.comment.unwrap_or_default(),
+                        protocol: format!(
+                            "{:?}",
+                            SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
+                        ),
+                        bind_addr: bind_addr.to_string(),
+                        dst_addr: dst_addr.to_string(),
+                    }
                 })
                 .collect();
 

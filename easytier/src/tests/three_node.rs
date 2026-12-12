@@ -5118,10 +5118,10 @@ pub async fn config_patch_test() {
         port_forwards: vec![PortForwardPatch {
             action: ConfigPatchAction::Add as i32,
             cfg: Some(PortForwardConfigPb {
-                comment: None,
                 bind_addr: Some("0.0.0.0:23458".parse::<SocketAddr>().unwrap().into()),
                 dst_addr: Some("10.144.144.3:23457".parse::<SocketAddr>().unwrap().into()),
                 socket_type: SocketType::Tcp as i32,
+                ..Default::default()
             }),
         }],
         ..Default::default()

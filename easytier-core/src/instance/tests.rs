@@ -1297,7 +1297,6 @@ source = "web"
                 port_forwards: vec![PortForwardPatch {
                     action: ConfigPatchAction::Add as i32,
                     cfg: Some(PortForwardConfigPb {
-                        comment: None,
                         bind_addr: Some(
                             "127.0.0.1:18080"
                                 .parse::<std::net::SocketAddr>()
@@ -1311,6 +1310,7 @@ source = "web"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 ..Default::default()
@@ -1436,7 +1436,6 @@ virtual_ip = "10.82.0.2/24"
                 port_forwards: vec![PortForwardPatch {
                     action: ConfigPatchAction::Add as i32,
                     cfg: Some(PortForwardConfigPb {
-                        comment: None,
                         bind_addr: Some(
                             "127.0.0.1:18080"
                                 .parse::<std::net::SocketAddr>()
@@ -1450,6 +1449,7 @@ virtual_ip = "10.82.0.2/24"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 connectors: vec![UrlPatch {

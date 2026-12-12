@@ -2014,6 +2014,8 @@ type PortForwardConfigPb struct {
 	DstAddr       *SocketAddr            `protobuf:"bytes,2,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
 	SocketType    SocketType             `protobuf:"varint,3,opt,name=socket_type,json=socketType,proto3,enum=common.SocketType" json:"socket_type,omitempty"`
 	Comment       *string                `protobuf:"bytes,4,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
+	BindScopeId   uint32                 `protobuf:"varint,5,opt,name=bind_scope_id,json=bindScopeId,proto3" json:"bind_scope_id,omitempty"`
+	DstScopeId    uint32                 `protobuf:"varint,6,opt,name=dst_scope_id,json=dstScopeId,proto3" json:"dst_scope_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2074,6 +2076,20 @@ func (x *PortForwardConfigPb) GetComment() string {
 		return *x.Comment
 	}
 	return ""
+}
+
+func (x *PortForwardConfigPb) GetBindScopeId() uint32 {
+	if x != nil {
+		return x.BindScopeId
+	}
+	return 0
+}
+
+func (x *PortForwardConfigPb) GetDstScopeId() uint32 {
+	if x != nil {
+		return x.DstScopeId
+	}
+	return 0
 }
 
 type ProxyDstInfo struct {
@@ -2459,13 +2475,16 @@ const file_common_proto_rawDesc = "" +
 	"\vdisable_p2p\x18\n" +
 	" \x01(\bR\n" +
 	"disableP2p\x129\n" +
-	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\xd5\x01\n" +
+	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\x9b\x02\n" +
 	"\x13PortForwardConfigPb\x12/\n" +
 	"\tbind_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\bbindAddr\x12-\n" +
 	"\bdst_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\adstAddr\x123\n" +
 	"\vsocket_type\x18\x03 \x01(\x0e2\x12.common.SocketTypeR\n" +
 	"socketType\x12\x1d\n" +
-	"\acomment\x18\x04 \x01(\tH\x00R\acomment\x88\x01\x01B\n" +
+	"\acomment\x18\x04 \x01(\tH\x00R\acomment\x88\x01\x01\x12\"\n" +
+	"\rbind_scope_id\x18\x05 \x01(\rR\vbindScopeId\x12 \n" +
+	"\fdst_scope_id\x18\x06 \x01(\rR\n" +
+	"dstScopeIdB\n" +
 	"\n" +
 	"\b_comment\"=\n" +
 	"\fProxyDstInfo\x12-\n" +
