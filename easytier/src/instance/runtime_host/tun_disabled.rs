@@ -10,6 +10,30 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::global_ctx::ArcGlobalCtx;
 
+/// Without the `tun` feature there is never a TUN device to configure.
+#[cfg(feature = "magic-dns")]
+#[derive(Clone)]
+pub(crate) struct TunNicState {
+    installed: tokio::sync::watch::Sender<()>,
+}
+
+#[cfg(feature = "magic-dns")]
+impl TunNicState {
+    pub(crate) fn empty() -> Self {
+        Self {
+            installed: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    pub(crate) async fn add_ips(&self, _: impl IntoIterator<Item = std::net::IpAddr>) {}
+
+    pub(crate) async fn remove_ips(&self, _: impl IntoIterator<Item = std::net::IpAddr>) {}
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.installed.subscribe()
+    }
+}
+
 pub(super) struct NativeTunRuntime {
     global_ctx: ArcGlobalCtx,
     cancel: CancellationToken,
@@ -29,8 +53,8 @@ impl NativeTunRuntime {
     }
 
     #[cfg(feature = "magic-dns")]
-    pub(super) fn dns_handle(&self) -> super::DnsTunHandle {
-        super::DnsTunHandle::new()
+    pub(super) fn nic(&self) -> TunNicState {
+        TunNicState::empty()
     }
 
     pub(super) async fn prepare(&self, _packet_plane: Arc<CorePacketPlane>) -> anyhow::Result<()> {

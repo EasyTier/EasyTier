@@ -39,8 +39,8 @@ impl Zone {
         }
     }
 
-    /// Drops the forwarders that point at `endpoints`.
-    pub(crate) fn without_forwarders_in(mut self, endpoints: &HashSet<NameServerAddr>) -> Self {
+    /// Keeps only the forwarder endpoints for which `f` returns true.
+    pub(crate) fn retain_forwarders(&mut self, mut f: impl FnMut(&NameServerAddr) -> bool) {
         if let Some(forward) = &mut self.forward {
             forward.name_servers.retain_mut(|server| {
                 server.connections.retain(|conn| {
@@ -49,7 +49,7 @@ impl Zone {
                         ProtocolConfig::Tcp => Protocol::Tcp,
                         _ => return true,
                     };
-                    !endpoints.contains(&NameServerAddr::new(
+                    f(&NameServerAddr::new(
                         protocol,
                         SocketAddr::new(server.ip, conn.port),
                     ))
@@ -57,7 +57,6 @@ impl Zone {
                 !server.connections.is_empty()
             });
         }
-        self
     }
 
     pub fn create_memory_zone_handler(&self) -> Option<ArcZoneHandler> {

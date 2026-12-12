@@ -78,9 +78,9 @@ impl DnsNodeMgr {
     pub fn catalog(&self) -> Catalog {
         let endpoints = self.endpoints();
         let provider = RuntimeDnsIoProvider::from_socket_context(&self.socket_context);
-        let system = Zone::system()
-            .without_forwarders_in(&endpoints)
-            .create_forward_zone_handler(provider.clone());
+        let mut system = Zone::system();
+        system.retain_forwarders(|endpoint| !endpoints.contains(endpoint));
+        let system = system.create_forward_zone_handler(provider.clone());
 
         let mut groups = self.collect_zones(&endpoints).into_groups();
         // The root zone falls back to the system resolver even when no node
@@ -117,7 +117,10 @@ impl DnsNodeMgr {
         self.nodes
             .iter()
             .flat_map(|(_, info)| info.zones)
-            .map(|zone| zone.without_forwarders_in(endpoints))
+            .map(|mut zone| {
+                zone.retain_forwarders(|endpoint| !endpoints.contains(endpoint));
+                zone
+            })
             .collect()
     }
 

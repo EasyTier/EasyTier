@@ -47,8 +47,8 @@ impl NativeTunRuntime {
     }
 
     #[cfg(feature = "magic-dns")]
-    pub(super) fn dns_handle(&self) -> super::DnsTunHandle {
-        super::DnsTunHandle::new(self.nic.clone())
+    pub(super) fn nic(&self) -> TunNicState {
+        self.nic.clone()
     }
 
     fn report_static_ip_cancelled(output: &mut Option<oneshot::Sender<Result<(), Error>>>) {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,8 @@ use hickory_server::{
 use indexmap::IndexSet;
 use parking_lot::RwLock;
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
 #[cfg(all(feature = "tun", not(mobile)))]
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
@@ -28,7 +30,7 @@ use crate::common::global_ctx::ArcGlobalCtx;
 use crate::dns::node_mgr::DnsNodeMgr;
 #[cfg(all(feature = "tun", not(mobile)))]
 use crate::dns::system;
-use crate::instance::runtime_host::DnsTunHandle;
+use crate::instance::runtime_host::TunNicState;
 use crate::proto::dns::DnsNodeMgrRpcServer;
 use crate::proto::rpc::standalone::{RuntimeRpcListener, StandAloneServer};
 use crate::tunnel::common::{BindDev, bind};
@@ -186,7 +188,8 @@ const DNS_SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[educe(Debug)]
 pub(crate) struct DnsServer {
     mgr: Arc<DnsNodeMgr>,
-    tun: DnsTunHandle,
+    #[educe(Debug(ignore))]
+    tun: TunNicState,
     #[cfg(mobile)]
     #[educe(Debug(ignore))]
     packet_plane: Arc<CorePacketPlane>,
@@ -215,7 +218,7 @@ impl DnsServer {
     pub fn new(
         packet_plane: Arc<CorePacketPlane>,
         global_ctx: ArcGlobalCtx,
-        tun: DnsTunHandle,
+        tun: TunNicState,
     ) -> Self {
         let socket_context = SocketContext::default()
             .with_socket_mark(global_ctx.get_flags().socket_mark)
@@ -274,19 +277,14 @@ impl DnsServer {
         };
 
         let config = self.global_ctx.config.get_dns().unwrap_or_default();
-        let search_domains: Vec<String> = (!config.domain.is_root())
-            .then(|| config.domain.to_string())
+        let search_domains: Vec<String> = config
+            .search_domain()
+            .map(ToString::to_string)
             .into_iter()
             .collect();
 
-        let mut match_domains: IndexSet<String> = search_domains.iter().cloned().collect();
-        match_domains.extend(
-            config
-                .zones
-                .iter()
-                .filter(|zone| !zone.origin.is_root())
-                .map(|zone| zone.origin.to_string()),
-        );
+        let mut match_domains: IndexSet<String> =
+            config.match_domains().map(ToString::to_string).collect();
         match_domains.extend(
             self.mgr
                 .iter_origins()
@@ -442,14 +440,11 @@ impl DnsServer {
         }
         tracing::info!(?addresses, "reloading DNS addresses");
 
-        let ips: BTreeSet<std::net::IpAddr> = addresses
-            .iter()
-            .flat_map(NameServerAddr::endpoints)
-            .map(|endpoint| endpoint.ip())
-            .collect();
-        self.tun.set_dns_ips(ips).await;
-
+        let current = self.ips();
         *self.addresses.write() = addresses;
+        let ips = self.ips();
+        self.tun.remove_ips(current.difference(&ips).copied()).await;
+        self.tun.add_ips(ips.difference(&current).copied()).await;
 
         self.rebind(false).await?;
 
@@ -473,134 +468,122 @@ impl DnsServer {
         Ok(())
     }
 
-    #[instrument(skip_all, name = "DnsServer main loop")]
-    pub async fn run(&self, token: CancellationToken) {
+    fn ips(&self) -> BTreeSet<IpAddr> {
+        self.addresses
+            .read()
+            .iter()
+            .flat_map(NameServerAddr::endpoints)
+            .map(|endpoint| endpoint.ip())
+            .collect()
+    }
+
+    async fn watch_catalog(self: Arc<Self>) {
         let dirty = &self.mgr.dirty;
-
-        #[cfg(all(feature = "tun", not(mobile)))]
-        guarded! {
-            system_guard => [
-                system_state = self.system_state.clone(),
-            ]
-            async move {
-                system::SystemDnsState::close(&system_state).await;
+        loop {
+            dirty.catalog.wait().await;
+            if dirty.catalog.reset() {
+                self.catalog.replace(self.mgr.catalog()).await;
+                #[cfg(all(feature = "tun", not(mobile)))]
+                if let Err(error) = self.update_system().await {
+                    tracing::error!(
+                        ?error,
+                        "failed to update system DNS settings after catalog reload"
+                    );
+                }
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
 
-        guarded! {
-            tun_guard => [
-                tun = self.tun.clone(),
-            ]
-            async move {
-                tun.set_dns_ips(BTreeSet::new()).await;
-            }
-        }
-
-        #[cfg(mobile)]
-        guarded! {
-            smoltcp_guard => [
-                smoltcp_stack = self.smoltcp_stack.clone(),
-            ]
-            async move {
-                *smoltcp_stack.lock().await = None;
-            }
-        }
-
-        guarded! {
-            runtime_guard => [
-                runtime = self.runtime.clone(),
-            ]
-            async move {
-                if let Some(runtime) = runtime.lock().await.take() {
-                    let _ = runtime.stop(Some(Duration::from_secs(1))).await;
-                }
-            }
-        }
-
-        let reload_catalog = async {
-            loop {
-                dirty.catalog.wait().await;
-                if dirty.catalog.reset() {
-                    self.catalog.replace(self.mgr.catalog()).await;
-                    #[cfg(all(feature = "tun", not(mobile)))]
-                    if let Err(error) = self.update_system().await {
-                        tracing::error!(
-                            ?error,
-                            "failed to update system DNS settings after catalog reload"
-                        );
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        };
-
-        let reload_addresses = async {
-            loop {
-                dirty.addresses.wait().await;
-                if dirty.addresses.reset()
-                    && let Err(error) = self.reload_addresses().await
-                {
-                    tracing::error!(?error, "failed to reload DNS addresses");
-                    dirty.addresses.mark();
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        };
-
-        let reload_listeners = async {
-            loop {
-                dirty.listeners.wait().await;
-                if dirty.listeners.reset()
-                    && let Err(error) = self.reload_listeners().await
-                {
-                    tracing::error!(?error, "failed to reload DNS listeners");
-                    dirty.listeners.mark();
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        };
-
-        let watch_tun = async {
-            loop {
-                self.tun.notified().await;
-                if let Err(error) = self.rebind(true).await {
-                    tracing::error!(?error, "failed to rebind DNS server after TUN ready");
-                }
-            }
-        };
-
-        let refresh_system = async {
-            #[cfg(all(feature = "tun", not(mobile)))]
+    async fn watch_addresses(self: Arc<Self>) {
+        let dirty = &self.mgr.dirty;
+        loop {
+            dirty.addresses.wait().await;
+            if dirty.addresses.reset()
+                && let Err(error) = self.reload_addresses().await
             {
-                let mut ticker = interval(DNS_SYSTEM_REFRESH_INTERVAL);
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    system::SystemDnsState::refresh(&self.system_state).await;
-                }
+                tracing::error!(?error, "failed to reload DNS addresses");
+                dirty.addresses.mark();
             }
-            #[cfg(not(all(feature = "tun", not(mobile))))]
-            std::future::pending::<()>().await
-        };
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 
-        tokio::select! {
-            _ = token.cancelled() => {
-                tracing::info!("DnsServer received shutdown signal, exiting server loop");
+    async fn watch_listeners(self: Arc<Self>) {
+        let dirty = &self.mgr.dirty;
+        loop {
+            dirty.listeners.wait().await;
+            if dirty.listeners.reset()
+                && let Err(error) = self.reload_listeners().await
+            {
+                tracing::error!(?error, "failed to reload DNS listeners");
+                dirty.listeners.mark();
             }
-            _ = reload_catalog => {}
-            _ = reload_addresses => {}
-            _ = reload_listeners => {}
-            _ = watch_tun => {}
-            _ = refresh_system => {}
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// A new TUN device starts without our addresses: reapply them, then rebind.
+    async fn watch_tun(self: Arc<Self>, mut installed: watch::Receiver<()>) {
+        while installed.changed().await.is_ok() {
+            self.tun.add_ips(self.ips()).await;
+            if let Err(error) = self.rebind(true).await {
+                tracing::error!(?error, "failed to rebind DNS server after TUN ready");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "tun", not(mobile)))]
+    async fn refresh_system(self: Arc<Self>) {
+        let mut ticker = interval(DNS_SYSTEM_REFRESH_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            system::SystemDnsState::refresh(&self.system_state).await;
+        }
+    }
+
+    async fn close(&self) {
+        #[cfg(all(feature = "tun", not(mobile)))]
+        system::SystemDnsState::close(&self.system_state).await;
+        if let Some(runtime) = self.runtime.lock().await.take() {
+            let _ = runtime.stop(Some(Duration::from_secs(1))).await;
+        }
+        #[cfg(mobile)]
+        {
+            *self.smoltcp_stack.lock().await = None;
+        }
+        self.tun.remove_ips(self.ips()).await;
+    }
+
+    #[instrument(skip_all, name = "DnsServer main loop")]
+    pub async fn run(self: &Arc<Self>, token: CancellationToken) {
+        guarded! {
+            guard => [server = self.clone()]
+            async move {
+                server.close().await;
+            }
         }
 
+        // The reload loops apply to the current device; watch_tun takes later ones.
+        let installed = self.tun.subscribe();
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            token.cancelled().await;
+            tracing::info!("DnsServer received shutdown signal, exiting server loop");
+        });
+        tasks.spawn(self.clone().watch_catalog());
+        tasks.spawn(self.clone().watch_addresses());
+        tasks.spawn(self.clone().watch_listeners());
+        tasks.spawn(self.clone().watch_tun(installed));
         #[cfg(all(feature = "tun", not(mobile)))]
-        system_guard.trigger().await;
-        runtime_guard.trigger().await;
-        #[cfg(mobile)]
-        smoltcp_guard.trigger().await;
-        tun_guard.trigger().await;
+        tasks.spawn(self.clone().refresh_system());
+
+        tasks.join_next().await;
+        tasks.shutdown().await;
+        guard.trigger().await;
     }
 }
 

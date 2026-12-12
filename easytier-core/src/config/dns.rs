@@ -148,6 +148,22 @@ impl DnsConfig {
         ZoneConfig::self_zone(fqdn, ipv4, ipv6)
     }
 
+    /// The domain resolvers complete bare names with, unless it is the root.
+    pub fn search_domain(&self) -> Option<&LowerName> {
+        (!self.domain.is_root()).then_some(&self.domain)
+    }
+
+    /// The domains this node answers for: the search domain, then every zone
+    /// origin other than the root.
+    pub fn match_domains(&self) -> impl Iterator<Item = &LowerName> {
+        self.search_domain().into_iter().chain(
+            self.zones
+                .iter()
+                .map(|zone| &zone.origin)
+                .filter(|origin| !origin.is_root()),
+        )
+    }
+
     pub fn iter_zones<'a>(
         &'a self,
         hostname: &str,

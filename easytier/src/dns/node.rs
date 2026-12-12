@@ -15,7 +15,7 @@ use tracing::instrument;
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::global_ctx::{ArcGlobalCtx, GlobalCtxEvent};
+use crate::common::global_ctx::{ArcGlobalCtx, EventBusSubscriber, GlobalCtxEvent};
 use crate::common::netns::NetNS;
 use crate::dns::peer_mgr::DnsPeerMgr;
 use crate::dns::server::DnsServer;
@@ -24,7 +24,7 @@ use crate::dns::{
     DNS_PEER_REFRESH_BACKOFF, DNS_SERVER_ELECTION_INTERVAL, DNS_SERVER_RPC_ADDR,
 };
 use crate::host_runtime::native_host_runtime;
-use crate::instance::runtime_host::DnsTunHandle;
+use crate::instance::runtime_host::TunNicState;
 use crate::proto::dns::{DnsNodeMgrRpcClientFactory, HeartbeatRequest};
 use crate::proto::rpc::standalone::{
     RuntimeRpcClient, RuntimeRpcListener, StandAloneServer, runtime_rpc_dialer,
@@ -62,7 +62,8 @@ fn dns_rpc_client(rpc_addr: Url, net_ns: &NetNS) -> RuntimeRpcClient {
 struct DnsNodeRuntime {
     rpc_addr: Url,
     mgr: DnsPeerMgr,
-    tun: DnsTunHandle,
+    #[educe(Debug(ignore))]
+    tun: TunNicState,
     #[educe(Debug(ignore))]
     packet_plane: Arc<CorePacketPlane>,
     global_ctx: ArcGlobalCtx,
@@ -73,6 +74,47 @@ struct DnsNodeRuntime {
 impl DnsNodeRuntime {
     fn id(&self) -> Uuid {
         self.global_ctx.get_id()
+    }
+
+    fn enabled(&self) -> bool {
+        !self
+            .global_ctx
+            .config
+            .get_dns()
+            .is_some_and(|dns| dns.disabled)
+    }
+
+    /// Serves while the config enables DNS. A patch that disables it ends
+    /// `run`; any later event that finds it enabled again restarts serving.
+    async fn supervise(self, token: CancellationToken) {
+        loop {
+            // Subscribe before checking, so no patch slips in between.
+            let mut subscriber = self.global_ctx.subscribe();
+            if self.enabled() {
+                let serving = token.child_token();
+                self.mgr.register();
+                self.elect.notify_one();
+                tokio::join!(
+                    self.run_election(serving.clone()),
+                    self.run(serving, subscriber)
+                );
+                self.mgr.unregister();
+                if token.is_cancelled() {
+                    return;
+                }
+                continue;
+            }
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    event = subscriber.recv() => match event {
+                        Err(broadcast::error::RecvError::Closed) => return,
+                        _ if self.enabled() => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     #[instrument(skip_all, name = "DnsNode election loop")]
@@ -121,7 +163,7 @@ impl DnsNodeRuntime {
     }
 
     #[instrument(skip_all, name = "DnsNode main loop")]
-    async fn run(&self, token: CancellationToken) {
+    async fn run(&self, token: CancellationToken, mut subscriber: EventBusSubscriber) {
         let mut rpc = dns_rpc_client(self.rpc_addr.clone(), &self.global_ctx.net_ns);
 
         let mut heartbeat = HeartbeatRequest {
@@ -135,7 +177,6 @@ impl DnsNodeRuntime {
         let mut reconcile_interval = interval(DNS_NODE_RECONCILE_INTERVAL);
         reconcile_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        let mut subscriber = self.global_ctx.subscribe();
         let mut tasks = JoinSet::new();
 
         loop {
@@ -204,6 +245,11 @@ impl DnsNodeRuntime {
                         _ => continue,
                     }
 
+                    if !self.enabled() {
+                        tracing::info!("DNS disabled, stopping DnsNode");
+                        token.cancel();
+                        continue;
+                    }
                     self.mgr.dirty.mark();
                 }
 
@@ -261,7 +307,7 @@ impl DnsNode {
     pub fn new(
         packet_plane: Arc<CorePacketPlane>,
         global_ctx: ArcGlobalCtx,
-        tun: DnsTunHandle,
+        tun: TunNicState,
     ) -> Self {
         let runtime = DnsNodeRuntime {
             rpc_addr: DNS_SERVER_RPC_ADDR.clone(),
@@ -282,11 +328,7 @@ impl DnsNode {
     pub fn start(&mut self) {
         let runtime = self.runtime.clone();
         self.task
-            .replace(CancellableTask::spawn(|token| async move {
-                runtime.elect.notify_one();
-                tokio::join!(runtime.run_election(token.clone()), runtime.run(token));
-            }));
-        self.runtime.mgr.register();
+            .replace(CancellableTask::spawn(|token| runtime.supervise(token)));
     }
 
     pub async fn stop(&mut self) -> io::Result<()> {
@@ -376,7 +418,7 @@ mod tests {
         let runtime = DnsNodeRuntime {
             rpc_addr: Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap(),
             mgr: DnsPeerMgr::new(packet_plane.clone(), global_ctx.clone()),
-            tun: DnsTunHandle::noop(),
+            tun: TunNicState::empty(),
             packet_plane,
             global_ctx,
             elect: Default::default(),
@@ -516,7 +558,7 @@ mod tests {
         let handle = tokio::spawn({
             let node = node.clone();
             let token = token.clone();
-            async move { node.run(token).await }
+            async move { node.run(token, node.global_ctx.subscribe()).await }
         });
 
         sleep(Duration::from_millis(50)).await;
@@ -544,7 +586,7 @@ mod tests {
         let handle = tokio::spawn({
             let node = node.clone();
             let token = token.clone();
-            async move { node.run(token).await }
+            async move { node.run(token, node.global_ctx.subscribe()).await }
         });
 
         sleep(Duration::from_millis(50)).await;
@@ -555,6 +597,43 @@ mod tests {
 
         token.cancel();
         tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
+    async fn supervise_follows_dns_disabled_patches() {
+        let (_instance, node) = build_test_runtime().await;
+        let addr = node.rpc_addr.socket_addrs(|| None).unwrap()[0];
+        let serving = async || tokio::net::TcpStream::connect(addr).await.is_ok();
+        let set_disabled = |disabled: bool| {
+            node.global_ctx.config.set_dns(Some(
+                easytier_core::config::dns::DnsConfig::try_from(
+                    easytier_proto::core_config::DnsConfigRaw {
+                        disabled: Some(disabled),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            ));
+            node.global_ctx
+                .issue_event(GlobalCtxEvent::ConfigPatched(InstanceConfigPatch::default()));
+        };
+
+        let token = CancellationToken::new();
+        let handle = tokio::spawn(node.clone().supervise(token.clone()));
+        wait_for_condition(serving, Duration::from_secs(5)).await;
+
+        set_disabled(true);
+        wait_for_condition(async || !serving().await, Duration::from_secs(5)).await;
+
+        set_disabled(false);
+        wait_for_condition(serving, Duration::from_secs(5)).await;
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .unwrap()
             .unwrap();
@@ -571,7 +650,7 @@ mod tests {
         let handle = tokio::spawn({
             let node = node.clone();
             let token = token.clone();
-            async move { node.run(token).await }
+            async move { node.run(token, node.global_ctx.subscribe()).await }
         });
 
         sleep(Duration::from_millis(50)).await;
@@ -599,7 +678,7 @@ mod tests {
         let handle = tokio::spawn({
             let node = node.clone();
             let token = token.clone();
-            async move { node.run(token).await }
+            async move { node.run(token, node.global_ctx.subscribe()).await }
         });
 
         tokio::time::timeout(2 * DNS_NODE_HEARTBEAT_INTERVAL, notified)

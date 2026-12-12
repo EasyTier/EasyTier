@@ -56,8 +56,8 @@ impl NativeTunRuntime {
     }
 
     #[cfg(feature = "magic-dns")]
-    pub(super) fn dns_handle(&self) -> super::DnsTunHandle {
-        super::DnsTunHandle::new(self.nic.clone())
+    pub(super) fn nic(&self) -> TunNicState {
+        self.nic.clone()
     }
 
     async fn install_mobile_tun(

@@ -1,14 +1,19 @@
-use std::sync::{Arc, OnceLock};
 #[cfg(feature = "magic-dns")]
-use std::{collections::BTreeSet, net::IpAddr};
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+
+#[cfg(all(feature = "magic-dns", not(mobile)))]
+use cidr::{Ipv4Inet, Ipv6Inet};
 
 #[cfg(not(mobile))]
 use easytier_core::instance::CorePacketPlane;
 use easytier_core::{gateway::dhcp::DhcpAddresses, host::packet::HostPacketReceiver};
 #[cfg(not(mobile))]
 use futures::FutureExt as _;
-#[cfg(any(not(mobile), feature = "magic-dns"))]
+#[cfg(not(mobile))]
 use tokio::sync::Notify;
+#[cfg(feature = "magic-dns")]
+use tokio::sync::watch;
 use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -34,29 +39,25 @@ impl NicCtxContainer {
 }
 
 #[derive(Clone)]
-pub(super) struct TunNicState {
+pub(crate) struct TunNicState {
     nic_ctx: Arc<Mutex<Option<NicCtxContainer>>>,
     receiver: Arc<OnceLock<Arc<Mutex<HostPacketReceiver>>>>,
     #[cfg(feature = "magic-dns")]
-    dns_ips: Arc<Mutex<BTreeSet<IpAddr>>>,
-    #[cfg(feature = "magic-dns")]
-    tun_ready: Arc<Notify>,
+    installed: watch::Sender<()>,
 }
 
 impl TunNicState {
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             nic_ctx: Arc::new(Mutex::new(None)),
             receiver: Arc::new(OnceLock::new()),
             #[cfg(feature = "magic-dns")]
-            dns_ips: Arc::new(Mutex::new(BTreeSet::new())),
-            #[cfg(feature = "magic-dns")]
-            tun_ready: Arc::new(Notify::new()),
+            installed: watch::Sender::new(()),
         }
     }
 
     #[cfg(all(feature = "magic-dns", not(mobile)))]
-    pub(super) async fn ifname(&self) -> Option<String> {
+    pub(crate) async fn ifname(&self) -> Option<String> {
         let nic = self.nic_ctx.lock().await;
         match nic.as_ref()? {
             NicCtxContainer::Active { nic_ctx } => nic_ctx.ifname().await,
@@ -64,31 +65,61 @@ impl TunNicState {
         }
     }
 
+    /// Makes each host address local to the current TUN device, if any.
     #[cfg(feature = "magic-dns")]
-    pub(super) async fn set_dns_ips(&self, ips: BTreeSet<IpAddr>) {
-        let mut dns_ips = self.dns_ips.lock().await;
-        let added: Vec<IpAddr> = ips.difference(&dns_ips).copied().collect();
-        let removed: Vec<IpAddr> = dns_ips.difference(&ips).copied().collect();
-        *dns_ips = ips;
-
+    pub(crate) async fn add_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
         let nic = self.nic_ctx.lock().await;
-        if let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() {
-            for ip in added {
-                if let Err(error) = nic_ctx.apply_dns_ip(ip).await {
-                    tracing::error!(?ip, ?error, "failed to add DNS address to TUN device");
-                }
-            }
-            for ip in removed {
-                if let Err(error) = nic_ctx.remove_dns_ip(ip).await {
-                    tracing::error!(?ip, ?error, "failed to remove DNS address from TUN device");
-                }
+        let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() else {
+            return;
+        };
+        let nic = nic_ctx.backend();
+        for ip in ips {
+            // The OS answers an address assigned to a mobile TUN by itself, so
+            // mobile routes it into the TUN for the userspace stack instead.
+            let result = cfg_select! {
+                mobile => match ip {
+                    IpAddr::V4(ip) => nic.add_route(ip, 32).await,
+                    IpAddr::V6(ip) => nic.add_ipv6_route(ip, 128).await,
+                },
+                _ => match ip {
+                    IpAddr::V4(ip) => nic.add_ip(ip, 32).await,
+                    IpAddr::V6(ip) => nic.add_ipv6(ip, 128).await,
+                },
+            };
+            if let Err(error) = result {
+                tracing::error!(?ip, ?error, "failed to add address to TUN device");
             }
         }
     }
 
     #[cfg(feature = "magic-dns")]
-    pub(super) async fn notified(&self) {
-        self.tun_ready.notified().await;
+    pub(crate) async fn remove_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let nic = self.nic_ctx.lock().await;
+        let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() else {
+            return;
+        };
+        let nic = nic_ctx.backend();
+        for ip in ips {
+            let result = cfg_select! {
+                mobile => match ip {
+                    IpAddr::V4(ip) => nic.remove_route(ip, 32).await,
+                    IpAddr::V6(ip) => nic.remove_ipv6_route(ip, 128).await,
+                },
+                _ => match ip {
+                    IpAddr::V4(ip) => nic.remove_ip(Some(Ipv4Inet::new_host(ip))).await,
+                    IpAddr::V6(ip) => nic.remove_ipv6(Some(Ipv6Inet::new_host(ip))).await,
+                },
+            };
+            if let Err(error) = result {
+                tracing::error!(?ip, ?error, "failed to remove address from TUN device");
+            }
+        }
+    }
+
+    #[cfg(feature = "magic-dns")]
+    /// Notifies each time a new TUN device replaces the current one.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
     }
 
     pub(super) fn install_receiver(&self, receiver: HostPacketReceiver) -> anyhow::Result<()> {
@@ -144,20 +175,9 @@ impl TunNicState {
 
     pub(super) async fn install(&self, nic: NicCtx) {
         self.stop().await;
-        #[cfg(feature = "magic-dns")]
-        {
-            let dns_ips = self.dns_ips.lock().await;
-            for &ip in dns_ips.iter() {
-                if let Err(error) = nic.apply_dns_ip(ip).await {
-                    tracing::error!(?ip, ?error, "failed to reapply DNS address to TUN device");
-                }
-            }
-            self.nic_ctx.lock().await.replace(NicCtxContainer::new(nic));
-        }
-        #[cfg(not(feature = "magic-dns"))]
         self.nic_ctx.lock().await.replace(NicCtxContainer::new(nic));
         #[cfg(feature = "magic-dns")]
-        self.tun_ready.notify_waiters();
+        self.installed.send_replace(());
     }
 }
 
