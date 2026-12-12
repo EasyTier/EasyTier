@@ -12,6 +12,11 @@
    - **Peer 间同步**：`RoutePeerInfo` 仅广播 `GetExportConfigResponse` 的 SHA-256 摘要，摘要变化时由 `DnsPeerMgr` 通过 `DnsPeerMgrRpc::GetExportConfig` 按需拉取。zones 直接以 `core_config.DnsZoneConfigRaw` 传输，不再有渲染后的 zone 文本往返；接收侧先用 core `ZoneConfig::try_from` 校验，再渲染并交给 Hickory 解析。
    - **同机选举与聚合**：每个实例运行 `DnsNode`，通过抢占本机 `DNS_SERVER_RPC_ADDR` 竞选出唯一 `DnsServer`；各 `DnsNode` 定期向 `DnsServer`（`DnsNodeMgr`）发送摘要/快照心跳，节点过期后自动清理。
    - **桌面端**：`#[cfg(all(feature = "tun", not(mobile)))]` 下按域将 DNS 写入系统（Linux `systemd-resolved` DBus、macOS `/etc/resolver`、Windows NRPT），并由 `DnsServer` 绑定 `addresses` / `listeners`。
+   - **Linux 普通 `/etc/resolv.conf`**：没有 `systemd-resolved` 时，退回 `ResolvConfConfigurator` 直接接管文件。普通 resolv.conf 不能按域分流，所以所有系统查询都会发往 Magic DNS，普通域名再由根 zone 转发到原上游。接管有前提：文件必须是普通文件，不能是 symlink，也不能被其他管理器管理；只能有一个上游；不能带 `trust-ad`、`no-reload`、`use-vc`。不满足时系统应用需要手工配置，虚拟网内的 Magic DNS 服务不受影响。
+     - 原文件会被 rename 到 `/etc/.easytier-dns/original.conf`，并写入 `recovery.json` 记录。被接管的文件头部带 ownership 标记，另有一行 `# EasyTier DNS servers:` 记录写入的 `addresses`。地址是可配置的，所以不能靠某个固定地址判断文件是否由 EasyTier 管理；没有这一行的旧文件按默认地址 `100.100.100.101` 判断。
+     - 同一时刻只有一个进程能接管：持有 `.easytier-dns/lock` 上排他 `flock` 的进程就是 owner。正常退出时，owner 把原文件 rename 回去；异常退出后，CLI 和 GUI 启动时会调用 `common::dns::recover_orphaned_system_dns()` 恢复。如果 owner 还活着，这个函数什么都不做。
+     - 根 zone 和全局 resolver 读取系统上游时统一经过 `common::dns::read_system_conf()`：发现文件已被接管，就不加锁地从 `recovery.json` 读出原内容。`recovery.json` 是先写临时文件再原子 rename 的，所以未当选的进程、刚接手的 `DnsServer` 以及全局 `RESOLVER` 都能拿到真实上游，不会把 Magic DNS 自己的地址当成上游。
+     - 如果文件被其他程序替换或改成 symlink，configurator 会把系统 DNS 交给新的写入者，此后不再写入，只打一次警告，`SystemDnsState` 不需要感知这件事；Magic DNS 记录照常提供。configurator 被关闭重建后（例如 TUN 重建）会重新判断是否可以接管。经常改写 `/etc/resolv.conf` 的系统建议使用 `systemd-resolved`。
    - **移动端（Android / iOS / macOS-NE / OHOS）**：`#[cfg(mobile)]` 下不直接 bind 系统虚拟地址，而是通过 `NicPacketFilter` + `tokio_smoltcp` 劫持目标为 `addresses` 的 UDP/TCP DNS 流量与 ICMP Echo，直接将抽象流/报文交给 Hickory（固定修订 `08f99330`）`Server`。
 
 ---

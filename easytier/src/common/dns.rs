@@ -13,8 +13,6 @@ use hickory_proto::rr::RData;
 #[cfg(feature = "dns-resolver")]
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
 #[cfg(feature = "dns-resolver")]
-use hickory_resolver::system_conf::read_system_conf;
-#[cfg(feature = "dns-resolver")]
 use hickory_resolver::{Resolver, TokioResolver};
 #[cfg(feature = "dns-resolver")]
 use once_cell::sync::Lazy;
@@ -33,6 +31,47 @@ use crate::{
 };
 #[cfg(feature = "dns-resolver")]
 use easytier_core::socket::{NetNamespace, tcp::TcpBindOptions, udp::UdpBindOptions};
+
+/// Restores system DNS taken over by an EasyTier process that is gone, such
+/// as after a crash. Any process can do this, whether or not it uses Magic DNS.
+pub fn recover_orphaned_system_dns() -> std::io::Result<()> {
+    #[cfg(all(
+        feature = "magic-dns",
+        feature = "tun",
+        not(mobile),
+        target_os = "linux"
+    ))]
+    {
+        use crate::dns::system::resolv_conf::{ResolvConfConfigurator, SYSTEM_RESOLV_CONF};
+        ResolvConfConfigurator::recover_orphaned(SYSTEM_RESOLV_CONF.into())?;
+    }
+    Ok(())
+}
+
+/// The system resolver configuration. A takeover of resolv.conf by any
+/// EasyTier process is seen through, so its own DNS address is never returned.
+#[cfg(feature = "dns-resolver")]
+fn read_system_conf() -> anyhow::Result<(ResolverConfig, ResolverOpts)> {
+    #[cfg(all(
+        feature = "magic-dns",
+        feature = "tun",
+        not(mobile),
+        target_os = "linux"
+    ))]
+    {
+        use crate::dns::system::resolv_conf::{ResolvConfConfigurator, SYSTEM_RESOLV_CONF};
+        Ok(ResolvConfConfigurator::read_system_conf(
+            SYSTEM_RESOLV_CONF.as_ref(),
+        )?)
+    }
+    #[cfg(not(all(
+        feature = "magic-dns",
+        feature = "tun",
+        not(mobile),
+        target_os = "linux"
+    )))]
+    Ok(hickory_resolver::system_conf::read_system_conf()?)
+}
 
 #[cfg(feature = "dns-resolver")]
 fn get_default_resolver_config() -> ResolverConfig {
