@@ -78,6 +78,12 @@ fn select_listener_response_from_rpc(
                 .listener_mapped_addr
                 .ok_or_else(|| missing_field("listener_mapped_addr"))?,
         ),
+        extra_listener_mapped_addrs: response
+            .extra_listener_mapped_addrs
+            .into_iter()
+            .map(SocketAddr::from)
+            .collect(),
+        supports_sym_observed_echo: response.supports_sym_observed_echo,
     })
 }
 
@@ -87,6 +93,12 @@ fn select_listener_response_to_rpc(
     SelectPunchListenerResponse {
         listener_mapped_addr: Some(response.listener_mapped_addr.into()),
         transaction_id: response.transaction_id,
+        extra_listener_mapped_addrs: response
+            .extra_listener_mapped_addrs
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        supports_sym_observed_echo: response.supports_sym_observed_echo,
     }
 }
 
@@ -108,6 +120,7 @@ fn hard_symmetric_request_to_rpc(request: SendPunchPacketHardSym) -> SendPunchPa
         transaction_id: request.transaction_id,
         port_index: request.port_index,
         round: request.round,
+        echo_observed_source: request.echo_observed_source,
     }
 }
 
@@ -119,6 +132,7 @@ fn easy_symmetric_request_to_rpc(request: SendPunchPacketEasySym) -> SendPunchPa
         base_port_num: request.base_port_num,
         max_port_num: request.max_port_num,
         is_incremental: request.is_incremental,
+        echo_observed_source: request.echo_observed_source,
     }
 }
 
@@ -396,6 +410,7 @@ fn hard_symmetric_request_from_rpc(
         transaction_id: input.transaction_id,
         port_index: input.port_index,
         round: input.round,
+        echo_observed_source: input.echo_observed_source,
     })
 }
 
@@ -412,6 +427,7 @@ fn easy_symmetric_request_from_rpc(
         base_port_num: input.base_port_num,
         max_port_num: input.max_port_num,
         is_incremental: input.is_incremental,
+        echo_observed_source: input.echo_observed_source,
     })
 }
 
@@ -599,9 +615,12 @@ mod tests {
         );
 
         let mapped_addr = "198.51.100.1:31001".parse().unwrap();
+        let extra_addr = "198.51.100.2:31001".parse().unwrap();
         let response = select_listener_response_to_rpc(CoreSelectPunchListenerResponse {
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
+            extra_listener_mapped_addrs: vec![extra_addr],
+            supports_sym_observed_echo: true,
         });
         let legacy_response =
             LegacySelectPunchListenerResponse::decode(response.encode_to_vec().as_slice()).unwrap();
@@ -611,6 +630,8 @@ mod tests {
         let response = select_listener_response_from_rpc(response).unwrap();
         assert_eq!(response.listener_mapped_addr, mapped_addr);
         assert_eq!(response.transaction_id, None);
+        assert!(response.extra_listener_mapped_addrs.is_empty());
+        assert!(!response.supports_sym_observed_echo);
     }
 
     #[test]
@@ -642,15 +663,20 @@ mod tests {
         );
 
         let mapped_addr: SocketAddr = "198.51.100.1:31001".parse().unwrap();
+        let extra_addr: SocketAddr = "198.51.100.2:31001".parse().unwrap();
         let core_response = CoreSelectPunchListenerResponse {
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
+            extra_listener_mapped_addrs: vec![extra_addr],
+            supports_sym_observed_echo: true,
         };
         let rpc_response = select_listener_response_to_rpc(core_response.clone());
         assert_eq!(
             SocketAddr::from(rpc_response.listener_mapped_addr.unwrap()),
             mapped_addr
         );
+        assert_eq!(rpc_response.extra_listener_mapped_addrs.len(), 1);
+        assert!(rpc_response.supports_sym_observed_echo);
         assert_eq!(
             select_listener_response_from_rpc(rpc_response).unwrap(),
             core_response
@@ -696,6 +722,7 @@ mod tests {
             transaction_id: 13,
             port_index: 17,
             round: 19,
+            echo_observed_source: true,
         };
 
         let rpc = hard_symmetric_request_to_rpc(request.clone());
@@ -714,6 +741,7 @@ mod tests {
         assert_eq!(rpc.transaction_id, 13);
         assert_eq!(rpc.port_index, 17);
         assert_eq!(rpc.round, 19);
+        assert!(rpc.echo_observed_source);
         assert_eq!(hard_symmetric_request_from_rpc(rpc).unwrap(), request);
     }
 
@@ -726,6 +754,7 @@ mod tests {
             base_port_num: 33000,
             max_port_num: 51,
             is_incremental: true,
+            echo_observed_source: true,
         };
 
         let rpc = easy_symmetric_request_to_rpc(request.clone());
@@ -745,6 +774,7 @@ mod tests {
         assert_eq!(rpc.base_port_num, 33000);
         assert_eq!(rpc.max_port_num, 51);
         assert!(rpc.is_incremental);
+        assert!(rpc.echo_observed_source);
         assert_eq!(easy_symmetric_request_from_rpc(rpc).unwrap(), request);
     }
 

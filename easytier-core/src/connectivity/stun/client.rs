@@ -186,6 +186,32 @@ pub(super) struct BindRequestResponse {
     latency_us: u32,
 }
 
+#[cfg(test)]
+impl BindRequestResponse {
+    pub(super) fn mock_for_test(
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+        mapped_socket_addr: Option<SocketAddr>,
+        real_ip_changed: bool,
+        real_port_changed: bool,
+    ) -> Self {
+        Self {
+            local_addr,
+            stun_server_addr: server_addr,
+            recv_from_addr: server_addr,
+            mapped_socket_addr,
+            changed_socket_addr: None,
+            change_ip: false,
+            change_port: false,
+            real_ip_changed,
+            real_port_changed,
+            latency_us: 1000,
+        }
+    }
+}
+
+const STUN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 struct StunClient<S> {
     stun_server: SocketAddr,
@@ -217,9 +243,9 @@ where
         &self,
         tids: &[u32],
         stun_host: &SocketAddr,
+        deadline: crate::foundation::time::Instant,
     ) -> anyhow::Result<(Message<Attribute>, SocketAddr)> {
         let mut now = crate::foundation::time::Instant::now();
-        let deadline = now + self.resp_timeout;
 
         while now < deadline {
             let mut receiver = self.stun_packet_receiver.lock().await;
@@ -283,8 +309,18 @@ where
         change_port: bool,
     ) -> anyhow::Result<BindRequestResponse> {
         let stun_host = self.stun_server;
-        let mut tids = Vec::new();
-        for _ in 0..self.req_repeat {
+        let start = Instant::now();
+        let overall_deadline = crate::foundation::time::Instant::now() + self.resp_timeout;
+        let attempts = self.req_repeat.max(1);
+        let mut tids = Vec::with_capacity(attempts as usize);
+        let mut last_err = None;
+
+        for attempt in 0..attempts {
+            let now = crate::foundation::time::Instant::now();
+            if now >= overall_deadline {
+                break;
+            }
+
             let tid = rand::random::<u32>();
             let mut message =
                 Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
@@ -293,33 +329,47 @@ where
                 .encode_into_bytes(message.clone())
                 .with_context(|| "encode stun message")?;
             tids.push(tid);
-            tracing::trace!(?message, ?bytes, tid, "send stun request");
+            tracing::trace!(?message, ?bytes, tid, attempt, "send stun request");
             self.socket.send_to(&bytes, stun_host).await?;
+
+            let attempt_deadline = if attempt + 1 < attempts {
+                (now + STUN_RETRY_INTERVAL).min(overall_deadline)
+            } else {
+                overall_deadline
+            };
+
+            match self
+                .wait_stun_response(&tids, &stun_host, attempt_deadline)
+                .await
+            {
+                Ok((message, recv_addr)) => {
+                    let changed_socket_addr = Self::extract_changed_addr(&message);
+                    let response = BindRequestResponse {
+                        local_addr: self.socket.local_addr()?,
+                        stun_server_addr: stun_host,
+                        recv_from_addr: recv_addr,
+                        mapped_socket_addr: Self::extract_mapped_addr(&message),
+                        changed_socket_addr,
+                        change_ip,
+                        change_port,
+                        real_ip_changed: stun_host.ip() != recv_addr.ip(),
+                        real_port_changed: stun_host.port() != recv_addr.port(),
+                        latency_us: start.elapsed().as_micros() as u32,
+                    };
+
+                    tracing::trace!(
+                        ?stun_host,
+                        ?recv_addr,
+                        ?changed_socket_addr,
+                        "finish stun bind request"
+                    );
+                    return Ok(response);
+                }
+                Err(err) => last_err = Some(err),
+            }
         }
 
-        let now = Instant::now();
-        let (message, recv_addr) = self.wait_stun_response(&tids, &stun_host).await?;
-        let changed_socket_addr = Self::extract_changed_addr(&message);
-        let response = BindRequestResponse {
-            local_addr: self.socket.local_addr()?,
-            stun_server_addr: stun_host,
-            recv_from_addr: recv_addr,
-            mapped_socket_addr: Self::extract_mapped_addr(&message),
-            changed_socket_addr,
-            change_ip,
-            change_port,
-            real_ip_changed: stun_host.ip() != recv_addr.ip(),
-            real_port_changed: stun_host.port() != recv_addr.port(),
-            latency_us: now.elapsed().as_micros() as u32,
-        };
-
-        tracing::trace!(
-            ?stun_host,
-            ?recv_addr,
-            ?changed_socket_addr,
-            "finish stun bind request"
-        );
-        Ok(response)
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("timed out waiting for STUN response")))
     }
 }
 
@@ -401,7 +451,7 @@ pub struct StunNatTypeDetectResult {
 }
 
 impl StunNatTypeDetectResult {
-    fn new(
+    pub(super) fn new(
         transport: StunTransport,
         source_addr: SocketAddr,
         stun_resps: Vec<BindRequestResponse>,
@@ -451,16 +501,28 @@ impl StunNatTypeDetectResult {
             == 1
     }
 
+    fn is_port_preserving_cone(&self) -> bool {
+        self.usable_stun_resp_count() >= 2
+            && self
+                .stun_resps
+                .iter()
+                .filter_map(|resp| resp.mapped_socket_addr.map(|addr| addr.port()))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1
+    }
+
     fn nat_type_udp(&self) -> NatType {
         if self.stun_server_count() < 2 {
             return NatType::Unknown;
         }
 
-        if self.is_cone() {
+        let is_cone = self.is_cone();
+        if is_cone || self.is_port_preserving_cone() {
             if self.has_ip_changed_resp() {
-                if self.is_open_internet() {
+                if is_cone && self.is_open_internet() {
                     NatType::OpenInternet
-                } else if self.is_no_pat() {
+                } else if is_cone && self.is_no_pat() {
                     NatType::NoPat
                 } else {
                     NatType::FullCone
@@ -1030,5 +1092,155 @@ mod tests {
             options.purpose,
             crate::socket::udp::UdpSocketPurpose::StunProbe
         );
+    }
+
+    fn udp_bind_resp(
+        server: &str,
+        mapped: Option<&str>,
+        real_ip_changed: bool,
+        real_port_changed: bool,
+    ) -> BindRequestResponse {
+        BindRequestResponse::mock_for_test(
+            "192.0.2.10:40000".parse().unwrap(),
+            server.parse().unwrap(),
+            mapped.map(|addr| addr.parse().unwrap()),
+            real_ip_changed,
+            real_port_changed,
+        )
+    }
+
+    #[test]
+    fn multi_wan_port_preserving_nat_is_classified_as_cone() {
+        let port_restricted = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), false, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.2:40000"), false, false),
+            ],
+        );
+        assert_eq!(port_restricted.nat_type(), NatType::PortRestricted);
+
+        let full_cone = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), true, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.2:40000"), false, false),
+            ],
+        );
+        assert_eq!(full_cone.nat_type(), NatType::FullCone);
+    }
+
+    #[test]
+    fn port_changing_keeps_symmetric_and_single_usable_is_not_port_preserving_cone() {
+        let mut sym = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40001"), false, false),
+                udp_bind_resp("192.0.2.2:3478", Some("198.51.100.1:40002"), false, false),
+            ],
+        );
+        assert_eq!(sym.nat_type(), NatType::Symmetric);
+        sym.extra_bind_test = Some(udp_bind_resp(
+            "192.0.2.3:3478",
+            Some("198.51.100.1:40003"),
+            false,
+            false,
+        ));
+        assert_eq!(sym.nat_type(), NatType::SymmetricEasyInc);
+
+        let single_usable = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            "192.0.2.10:40000".parse().unwrap(),
+            vec![
+                udp_bind_resp("192.0.2.1:3478", Some("198.51.100.1:40000"), false, false),
+                udp_bind_resp("192.0.2.2:3478", None, false, false),
+            ],
+        );
+        assert!(!single_usable.is_port_preserving_cone());
+    }
+
+    struct MockStunSocket {
+        local_addr: SocketAddr,
+        sent: std::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        drop_count: std::sync::atomic::AtomicUsize,
+        rx_tx: broadcast::Sender<StunPacket>,
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocket for MockStunSocket {
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().push((data.to_vec(), addr));
+            let drop_left = self.drop_count.load(std::sync::atomic::Ordering::Relaxed);
+            if drop_left > 0 {
+                self.drop_count
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(data.len());
+            }
+
+            let mut decoder = MessageDecoder::<Attribute>::new();
+            let req = decoder
+                .decode_from_bytes(data)
+                .expect("valid stun request")
+                .expect("complete stun request");
+            let mut resp = Message::<Attribute>::new(
+                MessageClass::SuccessResponse,
+                BINDING,
+                req.transaction_id(),
+            );
+            resp.add_attribute(Attribute::XorMappedAddress(
+                stun_codec::rfc5389::attributes::XorMappedAddress::new(
+                    "198.51.100.1:40000".parse().unwrap(),
+                ),
+            ));
+            let bytes = MessageEncoder::new().encode_into_bytes(resp).unwrap();
+            let _ = self.rx_tx.send(StunPacket { data: bytes, addr });
+            Ok(data.len())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_request_sends_single_packet_first_and_retries_only_after_timeout() {
+        let stun_addr: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+        let (rx_tx, rx) = broadcast::channel(16);
+        let socket = Arc::new(MockStunSocket {
+            local_addr: "192.0.2.10:40000".parse().unwrap(),
+            sent: std::sync::Mutex::new(Vec::new()),
+            drop_count: std::sync::atomic::AtomicUsize::new(0),
+            rx_tx: rx_tx.clone(),
+        });
+        let client = StunClient::new(stun_addr, socket.clone(), rx);
+        let resp = client.bind_request(false, false).await.unwrap();
+        assert_eq!(
+            resp.mapped_socket_addr,
+            Some("198.51.100.1:40000".parse().unwrap())
+        );
+        assert_eq!(socket.sent.lock().unwrap().len(), 1);
+
+        let (rx_tx2, rx2) = broadcast::channel(16);
+        let retry_socket = Arc::new(MockStunSocket {
+            local_addr: "192.0.2.10:40001".parse().unwrap(),
+            sent: std::sync::Mutex::new(Vec::new()),
+            drop_count: std::sync::atomic::AtomicUsize::new(1),
+            rx_tx: rx_tx2,
+        });
+        let mut retry_client = StunClient::new(stun_addr, retry_socket.clone(), rx2);
+        retry_client.resp_timeout = Duration::from_millis(1200);
+        let resp = retry_client.bind_request(false, false).await.unwrap();
+        assert_eq!(
+            resp.mapped_socket_addr,
+            Some("198.51.100.1:40000".parse().unwrap())
+        );
+        assert_eq!(retry_socket.sent.lock().unwrap().len(), 2);
     }
 }
