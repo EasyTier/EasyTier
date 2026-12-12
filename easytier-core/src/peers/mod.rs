@@ -13,6 +13,7 @@ pub mod public_ipv6;
 pub(crate) mod relay_peer_map;
 pub(crate) mod route;
 pub(crate) mod traffic_metrics;
+pub mod tunnel_admission;
 mod util;
 pub(crate) mod whitelist;
 

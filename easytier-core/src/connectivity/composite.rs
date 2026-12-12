@@ -13,7 +13,7 @@ use url::Url;
 use crate::{
     connectivity::{
         direct::DirectConnectorHost,
-        manual::{ManualConnectorHost, ManualInterfaceAddrs},
+        manual::{ExternalTunnelConnector, ManualConnectorHost, ManualInterfaceAddrs},
         transport::ConnectedByteStream,
     },
     proto::peer_rpc::GetIpListResponse,
@@ -150,6 +150,9 @@ pub struct ConnectorHostAdapter<S, E> {
     sockets: Arc<S>,
     environment: Arc<E>,
     interface_addrs: InterfaceAddrCache,
+    /// Instance-scoped transport that owns its sockets (for example iroh).
+    /// Consulted before the process-wide runtime.
+    external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
 
 impl<S, E> ConnectorHostAdapter<S, E> {
@@ -158,7 +161,16 @@ impl<S, E> ConnectorHostAdapter<S, E> {
             sockets,
             environment,
             interface_addrs: InterfaceAddrCache::new(INTERFACE_ADDR_CACHE_TTL),
+            external_tunnel_connector: None,
         }
+    }
+
+    pub fn with_external_tunnel_connector(
+        mut self,
+        connector: Arc<dyn ExternalTunnelConnector>,
+    ) -> Self {
+        self.external_tunnel_connector = Some(connector);
+        self
     }
 }
 
@@ -219,13 +231,21 @@ where
     E: ConnectorEnvironment,
 {
     fn supports_external_tunnel(&self, scheme: &str) -> bool {
-        self.sockets.supports_external_tunnel(scheme)
+        self.external_tunnel_connector
+            .as_ref()
+            .is_some_and(|connector| connector.supports_scheme(scheme))
+            || self.sockets.supports_external_tunnel(scheme)
     }
 
     async fn connect_external_tunnel(
         &self,
         url: &Url,
     ) -> anyhow::Result<Option<Box<dyn crate::tunnel::Tunnel>>> {
+        if let Some(connector) = &self.external_tunnel_connector
+            && connector.supports_scheme(url.scheme())
+        {
+            return Ok(Some(connector.connect(url).await?));
+        }
         self.sockets.connect_external_tunnel(url).await
     }
 
