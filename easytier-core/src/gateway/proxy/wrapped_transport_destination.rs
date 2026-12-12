@@ -13,9 +13,13 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore, connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost, listener::RunningListenerRegistry,
-    peers::peer_manager::PeerManagerCore, process_runtime::ProtectedTcpPortRegistry,
+    config::runtime::CoreRuntimeConfigStore,
+    connectivity::direct::DirectConnectorHost,
+    connectivity::hole_punch::tcp::TcpHolePunchHost,
+    gateway::relay::{REQUEST_SHUTDOWN_IDLE_TIMEOUT, RelayPolicy, ResponseWriteFailure},
+    listener::RunningListenerRegistry,
+    peers::peer_manager::PeerManagerCore,
+    process_runtime::ProtectedTcpPortRegistry,
     socket::SocketContext,
 };
 
@@ -299,20 +303,21 @@ where
         entry.set_state(TcpNatEntryState::Connected);
 
         let source = accepted.stream.stream;
-        match accepted.transport {
+        let policy = match accepted.transport {
             // A KCP source resets an abandoned response only after the peer has
-            // acknowledged its whole request; deliver it before closing.
-            WrappedTransportKind::Kcp => {
-                plan.acl_handler
-                    .copy_bidirection_with_acl_finishing_request(source, destination)
-                    .await
-            }
-            WrappedTransportKind::Quic => {
-                plan.acl_handler
-                    .copy_bidirection_with_acl(source, destination)
-                    .await
-            }
-        }
+            // acknowledged its whole request; deliver it before closing. A
+            // destination that answered and then stays silent is released by
+            // the response idle limit.
+            WrappedTransportKind::Kcp => RelayPolicy {
+                request_shutdown_idle: Some(REQUEST_SHUTDOWN_IDLE_TIMEOUT),
+                response_write_failure: ResponseWriteFailure::FinishRequestIf(|_| true),
+                ..Default::default()
+            },
+            WrappedTransportKind::Quic => RelayPolicy::default(),
+        };
+        plan.acl_handler
+            .copy_bidirection_with_acl(source, destination, policy)
+            .await
     }
 
     fn remove_entry(&self, id: uuid::Uuid) {

@@ -2,17 +2,16 @@ use super::codec::{
     AuthenticationMethod, ReplyError, Result, Socks5Command, SocksError, TargetAddr, consts,
     read_address,
 };
-use crate::foundation::time::{Duration, Instant, sleep_until};
-use crate::gateway::proxy::proxy_acl::{REQUEST_SHUTDOWN_GRACE, RESPONSE_DROPPED_LIMIT};
+use crate::gateway::relay::{
+    HALF_CLOSE_IDLE_TIMEOUT, RelayEnd, RelayPolicy, ResponseWriteFailure, relay_tcp,
+};
 use anyhow::Context;
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
-use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -607,10 +606,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     }
 }
 
-/// After either side sends EOF, the transfer is closed once neither direction
-/// makes progress for this long. A fully open transfer has no idle limit.
-const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Copy data between two peers
 /// Using 2 different generators, because they could be different structs with same traits.
 async fn transfer<I, O>(inbound: I, outbound: O) -> Result<()>
@@ -618,229 +613,31 @@ where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    let progress = TransferProgress::default();
-    let mut inbound = ProgressStream {
-        inner: inbound,
-        progress: &progress,
-        peer: Peer::Client,
+    let (mut inbound, mut outbound) = (inbound, outbound);
+    let policy = RelayPolicy {
+        half_close_idle: Some(HALF_CLOSE_IDLE_TIMEOUT),
+        response_write_failure: ResponseWriteFailure::FinishRequestIf(|err| {
+            err.kind() == io::ErrorKind::BrokenPipe
+        }),
+        ..Default::default()
     };
-    let mut outbound = ProgressStream {
-        inner: outbound,
-        progress: &progress,
-        peer: Peer::Destination,
-    };
-    let mut copy = pin!(tokio::io::copy_bidirectional(&mut inbound, &mut outbound));
-    let mut idle_deadline = Instant::now();
-    let mut idle_timer = None;
-    let mut dropped_timer = None;
 
-    // The copy forwards EOF and waits for the other peer to finish. A peer that
-    // never answers the EOF would otherwise hold both sockets forever.
-    let copied = poll_fn(|cx| {
-        if let Poll::Ready(ret) = copy.as_mut().poll(cx) {
-            return Poll::Ready(Some(ret));
-        }
-
-        // After the client dropped the response, the same copy only finishes
-        // the request, bounded from the drop instead of by idle time.
-        if let Some(deadline) = progress.response_dropped_deadline() {
-            let (timer, timer_deadline) =
-                dropped_timer.get_or_insert_with(|| (Box::pin(sleep_until(deadline)), deadline));
-            // The request shutdown moves the deadline earlier.
-            if *timer_deadline != deadline {
-                timer.as_mut().reset(deadline);
-                *timer_deadline = deadline;
-            }
-            return timer.as_mut().poll(cx).map(|()| None);
-        }
-
-        if !progress.half_closed() {
-            return Poll::Pending;
-        }
-
-        // Progress is only recorded while polling the copy above, so the
-        // deadline always follows the latest read, write or EOF.
-        if progress.take() {
-            idle_deadline = Instant::now() + HALF_CLOSE_IDLE_TIMEOUT;
-        }
-        let timer = idle_timer.get_or_insert_with(|| Box::pin(sleep_until(idle_deadline)));
-        // Progress only moves the deadline; the timer catches up when it fires.
-        while timer.as_mut().poll(cx).is_ready() {
-            if Instant::now() >= idle_deadline {
-                return Poll::Ready(None);
-            }
-            timer.as_mut().reset(idle_deadline);
-        }
-        Poll::Pending
-    })
-    .await;
-
-    match copied {
-        Some(Ok(res)) => info!("transfer closed ({}, {})", res.0, res.1),
-        Some(Err(err)) => error!("transfer error: {:?}", err),
-        None if progress.response_dropped_deadline().is_some() => info!(
-            "transfer closed while finishing the request after the client dropped the response"
-        ),
-        None => info!(
+    match relay_tcp(&mut inbound, &mut outbound, policy).await {
+        Ok(RelayEnd::Eof {
+            request_bytes,
+            response_bytes,
+        }) => info!("transfer closed ({}, {})", request_bytes, response_bytes),
+        Ok(RelayEnd::HalfCloseIdle) => info!(
             "transfer closed after half-close idle for {:?}",
             HALF_CLOSE_IDLE_TIMEOUT
         ),
+        Ok(RelayEnd::ResponseDrainExpired { .. }) => info!(
+            "transfer closed while finishing the request after the client dropped the response"
+        ),
+        Err(err) => error!("transfer error: {:?}", err),
     };
 
     Ok(())
-}
-
-/// Shared by both streams of one transfer.
-#[derive(Default)]
-struct TransferProgress {
-    half_closed: AtomicBool,
-    progressed: AtomicBool,
-    /// When writing the response to the client first failed.
-    response_dropped: OnceLock<Instant>,
-    /// When the request was shut down on the destination.
-    request_shutdown: OnceLock<Instant>,
-}
-
-impl TransferProgress {
-    fn drop_response(&self) {
-        if self.response_dropped.set(Instant::now()).is_ok() {
-            debug!("client dropped the response, finishing the request");
-        }
-    }
-
-    fn record_request_shutdown(&self) {
-        let _ = self.request_shutdown.set(Instant::now());
-    }
-
-    /// Once the client dropped the response, the transfer ends at the latest
-    /// `RESPONSE_DROPPED_LIMIT` after the drop, or `REQUEST_SHUTDOWN_GRACE`
-    /// after both the drop and the request shutdown.
-    fn response_dropped_deadline(&self) -> Option<Instant> {
-        let dropped = *self.response_dropped.get()?;
-        let limit = dropped + RESPONSE_DROPPED_LIMIT;
-        Some(match self.request_shutdown.get() {
-            Some(&shutdown) => limit.min(shutdown.max(dropped) + REQUEST_SHUTDOWN_GRACE),
-            None => limit,
-        })
-    }
-
-    fn record(&self) {
-        self.progressed.store(true, Ordering::Relaxed);
-    }
-
-    fn record_eof(&self) {
-        self.half_closed.store(true, Ordering::Relaxed);
-        self.record();
-    }
-
-    fn half_closed(&self) -> bool {
-        self.half_closed.load(Ordering::Relaxed)
-    }
-
-    /// Returns whether any progress was recorded since the last call.
-    fn take(&self) -> bool {
-        self.progressed.swap(false, Ordering::Relaxed)
-    }
-}
-
-/// The peer a stream of a transfer is connected to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Peer {
-    Client,
-    Destination,
-}
-
-/// Reports reads, writes and EOF of one side of a transfer.
-struct ProgressStream<'a, S> {
-    inner: S,
-    progress: &'a TransferProgress,
-    peer: Peer,
-}
-
-impl<S> ProgressStream<'_, S> {
-    /// Writes to a client that dropped the response are discarded.
-    fn discards_writes(&self) -> bool {
-        self.peer == Peer::Client && self.progress.response_dropped.get().is_some()
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for ProgressStream<'_, S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let filled = buf.filled().len();
-        let has_room = buf.remaining() > 0;
-        let ret = Pin::new(&mut this.inner).poll_read(cx, buf);
-
-        if let Poll::Ready(Ok(())) = ret {
-            if buf.filled().len() > filled {
-                this.progress.record();
-            } else if has_room {
-                this.progress.record_eof();
-            }
-        }
-        ret
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressStream<'_, S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.discards_writes() {
-            return Poll::Ready(Ok(buf.len()));
-        }
-        let ret = Pin::new(&mut this.inner).poll_write(cx, buf);
-
-        if let Poll::Ready(Ok(written)) = ret
-            && written > 0
-        {
-            this.progress.record();
-        } else if let Poll::Ready(Err(err)) = &ret
-            && this.peer == Peer::Client
-            && err.kind() == io::ErrorKind::BrokenPipe
-        {
-            // A client that sent its request and closed resets the socket
-            // when the response arrives, while the rest of the request may
-            // still be queued on it. Ending the copy here would truncate the
-            // request, so the response is discarded and the copy goes on.
-            this.progress.drop_response();
-            return Poll::Ready(Ok(buf.len()));
-        }
-        ret
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.discards_writes() {
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.discards_writes() {
-            return Poll::Ready(Ok(()));
-        }
-        let ret = Pin::new(&mut this.inner).poll_shutdown(cx);
-
-        if let Poll::Ready(Ok(())) = ret
-            && this.peer == Peer::Destination
-        {
-            this.progress.record_request_shutdown();
-        }
-        ret
-    }
 }
 
 // Fixes the issue "cannot borrow data in dereference of `Pin<&mut >` as mutable"
@@ -927,6 +724,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
+    use crate::foundation::time::{Duration, Instant};
+    use crate::gateway::relay::{REQUEST_SHUTDOWN_GRACE, RESPONSE_DROPPED_LIMIT};
 
     struct SimpleUserPassword {
         username: String,
