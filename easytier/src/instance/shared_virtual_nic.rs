@@ -79,11 +79,6 @@ impl SharedVirtualNic {
         self.valid.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(crate) fn ifcfg(&self) -> &SharedIfConfig {
-        &self.ifcfg
-    }
-
     pub fn nic(&self) -> Arc<Mutex<VirtualNic>> {
         self.nic.clone()
     }
@@ -620,11 +615,6 @@ impl SharedVirtualNicMember {
 
     pub fn shared_nic(&self) -> Arc<Mutex<SharedVirtualNic>> {
         self.shared_nic.clone()
-    }
-
-    /// Reads committed addresses without keeping this member registration alive.
-    pub(crate) async fn ipv4_addresses(&self) -> Arc<ArcSwap<BTreeSet<Ipv4Inet>>> {
-        self.shared_nic.lock().await.ipv4_addresses.clone()
     }
 
     pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error> {

@@ -82,6 +82,7 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
                 instance_id,
             );
         }
+        GlobalCtxEvent::PeerInfoUpdated(_) => {}
         GlobalCtxEvent::ListenerAddFailed(listener, msg) => {
             event!(warn, %listener, msg, "[{}] listener add failed", instance_id);
         }

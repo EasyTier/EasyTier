@@ -15,6 +15,7 @@ pub enum CoreEvent {
     PeerRemoved(PeerId),
     PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
     PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
+    PeerInfoUpdated(Vec<PeerId>),
     CredentialChanged,
 
     ManualConnecting {

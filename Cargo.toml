@@ -21,7 +21,7 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
-optionize = "0.5"
+optionize = "0.7.1"
 # Shared versions and sources; members select features and optional dependencies.
 anyhow = "1.0"
 arc-swap = "1.9"
@@ -52,10 +52,15 @@ gethostname = "1.1"
 guarden = "0.3"
 # Keep HMAC/SHA2 on digest 0.10, shared by stun_codec 0.4 and snow 0.10.
 # Upgrade this crypto family together when those upstream constraints move.
+hickory-net = { git = "https://github.com/hickory-dns/hickory-dns.git", rev = "08f99330b70700eb65a25e462792de247a2bbcea", default-features = false }
+hickory-proto = { git = "https://github.com/hickory-dns/hickory-dns.git", rev = "08f99330b70700eb65a25e462792de247a2bbcea", default-features = false }
+hickory-resolver = { git = "https://github.com/hickory-dns/hickory-dns.git", rev = "08f99330b70700eb65a25e462792de247a2bbcea", default-features = false }
+hickory-server = { git = "https://github.com/hickory-dns/hickory-dns.git", rev = "08f99330b70700eb65a25e462792de247a2bbcea", default-features = false }
 hmac = "0.12.1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
+indexmap = "2.14"
 indoc = "2.0.7"
 log = "0.4"
 mimalloc = "*"

@@ -51,16 +51,13 @@ pub struct SharedIfConfigClaims {
 }
 
 impl SharedIfConfigClaims {
-    fn ipv4_destinations(&self) -> impl Iterator<Item = (Ipv4Cidr, bool)> + '_ {
-        self.ipv4_addresses
-            .iter()
-            .map(|ip| (ip.network(), false))
-            .chain(
-                self.ipv4_routes
-                    .iter()
-                    .filter_map(|route| Ipv4Inet::new(route.address, route.prefix).ok())
-                    .map(|route| (route.network(), true)),
-            )
+    fn ipv4_destinations(&self) -> impl Iterator<Item = Ipv4Cidr> + '_ {
+        self.ipv4_addresses.iter().map(Ipv4Inet::network).chain(
+            self.ipv4_routes
+                .iter()
+                .filter_map(|route| Ipv4Inet::new(route.address, route.prefix).ok())
+                .map(|route| route.network()),
+        )
     }
 
     fn ipv6_destinations(&self) -> impl Iterator<Item = Ipv6Cidr> + '_ {
@@ -119,22 +116,14 @@ impl SharedIfConfig {
         member_id: SharedVirtualNicMemberId,
         claims: &SharedIfConfigClaims,
     ) -> anyhow::Result<()> {
-        let magic_dns = Ipv4Cidr::new(crate::instance::dns_server::MAGIC_DNS_FAKE_IP.parse()?, 32)?;
         for (other_id, other) in &self.member_claims {
             if *other_id == member_id {
                 continue;
             }
-            for (requested, requested_is_route) in claims.ipv4_destinations() {
-                if let Some((existing, _)) =
-                    other
-                        .ipv4_destinations()
-                        .find(|(existing, existing_is_route)| {
-                            !(requested_is_route
-                                && *existing_is_route
-                                && requested == magic_dns
-                                && *existing == magic_dns)
-                                && ipv4_cidrs_overlap(requested, *existing)
-                        })
+            for requested in claims.ipv4_destinations() {
+                if let Some(existing) = other
+                    .ipv4_destinations()
+                    .find(|existing| ipv4_cidrs_overlap(requested, *existing))
                 {
                     return Err(SharedIfConfigConflict {
                         requested: requested.to_string(),

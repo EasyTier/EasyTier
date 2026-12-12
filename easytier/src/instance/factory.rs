@@ -24,7 +24,7 @@ use super::{
 
 pub type NativeCoreInstance = CoreInstance<NativeInstanceHost>;
 #[cfg(all(feature = "management-rpc", feature = "tun"))]
-mod mobile_tun;
+pub(crate) mod mobile_tun;
 #[cfg(all(feature = "management-rpc", feature = "tun"))]
 pub use mobile_tun::MobileTunConfig;
 #[cfg(all(feature = "management-rpc", feature = "tun", mobile))]

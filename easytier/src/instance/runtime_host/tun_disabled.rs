@@ -28,6 +28,11 @@ impl NativeTunRuntime {
         Ok(())
     }
 
+    #[cfg(feature = "magic-dns")]
+    pub(super) fn dns_handle(&self) -> super::DnsTunHandle {
+        super::DnsTunHandle::new()
+    }
+
     pub(super) async fn prepare(&self, _packet_plane: Arc<CorePacketPlane>) -> anyhow::Result<()> {
         Ok(())
     }

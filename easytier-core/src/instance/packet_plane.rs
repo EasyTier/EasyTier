@@ -1,22 +1,17 @@
 use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
 
-use async_trait::async_trait;
-
 use crate::{
-    config::runtime::CoreRuntimeConfigStore,
-    gateway::magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource},
+    config::{PeerId, runtime::CoreRuntimeConfigStore},
     gateway::proxy::cidr_monitor::{ProxyCidrDiff, collect_proxy_cidr_diff},
     host::packet::HostPacket,
     peers::peer_manager::PeerManagerCore,
 };
 
 #[cfg(feature = "proxy-packet")]
-use crate::foundation::stats::{LabelSet, LabelType, MetricName};
+use crate::peers::{BoxNicPacketFilter, PacketRecvChan, peer_manager::PipelineRegistrationGuard};
+
 #[cfg(feature = "proxy-packet")]
-use crate::gateway::magic_dns::{
-    MagicDnsQueryResolver, MagicDnsResolverRegistration, MagicDnsResolverState,
-    magic_dns_packet_filter,
-};
+use crate::foundation::stats::{LabelSet, LabelType, MetricName};
 #[cfg(feature = "proxy-packet")]
 use crate::gateway::udp_broadcast::UdpBroadcastRelayStats;
 
@@ -107,34 +102,36 @@ impl CorePacketPlane {
     }
 
     #[cfg(feature = "proxy-packet")]
-    pub async fn register_magic_dns_resolver(
+    pub async fn register_nic_packet_filter(
         &self,
-        fake_ip: std::net::Ipv4Addr,
-        resolver: Arc<dyn MagicDnsQueryResolver>,
-    ) -> MagicDnsResolverRegistration {
-        let state = MagicDnsResolverState::new(
-            self.peer_manager.local_packet_sender(),
-            self.peer_manager.my_peer_id(),
-        );
-        let pipeline = self
-            .peer_manager
-            .add_managed_nic_packet_process_pipeline(magic_dns_packet_filter(
-                fake_ip,
-                resolver,
-                state.clone(),
-            ))
-            .await;
-        MagicDnsResolverRegistration::new(pipeline, state)
-    }
-}
-
-#[async_trait]
-impl MagicDnsRouteSource for CorePacketPlane {
-    async fn snapshot(&self) -> MagicDnsRouteSnapshot {
-        MagicDnsRouteSource::snapshot(self.peer_manager.as_ref()).await
+        filter: BoxNicPacketFilter,
+    ) -> PipelineRegistrationGuard {
+        self.peer_manager
+            .add_managed_nic_packet_process_pipeline(filter)
+            .await
     }
 
-    async fn revision(&self) -> quanta::Instant {
-        MagicDnsRouteSource::revision(self.peer_manager.as_ref()).await
+    #[cfg(feature = "proxy-packet")]
+    pub fn local_packet_sender(&self) -> PacketRecvChan {
+        self.peer_manager.local_packet_sender()
+    }
+
+    pub fn my_peer_id(&self) -> PeerId {
+        self.peer_manager.my_peer_id()
+    }
+
+    pub fn peer_rpc_mgr(&self) -> Arc<crate::peers::peer_rpc::PeerRpcManager> {
+        self.peer_manager.get_peer_rpc_mgr()
+    }
+
+    pub async fn route_peer_info(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<easytier_proto::peer_rpc::RoutePeerInfo> {
+        self.peer_manager.get_route().get_peer_info(peer_id).await
+    }
+
+    pub async fn list_routes(&self) -> Vec<easytier_proto::core_peer::peer::Route> {
+        self.peer_manager.list_route_snapshots().await
     }
 }

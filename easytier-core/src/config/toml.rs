@@ -11,7 +11,7 @@ pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig as PortForwardRu
 use anyhow::Context;
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
-use optionize::Optionizable;
+use optionize::Downgrade;
 use serde::{Deserialize, Serialize};
 
 use crate::proto::{
@@ -58,8 +58,8 @@ pub const DEFAULT_ET_DNS_ZONE: &str = "et.net.";
 
 pub use crate::proto::common::{Flags, FlagsPatch};
 
-// File and management inputs share these protobuf Raw messages.
-pub use crate::proto::core_config::{DnsConfigRaw as DnsConfig, DnsZoneConfigRaw as DnsZoneConfig};
+pub use super::dns::DnsConfig;
+pub use crate::proto::core_config::{DnsConfigRaw, DnsZoneConfigRaw};
 
 pub(crate) fn default_instance_name() -> String {
     "default".to_owned()
@@ -635,9 +635,6 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
-        if let Some(dns) = &config.dns {
-            super::dns::compile_dns(dns)?;
-        }
         config.secure_mode = config
             .secure_mode
             .take()

@@ -5,7 +5,6 @@
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod dataplane;
 pub mod dhcp;
-pub mod magic_dns;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod port_forward;
 pub mod proxy;
@@ -30,5 +29,9 @@ pub use dataplane::{
 };
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use port_forward::{PortForwardAdapter, PreparedPortForwards};
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub use smoltcp::tokio_smoltcp;
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub use smoltcp::{HijackPacketFilter, HijackStack};
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use socks5::Socks5GatewayAdapter;

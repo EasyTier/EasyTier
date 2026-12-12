@@ -56,5 +56,6 @@ fn event_kind(event: &CoreEvent) -> &'static str {
         CoreEvent::VpnPortalClientConnected { .. } => "vpn_portal_client_connected",
         CoreEvent::VpnPortalClientDisconnected { .. } => "vpn_portal_client_disconnected",
         CoreEvent::GatewayPortForwardAdded(_) => "gateway_port_forward_added",
+        CoreEvent::PeerInfoUpdated(_) => "peer_info_updated",
     }
 }

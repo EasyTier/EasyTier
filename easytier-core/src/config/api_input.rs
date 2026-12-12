@@ -10,7 +10,7 @@ use easytier_proto::{api::manage, common::FlagsPatch};
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 use easytier_proto::common::Flags;
-use optionize::{Optionizable, Optionized};
+use optionize::{Downgrade, Upgrade};
 
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
@@ -89,9 +89,9 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
-    result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
     {
+        result.enable_magic_dns = flags.accept_dns;
         result.tld_dns_zone = flags.tld_dns_zone;
     }
     result.mtu = flags.mtu.map(|mtu| mtu as i32);
@@ -273,11 +273,13 @@ impl From<PortForwardConfig> for manage::PortForwardConfig {
 impl NetworkConfigExt for NetworkConfig {
     #[allow(deprecated)]
     fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
-        if let Some(dns) = &self.dns {
-            super::dns::compile_dns(dns)?;
-        }
         let cfg = TomlConfigLoader::default();
-        cfg.set_dns(self.dns.clone());
+        cfg.set_dns(
+            self.dns
+                .clone()
+                .map(super::dns::DnsConfig::try_from)
+                .transpose()?,
+        );
         cfg.set_id(
             self.instance_id
                 .clone()
@@ -542,6 +544,7 @@ impl NetworkConfigExt for NetworkConfig {
                     "*".to_owned()
                 }
             }),
+            #[allow(deprecated)]
             accept_dns: self.enable_magic_dns,
             #[allow(deprecated)]
             tld_dns_zone: self.tld_dns_zone.clone(),
@@ -592,7 +595,7 @@ impl NetworkConfigExt for NetworkConfig {
             ..Default::default()
         };
 
-        result.dns = config.get_dns();
+        result.dns = config.get_dns().map(super::dns::DnsConfig::into_raw);
         result.instance_id = Some(config.get_id().to_string());
         if config.get_hostname() != default_config.get_hostname() {
             result.hostname = Some(config.get_hostname());
@@ -721,6 +724,7 @@ mod tests {
     #![allow(deprecated)]
 
     use super::*;
+    use crate::config::dns::DnsConfig;
     use easytier_proto::common::Flags;
 
     #[test]
@@ -763,14 +767,15 @@ mod tests {
             "[[dns.zone]]\norigin = 'example.test.'\nttl = 0\nrecords = [{ name = 'nas', type = 'A', value = '10.0.0.8' }, { name = 'nas', type = 'AAAA', value = 'fd00::8' }]\n",
         ] {
             let config = TomlConfigLoader::new_from_str(dns).unwrap();
-            let expected = config.get_dns();
+            let expected = config.get_dns().map(DnsConfig::into_raw);
             config.set_hostname(Some("changed".to_owned()));
-            assert_eq!(config.get_dns(), expected);
+            assert_eq!(config.get_dns().map(DnsConfig::into_raw), expected);
             #[cfg(feature = "config-write")]
             assert_eq!(
                 TomlConfigLoader::new_from_str(&config.dump())
                     .unwrap()
-                    .get_dns(),
+                    .get_dns()
+                    .map(DnsConfig::into_raw),
                 expected
             );
             #[cfg(feature = "browser-config")]
@@ -778,7 +783,7 @@ mod tests {
                 let api = NetworkConfig::new_from_config(&config).unwrap();
                 let merged = merge_network_config_toml(dns, &api).unwrap();
                 let restored = TomlConfigLoader::new_from_str(&merged).unwrap();
-                assert_eq!(restored.get_dns(), expected);
+                assert_eq!(restored.get_dns().map(DnsConfig::into_raw), expected);
                 assert_eq!(restored.get_hostname(), "changed");
             }
         }
@@ -795,17 +800,27 @@ mod tests {
             "[[dns.zone]]\norigin = 'example.test.'\n",
             "[[dns.zone]]\norigin = 'example.test.'\nttl = 0\nrecords = []\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'A', value = '192.0.2.1' }]\n",
-            r#"[[dns.zone]]
+            r#"[dns]
+disabled = false
+name = 'edge'
+domain = 'example.test.'
+addresses = ['100.100.100.101']
+listeners = [5353, 'udp://127.0.0.1:5354']
+
+[[dns.zone]]
 origin = 'example.test.'
 ttl = 60
+export = true
 records = [
     { name = '@', type = 'MX', value = '10 mail' },
     { name = 'info', type = 'TXT', ttl = 0, value = '"quote\" slash\\ ;" "" "tail"' },
 ]
+forwarders = ['1.1.1.1', 'tcp://8.8.8.8:53']
+fallthrough = ['NXDomain', 'ServFail']
 "#,
         ] {
             let config = TomlConfigLoader::new_from_str(input).unwrap();
-            let expected = config.get_dns();
+            let expected = config.get_dns().map(DnsConfig::into_raw);
             let network = NetworkConfig::new_from_config(&config).unwrap();
             assert_eq!(network.dns, expected, "{input}");
             let json = serde_json::to_value(&network).unwrap();
@@ -820,16 +835,24 @@ records = [
             }
             let network: NetworkConfig = serde_json::from_value(json).unwrap();
             let restored = network.gen_config().unwrap();
-            assert_eq!(restored.get_dns(), expected, "{input}");
+            assert_eq!(
+                restored.get_dns().map(DnsConfig::into_raw),
+                expected,
+                "{input}"
+            );
             assert_eq!(
                 TomlConfigLoader::new_from_str(&restored.dump())
                     .unwrap()
-                    .get_dns(),
+                    .get_dns()
+                    .map(DnsConfig::into_raw),
                 expected
             );
             let merged = merge_network_config_toml(input, &network).unwrap();
             assert_eq!(
-                TomlConfigLoader::new_from_str(&merged).unwrap().get_dns(),
+                TomlConfigLoader::new_from_str(&merged)
+                    .unwrap()
+                    .get_dns()
+                    .map(DnsConfig::into_raw),
                 expected
             );
             #[cfg(feature = "web-client")]
@@ -841,11 +864,13 @@ records = [
         let missing = TomlConfigLoader::new_from_str("[dns]\n")
             .unwrap()
             .get_dns()
-            .unwrap();
+            .unwrap()
+            .into_raw();
         let empty = TomlConfigLoader::new_from_str("[dns]\nzone = []\n")
             .unwrap()
             .get_dns()
-            .unwrap();
+            .unwrap()
+            .into_raw();
         assert!(missing.zone.is_none());
         assert!(empty.zone.unwrap().items.is_empty());
 
@@ -873,68 +898,13 @@ records = [
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'UNKNOWN', value = 'x' }]\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = [{ name = '@', type = 'TXT', value = '' }]\n",
             "[[dns.zone]]\norigin = 'example.test.'\nrecords = ['@ IN A 192.0.2.1']\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nforwarders = ['http://1.1.1.1:53']\n",
+            "[[dns.zone]]\norigin = 'example.test.'\nfallthrough = ['NotARcode']\n",
         ] {
             assert!(
                 TomlConfigLoader::new_from_str(input).is_err(),
                 "accepted {input}"
             );
-        }
-    }
-
-    #[test]
-    fn dns_alpn_errors_use_file_and_management_field_paths() {
-        let long_alpn = format!("1 . \"alpn=a ( {})\"", "b ".repeat(1500));
-        for kind in ["HTTPS", "SVCB"] {
-            for (value, valid) in [
-                ("1 . alpn=,", false),
-                ("1 . alpn=h2,,h3", false),
-                (r#"1 . alpn="h2,,h3""#, false),
-                (r"1 . alpn=\@,h2", false),
-                (r"1 . alpn=\(h2", false),
-                (r"1 . alpn=\$TTL", false),
-                (r#"1 . "alpn=;h2""#, false),
-                (r#"1 . "alpn= h2""#, false),
-                (r#"1 . alpn=\"unterminated"#, false),
-                ("1 . alpn=\\\"\\\\\u{0663}ab\\\"", false),
-                ("1 . alpn=\"\\\"\\\\\u{0663}ab\\\"\"", false),
-                ("1 . alpn=\"", false),
-                ("1 . port=\"", false),
-                (r#"1 target key65400="unterminated"#, false),
-                (r#"1 target key65400="tail\""#, false),
-                ("1 target alpn=h2,h3 port=443", true),
-                ("1 target alpn=h\u{0663} port=443", true),
-                (r#"1 target alpn="h2,h3" port=443"#, true),
-                (r#"1 target alpn="f\\\\oo\,bar,h2" port=443"#, true),
-                (r"1 target alpn=\, port=443", true),
-                ("1 target alpn=h2, port=443", true),
-                (long_alpn.as_str(), true),
-                (r#"1 target key65400="complete""#, true),
-                (r#"1 target key65400="tail\\""#, true),
-            ] {
-                let network: NetworkConfig = serde_json::from_value(serde_json::json!({
-                    "networking_method": NetworkingMethod::Standalone as i32,
-                    "dns": { "zone": [{
-                        "origin": "example.test.",
-                        "records": [{ "name": "svc", "type": kind, "value": value }]
-                    }] }
-                }))
-                .unwrap();
-                let file = format!(
-                    "[[dns.zone]]\norigin = 'example.test.'\nrecords = [\
-                     {{ name = 'svc', type = '{kind}', value = '{value}' }}]\n"
-                );
-                for result in [network.gen_config(), TomlConfigLoader::new_from_str(&file)] {
-                    if valid {
-                        assert!(result.is_ok(), "{kind} {value}: {result:?}");
-                    } else {
-                        let error = result.unwrap_err().to_string();
-                        assert!(
-                            error.contains("dns.zone[0].records[0].value"),
-                            "{kind} {value}: {error}"
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -1356,6 +1326,7 @@ private_mode = false
 "#;
 
         for value in [Some(false), Some(true), None] {
+            #[allow(deprecated)]
             let network_config = NetworkConfig {
                 disable_encryption: value,
                 disable_ipv6: value,

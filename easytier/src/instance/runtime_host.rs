@@ -16,8 +16,6 @@ mod dhcp;
 mod event_journal;
 mod implementation;
 #[cfg(feature = "tun")]
-mod magic_dns;
-#[cfg(feature = "tun")]
 mod tun_common;
 #[cfg(not(feature = "tun"))]
 #[path = "runtime_host/tun_disabled.rs"]
@@ -31,9 +29,65 @@ mod tun_runtime;
 
 use super::runtime_executor::NativeInstanceExecutor;
 use event_journal::EventJournal;
-#[cfg(feature = "tun")]
-use magic_dns::MagicDnsRuntime;
 use tun_runtime::NativeTunRuntime;
+
+#[cfg(feature = "magic-dns")]
+#[derive(Clone)]
+pub(crate) struct DnsTunHandle {
+    #[cfg(feature = "tun")]
+    nic: tun_common::TunNicState,
+}
+
+#[cfg(feature = "magic-dns")]
+impl std::fmt::Debug for DnsTunHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsTunHandle").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "magic-dns")]
+impl DnsTunHandle {
+    #[cfg(feature = "tun")]
+    fn new(nic: tun_common::TunNicState) -> Self {
+        Self { nic }
+    }
+
+    #[cfg(not(feature = "tun"))]
+    fn new() -> Self {
+        Self {}
+    }
+
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        #[cfg(feature = "tun")]
+        {
+            Self::new(tun_common::TunNicState::empty())
+        }
+        #[cfg(not(feature = "tun"))]
+        {
+            Self::new()
+        }
+    }
+
+    #[cfg(all(feature = "tun", not(mobile)))]
+    pub(crate) async fn ifname(&self) -> Option<String> {
+        self.nic.ifname().await
+    }
+
+    pub(crate) async fn set_dns_ips(&self, ips: std::collections::BTreeSet<std::net::IpAddr>) {
+        #[cfg(feature = "tun")]
+        self.nic.set_dns_ips(ips).await;
+        #[cfg(not(feature = "tun"))]
+        let _ = ips;
+    }
+
+    pub(crate) async fn notified(&self) {
+        #[cfg(feature = "tun")]
+        self.nic.notified().await;
+        #[cfg(not(feature = "tun"))]
+        std::future::pending::<()>().await;
+    }
+}
 
 pub(crate) struct NativeInstanceRuntimeHost {
     global_ctx: ArcGlobalCtx,
@@ -41,6 +95,10 @@ pub(crate) struct NativeInstanceRuntimeHost {
     cancel: CancellationToken,
     event_journal: EventJournal,
     tun: NativeTunRuntime,
+    #[cfg(feature = "magic-dns")]
+    dns: Arc<Mutex<Option<crate::dns::node::DnsNode>>>,
+    #[cfg(all(feature = "magic-dns", feature = "management"))]
+    dns_reconcile_task: Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
     executor: Option<Arc<NativeInstanceExecutor>>,
 }
 
@@ -77,8 +135,42 @@ impl NativeInstanceRuntimeHost {
             operation: Arc::new(Mutex::new(())),
             cancel,
             tun,
+            #[cfg(feature = "magic-dns")]
+            dns: Arc::new(Mutex::new(None)),
+            #[cfg(all(feature = "magic-dns", feature = "management"))]
+            dns_reconcile_task: Mutex::new(None),
             executor,
         })
+    }
+
+    #[cfg(feature = "magic-dns")]
+    async fn reconcile_dns_state(
+        dns: &Mutex<Option<crate::dns::node::DnsNode>>,
+        global_ctx: &ArcGlobalCtx,
+        packet_plane: &Arc<CorePacketPlane>,
+        tun: DnsTunHandle,
+    ) {
+        let mut dns = dns.lock().await;
+        let disabled = global_ctx.config.get_dns().is_some_and(|dns| dns.disabled);
+        match (disabled, dns.is_some()) {
+            (false, false) => {
+                let mut node =
+                    crate::dns::node::DnsNode::new(packet_plane.clone(), global_ctx.clone(), tun);
+                node.start();
+                *dns = Some(node);
+            }
+            (true, true) => Self::stop_dns_node(&mut dns).await,
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "magic-dns")]
+    async fn stop_dns_node(dns: &mut Option<crate::dns::node::DnsNode>) {
+        if let Some(mut node) = dns.take()
+            && let Err(error) = node.stop().await
+        {
+            tracing::error!(?error, "failed to stop DnsNode");
+        }
     }
 
     async fn prepare_runtime(
@@ -87,6 +179,51 @@ impl NativeInstanceRuntimeHost {
     ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
         self.event_journal.start(self.cancel.clone()).await;
         self.tun.prepare(packet_plane.clone()).await?;
+        #[cfg(feature = "magic-dns")]
+        {
+            Self::reconcile_dns_state(
+                &self.dns,
+                &self.global_ctx,
+                &packet_plane,
+                self.tun.dns_handle(),
+            )
+            .await;
+            #[cfg(feature = "management")]
+            {
+                let mut subscriber = self.global_ctx.subscribe();
+                let cancel = self.cancel.clone();
+                let dns = self.dns.clone();
+                let global_ctx = self.global_ctx.clone();
+                let packet_plane = packet_plane.clone();
+                let tun = self.tun.dns_handle();
+                let task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            event = subscriber.recv() => match event {
+                                Ok(crate::common::global_ctx::GlobalCtxEvent::ConfigPatched(patch))
+                                    if patch.dns.is_some() =>
+                                {
+                                    Self::reconcile_dns_state(
+                                        &dns,
+                                        &global_ctx,
+                                        &packet_plane,
+                                        tun.clone(),
+                                    )
+                                    .await;
+                                }
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                    }
+                });
+                self.dns_reconcile_task
+                    .lock()
+                    .await
+                    .replace(tokio_util::task::AbortOnDropHandle::new(task));
+            }
+        }
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -95,6 +232,15 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        #[cfg(all(feature = "magic-dns", feature = "management"))]
+        if let Some(task) = self.dns_reconcile_task.lock().await.take() {
+            let _ = task.await;
+        }
+        #[cfg(feature = "magic-dns")]
+        {
+            let mut dns = self.dns.lock().await;
+            Self::stop_dns_node(&mut dns).await;
+        }
         self.event_journal.stop().await;
         self.tun.shutdown().await;
     }
@@ -140,6 +286,11 @@ impl NativeInstanceRuntimeHost {
         if patch.disable_relay_data.is_some() || patch.prefer_peer_relay.is_some() {
             self.global_ctx.set_flags(config.peer.flags.clone());
         }
+        if patch.dns.is_some() {
+            self.global_ctx
+                .config
+                .set_dns(Some(config.peer.dns.clone()));
+        }
     }
 
     pub(crate) fn subscribe_event(&self) -> crate::common::global_ctx::EventBusSubscriber {
@@ -172,15 +323,54 @@ impl NativeInstanceRuntimeHost {
     ) -> (
         crate::instance::shared_virtual_nic::SharedIfConfigClaims,
         Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
-        bool,
+        crate::instance::factory::mobile_tun::MobileDnsClaims,
     ) {
+        #[cfg(feature = "magic-dns")]
+        let dns = {
+            let cfg = self.global_ctx.config.get_dns().unwrap_or_default();
+            if cfg.disabled {
+                Default::default()
+            } else {
+                let mut route_ips = std::collections::BTreeSet::new();
+                let mut server_ips = Vec::new();
+                for endpoint in cfg.addresses.iter().flat_map(|addr| addr.endpoints()) {
+                    let ip = endpoint.ip();
+                    if ip.is_unspecified() {
+                        continue;
+                    }
+                    route_ips.insert(ip);
+                    if endpoint.port() == Some(53) && !server_ips.contains(&ip) {
+                        server_ips.push(ip);
+                    }
+                }
+                let search_domains: Vec<String> = (!cfg.domain.is_root())
+                    .then(|| cfg.domain.to_string().trim_end_matches('.').to_owned())
+                    .into_iter()
+                    .collect();
+                let mut match_domains = search_domains.clone();
+                for zone in &cfg.zones {
+                    if !zone.origin.is_root() {
+                        let domain = zone.origin.to_string().trim_end_matches('.').to_owned();
+                        if !match_domains.contains(&domain) {
+                            match_domains.push(domain);
+                        }
+                    }
+                }
+                crate::instance::factory::mobile_tun::MobileDnsClaims {
+                    route_ips,
+                    server_ips,
+                    search_domains,
+                    match_domains,
+                }
+            }
+        };
+        #[cfg(not(feature = "magic-dns"))]
+        let dns = Default::default();
         (
             crate::instance::virtual_nic::NicCtx::mobile_tun_claims(&self.global_ctx, packet_plane)
                 .await,
             self.tun.current_mobile_tun_claims().await,
-            cfg!(feature = "magic-dns")
-                && self.global_ctx.get_flags().accept_dns
-                && self.global_ctx.get_ipv4().is_some(),
+            dns,
         )
     }
 

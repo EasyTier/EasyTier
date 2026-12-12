@@ -1276,7 +1276,7 @@ async fn run_main(
     )?;
 
     #[cfg(target_os = "linux")]
-    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+    if let Err(error) = crate::common::dns::recover_orphaned_system_dns() {
         log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
     }
 

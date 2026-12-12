@@ -1025,7 +1025,7 @@ pub fn run_gui() -> std::process::ExitCode {
     easytier::utils::init_crypto_provider();
 
     #[cfg(target_os = "linux")]
-    if let Err(error) = easytier::instance::dns_server::recover_system_dns_at_startup() {
+    if let Err(error) = easytier::common::dns::recover_orphaned_system_dns() {
         eprintln!("Could not restore system DNS before startup: {error}");
     }
 

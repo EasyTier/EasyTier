@@ -901,15 +901,6 @@ pub enum NicBackend {
 }
 
 impl NicBackend {
-    pub(crate) async fn shared_ipv4_addresses(
-        &self,
-    ) -> Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>> {
-        match self {
-            Self::Dedicated(_) => None,
-            Self::Shared(member) => Some(member.ipv4_addresses().await),
-        }
-    }
-
     pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error> {
         match self {
             Self::Dedicated(nic) => nic.lock().await.create_dev().await,
@@ -1097,13 +1088,6 @@ impl NicCtx {
         VirtualNicConfig::new(dev_name, mtu, global_ctx.net_ns.clone())
     }
 
-    pub(crate) fn shared_route_backend_for_dns(&self) -> Option<NicBackend> {
-        match self.backend {
-            NicBackend::Dedicated(_) => None,
-            NicBackend::Shared(_) => Some(self.backend.clone()),
-        }
-    }
-
     fn new_with_backend(
         global_ctx: ArcGlobalCtx,
         packet_plane: Arc<CorePacketPlane>,
@@ -1163,6 +1147,11 @@ impl NicCtx {
 
     pub async fn ifname(&self) -> Option<String> {
         self.backend.ifname().await
+    }
+
+    #[cfg(feature = "magic-dns")]
+    pub(crate) fn backend(&self) -> &NicBackend {
+        &self.backend
     }
 
     pub(crate) async fn shutdown(&mut self) {

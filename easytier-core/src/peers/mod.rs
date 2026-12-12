@@ -8,7 +8,7 @@ pub mod error;
 pub mod foreign_network;
 pub mod peer_center;
 pub mod peer_manager;
-pub(crate) mod peer_rpc;
+pub mod peer_rpc;
 pub mod public_ipv6;
 pub(crate) mod relay_peer_map;
 pub(crate) mod route;
@@ -97,11 +97,6 @@ impl PeerPacketEnvelope {
 pub struct PacketRecvChan(tokio::sync::mpsc::Sender<PeerPacketEnvelope>);
 
 impl PacketRecvChan {
-    #[cfg(feature = "proxy-packet")]
-    pub(crate) fn try_send(&self, packet: ZCPacket) -> bool {
-        self.0.try_send(PeerPacketEnvelope::local(packet)).is_ok()
-    }
-
     /// Injects a packet produced by a local subsystem. Local injection never carries
     /// the privileges of an attached peer connection.
     pub async fn send(&self, packet: ZCPacket) -> Result<(), SendError<ZCPacket>> {
