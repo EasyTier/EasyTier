@@ -86,7 +86,7 @@ struct NoiseHandshakeResult {
     peer_identity_type: PeerIdentityType,
     remote_network_name: String,
 
-    secret_digest: Vec<u8>,
+    secret_digest: NetworkSecretDigest,
 
     // foreign network manager use this to verify peer.
     // the challenge will be sent to authorized peer and compare the proof against it.
@@ -903,13 +903,16 @@ impl PeerConn {
             .secret_proof(&handshake_hash_for_proof)
             .map(|mac| mac.finalize().into_bytes().to_vec());
 
-        let secret_digest = self.context.secret_digest(&network);
+        // Send a full digest even without a network secret, so servers that
+        // expect exactly 32 bytes can read it.
+        let secret_digest =
+            Self::noise_secret_digest_from_msg3(&self.context.secret_digest(&network))?;
 
         let msg3_pb = PeerConnNoiseMsg3Pb {
             a_conn_id_echo: Some(a_conn_id.into()),
             b_conn_id_echo: msg2_pb.b_conn_id,
             secret_proof_32,
-            secret_digest: secret_digest.clone(),
+            secret_digest: secret_digest.to_vec(),
         };
         self.send_noise_msg(
             msg3_pb,
@@ -992,6 +995,24 @@ impl PeerConn {
             secret_digest,
             client_secret_proof: None,
             remote_features: msg2_pb.features,
+        })
+    }
+
+    /// Converts the secret digest carried by Noise msg3 into a full network digest.
+    ///
+    /// An initiator without a network secret sends an empty digest when HMAC
+    /// digests are enabled. Treat it like the all-zero digest, which already
+    /// means "no digest". Any other length is malformed.
+    fn noise_secret_digest_from_msg3(digest: &[u8]) -> Result<NetworkSecretDigest, Error> {
+        if digest.is_empty() {
+            return Ok(NetworkSecretDigest::default());
+        }
+
+        NetworkSecretDigest::try_from(digest).map_err(|_| {
+            Error::WaitRespError(format!(
+                "invalid network secret digest length: {}",
+                digest.len()
+            ))
         })
     }
 
@@ -1166,6 +1187,7 @@ impl PeerConn {
                 "noise msg3 b_conn_id mismatch".to_owned(),
             ));
         }
+        let secret_digest = Self::noise_secret_digest_from_msg3(&msg3_pb.secret_digest)?;
 
         let remote_static = hs
             .get_remote_static()
@@ -1211,7 +1233,7 @@ impl PeerConn {
             secure_auth_level,
             peer_identity_type,
             remote_network_name,
-            secret_digest: msg3_pb.secret_digest,
+            secret_digest,
             client_secret_proof: msg3_pb.secret_proof_32.as_ref().map(|p| SecretProof {
                 challenge: handshake_hash_for_proof,
                 proof: p.clone(),
@@ -1229,7 +1251,7 @@ impl PeerConn {
             network_name: noise.remote_network_name.clone(),
 
             features: noise.remote_features.clone(),
-            network_secret_digest: noise.secret_digest.clone(),
+            network_secret_digest: noise.secret_digest.to_vec(),
         }
     }
 
@@ -1658,6 +1680,27 @@ mod tests {
         tunnel::ring::create_ring_tunnel_pair,
     };
     use futures::FutureExt;
+
+    #[test]
+    fn noise_msg3_secret_digest_accepts_only_empty_or_full_length() {
+        assert_eq!(
+            PeerConn::noise_secret_digest_from_msg3(&[]).unwrap(),
+            NetworkSecretDigest::default()
+        );
+        assert_eq!(
+            PeerConn::noise_secret_digest_from_msg3(&[7; 32]).unwrap(),
+            [7; 32]
+        );
+
+        for digest_len in [1, 31, 33, 64] {
+            let ret = PeerConn::noise_secret_digest_from_msg3(&vec![7; digest_len]);
+            assert!(
+                matches!(&ret, Err(Error::WaitRespError(message))
+                    if message.contains("invalid network secret digest length")),
+                "digest_len={digest_len}, ret={ret:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
