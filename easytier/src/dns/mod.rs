@@ -1,7 +1,5 @@
-use std::sync::LazyLock;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
-
-use url::Url;
 
 pub mod node;
 pub mod node_mgr;
@@ -17,8 +15,7 @@ pub mod zone_handler;
 #[cfg(test)]
 mod tests;
 
-pub static DNS_SERVER_RPC_ADDR: LazyLock<Url> =
-    LazyLock::new(|| Url::parse("tcp://127.0.0.1:49813").unwrap());
+pub const DNS_SERVER_RPC_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 49813);
 
 pub const DNS_NODE_TTI: Duration = Duration::from_secs(5);
 

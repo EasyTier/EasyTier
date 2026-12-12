@@ -222,6 +222,7 @@ impl DnsNodeMgrRpc for DnsNodeMgr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::tests::{has_a_answer, new_request};
     use crate::proto::common::{RepeatedString, RepeatedUrl, Url};
     use crate::proto::core_config::{
         DnsRecordRaw, DnsRecordType, DnsResponseCode, DnsZoneConfigRaw, RepeatedDnsRecordRaw,
@@ -229,12 +230,12 @@ mod tests {
     };
     use hickory_net::runtime::TokioTime;
     use hickory_net::xfer::Protocol;
-    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{Name, RData, RecordType};
-    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
+    use hickory_proto::op::{Message, ResponseCode};
+    use hickory_proto::rr::RecordType;
+    use hickory_proto::serialize::binary::BinDecodable;
     use hickory_resolver::config::ProtocolConfig;
-    use hickory_server::server::{Request, RequestHandler};
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use hickory_server::server::RequestHandler;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
     use tokio::time::{Duration, sleep};
 
@@ -313,33 +314,11 @@ mod tests {
         mgr.dirty.listeners.reset();
     }
 
-    fn new_request(name: &str, rtype: RecordType) -> anyhow::Result<Request> {
-        let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
-        msg.metadata.recursion_desired = true;
-        msg.add_query(Query::new(Name::from_ascii(name)?, rtype));
-
-        let mut bytes = Vec::new();
-        msg.emit(&mut BinEncoder::new(&mut bytes))?;
-
-        Ok(Request::from_bytes(
-            bytes,
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
-            Protocol::Udp,
-        )?)
-    }
-
     async fn lookup_a_record(mgr: &DnsNodeMgr, name: &str) -> anyhow::Result<Message> {
         let request = new_request(name, RecordType::A)?;
         let info = mgr.catalog().handle_request::<TokioTime>(&request).await;
         assert_eq!(info.header.response_code, ResponseCode::NoError, "{name}");
         Message::from_bytes(&info.bytes).map_err(Into::into)
-    }
-
-    fn has_a_answer(message: &Message, expected: Ipv4Addr) -> bool {
-        message
-            .answers
-            .iter()
-            .any(|record| matches!(record.data, RData::A(addr) if *addr == expected))
     }
 
     fn forwarders_of(zone: &Zone) -> HashSet<NameServerAddr> {

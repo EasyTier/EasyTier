@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +9,11 @@ use easytier_core::process_runtime::CoreProcessRuntime;
 use hickory_net::client::{Client, ClientHandle};
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::udp::UdpClientStream;
+use hickory_net::xfer::Protocol;
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
+use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+use hickory_server::server::Request;
 
 use crate::dns::peer_mgr::DnsPeerMgr;
 use crate::instance::test_instance::TestInstance;
@@ -20,6 +24,28 @@ fn find_free_udp_port() -> u16 {
         .local_addr()
         .expect("failed to get local addr")
         .port()
+}
+
+pub(crate) fn new_request(name: &str, rtype: RecordType) -> anyhow::Result<Request> {
+    let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::new(Name::from_ascii(name)?, rtype));
+
+    let mut bytes = Vec::new();
+    msg.emit(&mut BinEncoder::new(&mut bytes))?;
+
+    Ok(Request::from_bytes(
+        bytes,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        Protocol::Udp,
+    )?)
+}
+
+pub(crate) fn has_a_answer(message: &Message, expected: Ipv4Addr) -> bool {
+    message
+        .answers
+        .iter()
+        .any(|record| matches!(record.data, RData::A(addr) if *addr == expected))
 }
 
 pub(crate) fn has_exported_zone(

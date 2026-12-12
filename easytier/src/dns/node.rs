@@ -32,14 +32,7 @@ use crate::proto::rpc::standalone::{
 use crate::proto::rpc_types::controller::BaseController;
 use crate::utils::task::CancellableTask;
 
-fn dns_rpc_listener(rpc_addr: &Url, net_ns: &NetNS) -> RuntimeRpcListener {
-    let local_addr: SocketAddr = format!(
-        "{}:{}",
-        rpc_addr.host_str().expect("DNS RPC URL must have host"),
-        rpc_addr.port().expect("DNS RPC URL must have port"),
-    )
-    .parse()
-    .expect("DNS RPC URL must resolve to a literal SocketAddr");
+fn dns_rpc_listener(local_addr: SocketAddr, net_ns: &NetNS) -> RuntimeRpcListener {
     let context = SocketContext::default().with_netns(net_ns.name().map(NetNamespace::new));
     let bind = TcpBindOptions::default()
         .with_context(context)
@@ -49,18 +42,19 @@ fn dns_rpc_listener(rpc_addr: &Url, net_ns: &NetNS) -> RuntimeRpcListener {
     TcpTunnelListener::new_with_bind(local_addr, bind, native_host_runtime())
 }
 
-fn dns_rpc_client(rpc_addr: Url, net_ns: &NetNS) -> RuntimeRpcClient {
+fn dns_rpc_client(rpc_addr: SocketAddr, net_ns: &NetNS) -> RuntimeRpcClient {
+    let url = Url::parse(&format!("tcp://{rpc_addr}")).unwrap();
     let context = SocketContext::default().with_netns(net_ns.name().map(NetNamespace::new));
     let bind = TcpBindOptions::default()
         .with_context(context)
         .with_need_protect(false);
-    RuntimeRpcClient::new(runtime_rpc_dialer(rpc_addr).with_bind(bind))
+    RuntimeRpcClient::new(runtime_rpc_dialer(url).with_bind(bind))
 }
 
 #[derive(Educe, Clone)]
 #[educe(Debug)]
 struct DnsNodeRuntime {
-    rpc_addr: Url,
+    rpc_addr: SocketAddr,
     mgr: DnsPeerMgr,
     #[educe(Debug(ignore))]
     tun: TunNicState,
@@ -137,7 +131,7 @@ impl DnsNodeRuntime {
             tracing::info!("trying to become DNS server");
 
             let mut rpc =
-                StandAloneServer::new(dns_rpc_listener(&self.rpc_addr, &self.global_ctx.net_ns));
+                StandAloneServer::new(dns_rpc_listener(self.rpc_addr, &self.global_ctx.net_ns));
 
             if rpc.serve().await.is_err() {
                 // Another node already owns the address — that's fine.
@@ -164,7 +158,7 @@ impl DnsNodeRuntime {
 
     #[instrument(skip_all, name = "DnsNode main loop")]
     async fn run(&self, token: CancellationToken, mut subscriber: EventBusSubscriber) {
-        let mut rpc = dns_rpc_client(self.rpc_addr.clone(), &self.global_ctx.net_ns);
+        let mut rpc = dns_rpc_client(self.rpc_addr, &self.global_ctx.net_ns);
 
         let mut heartbeat = HeartbeatRequest {
             id: Some(self.id().into()),
@@ -310,7 +304,7 @@ impl DnsNode {
         tun: TunNicState,
     ) -> Self {
         let runtime = DnsNodeRuntime {
-            rpc_addr: DNS_SERVER_RPC_ADDR.clone(),
+            rpc_addr: DNS_SERVER_RPC_ADDR,
             mgr: DnsPeerMgr::new(packet_plane.clone(), global_ctx.clone()),
             tun,
             packet_plane,
@@ -405,10 +399,9 @@ mod tests {
     /// Points the runtime at a loopback port nobody listens on, so heartbeats
     /// fail fast and never reach a DNS server elected by a concurrent test.
     async fn build_test_runtime() -> (TestInstance, DnsNodeRuntime) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        let rpc_addr = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
-            .expect("failed to reserve a loopback port")
-            .port();
+            .expect("failed to reserve a loopback port");
         let instance = TestInstance::new_with_process_runtime(
             TomlConfig::default(),
             CoreProcessRuntime::new(),
@@ -416,7 +409,7 @@ mod tests {
         let packet_plane = instance.get_core_instance().packet_plane();
         let global_ctx = instance.get_global_ctx();
         let runtime = DnsNodeRuntime {
-            rpc_addr: Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap(),
+            rpc_addr,
             mgr: DnsPeerMgr::new(packet_plane.clone(), global_ctx.clone()),
             tun: TunNicState::empty(),
             packet_plane,
@@ -428,14 +421,14 @@ mod tests {
     }
 
     async fn start_recording_rpc_server(
-        rpc_addr: Url,
+        rpc_addr: SocketAddr,
         resync_on_first: bool,
     ) -> anyhow::Result<(
         Arc<RecordingDnsNodeMgr>,
         StandAloneServer<RuntimeRpcListener>,
     )> {
         let mgr = Arc::new(RecordingDnsNodeMgr::new(resync_on_first));
-        let mut server = StandAloneServer::new(dns_rpc_listener(&rpc_addr, &NetNS::new(None)));
+        let mut server = StandAloneServer::new(dns_rpc_listener(rpc_addr, &NetNS::new(None)));
         server
             .registry()
             .register(DnsNodeMgrRpcServer::new_arc(mgr.clone()), "");
@@ -446,10 +439,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_first_send_includes_snapshot() {
-        let rpc_addr = Url::parse(&format!("tcp://127.0.0.1:{}", 49851)).unwrap();
-        let (_mgr, server) = start_recording_rpc_server(rpc_addr.clone(), false)
-            .await
-            .unwrap();
+        let rpc_addr = SocketAddr::from(([127, 0, 0, 1], 49851));
+        let (_mgr, server) = start_recording_rpc_server(rpc_addr, false).await.unwrap();
         let (_instance, node) = build_test_runtime().await;
 
         let mut rpc = dns_rpc_client(rpc_addr, &node.global_ctx.net_ns);
@@ -469,10 +460,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_clean_send_digest_only() {
-        let rpc_addr = Url::parse(&format!("tcp://127.0.0.1:{}", 49852)).unwrap();
-        let (mgr, server) = start_recording_rpc_server(rpc_addr.clone(), false)
-            .await
-            .unwrap();
+        let rpc_addr = SocketAddr::from(([127, 0, 0, 1], 49852));
+        let (mgr, server) = start_recording_rpc_server(rpc_addr, false).await.unwrap();
         let (_instance, node) = build_test_runtime().await;
 
         let mut rpc = dns_rpc_client(rpc_addr, &node.global_ctx.net_ns);
@@ -497,10 +486,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_dirty_forces_full_snapshot() {
-        let rpc_addr = Url::parse(&format!("tcp://127.0.0.1:{}", 49853)).unwrap();
-        let (mgr, server) = start_recording_rpc_server(rpc_addr.clone(), false)
-            .await
-            .unwrap();
+        let rpc_addr = SocketAddr::from(([127, 0, 0, 1], 49853));
+        let (mgr, server) = start_recording_rpc_server(rpc_addr, false).await.unwrap();
         let (_instance, node) = build_test_runtime().await;
 
         let mut rpc = dns_rpc_client(rpc_addr, &node.global_ctx.net_ns);
@@ -524,10 +511,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_resync_triggers_second_send() {
-        let rpc_addr = Url::parse(&format!("tcp://127.0.0.1:{}", 49854)).unwrap();
-        let (mgr, server) = start_recording_rpc_server(rpc_addr.clone(), true)
-            .await
-            .unwrap();
+        let rpc_addr = SocketAddr::from(([127, 0, 0, 1], 49854));
+        let (mgr, server) = start_recording_rpc_server(rpc_addr, true).await.unwrap();
         let (_instance, node) = build_test_runtime().await;
 
         let mut rpc = dns_rpc_client(rpc_addr, &node.global_ctx.net_ns);
@@ -606,8 +591,7 @@ mod tests {
     #[tokio::test]
     async fn supervise_follows_dns_disabled_patches() {
         let (_instance, node) = build_test_runtime().await;
-        let addr = node.rpc_addr.socket_addrs(|| None).unwrap()[0];
-        let serving = async || tokio::net::TcpStream::connect(addr).await.is_ok();
+        let serving = async || tokio::net::TcpStream::connect(node.rpc_addr).await.is_ok();
         let set_disabled = |disabled: bool| {
             node.global_ctx.config.set_dns(Some(
                 easytier_core::config::dns::DnsConfig::try_from(

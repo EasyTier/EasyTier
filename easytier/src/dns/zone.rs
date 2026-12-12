@@ -184,20 +184,20 @@ impl ZoneGroupExt for ZoneGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::tests::{has_a_answer, new_request};
     use crate::proto::common::RepeatedString;
     use crate::proto::core_config::{
         DnsRecordRaw, DnsRecordType, RepeatedDnsRecordRaw, RepeatedDnsResponseCode,
     };
     use hickory_net::runtime::TokioTime;
-    use hickory_net::xfer::Protocol;
-    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{Name, RData, Record, RecordType, RrsetRecords};
-    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
+    use hickory_proto::op::{Message, ResponseCode};
+    use hickory_proto::rr::{RData, Record, RecordType, RrsetRecords};
+    use hickory_proto::serialize::binary::BinDecodable;
     use hickory_server::Server;
-    use hickory_server::server::{Request, RequestHandler, Udp};
+    use hickory_server::server::{RequestHandler, Udp};
     use hickory_server::zone_handler::Catalog;
     use maplit::hashset;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::net::UdpSocket;
     use tokio::task::JoinHandle;
 
@@ -213,22 +213,6 @@ mod tests {
                     records
                 })
         }
-    }
-
-    fn new_request(name: &str, rtype: RecordType) -> anyhow::Result<Request> {
-        let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
-        msg.metadata.recursion_desired = true;
-        msg.add_query(Query::new(Name::from_ascii(name)?, rtype));
-
-        let mut request = Vec::new();
-        let mut encoder = BinEncoder::new(&mut request);
-        msg.emit(&mut encoder)?;
-
-        Ok(Request::from_bytes(
-            request,
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
-            Protocol::Udp,
-        )?)
     }
 
     fn record(name: &str, r#type: DnsRecordType, ttl: Option<u32>, value: &str) -> DnsRecordRaw {
@@ -294,13 +278,6 @@ mod tests {
             .then(|| Message::from_bytes(&info.bytes))
             .transpose()?;
         Ok((info.header.response_code, message))
-    }
-
-    fn has_a_answer(message: &Message, expected: Ipv4Addr) -> bool {
-        message
-            .answers
-            .iter()
-            .any(|record| matches!(record.data, RData::A(addr) if *addr == expected))
     }
 
     fn has_aaaa_answer(message: &Message, expected: Ipv6Addr) -> bool {

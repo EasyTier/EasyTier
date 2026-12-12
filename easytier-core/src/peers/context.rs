@@ -1065,29 +1065,24 @@ impl PeerContext for CorePeerContext {
     }
 
     fn issue_event(&self, event: PeerEvent) {
-        match event {
-            PeerEvent::PeerAdded(peer_id) => {
-                let _ = self.peer_events.send(PeerContextEvent::PeerAdded(peer_id));
-                self.events.emit(CoreEvent::PeerAdded(peer_id));
-            }
-            PeerEvent::PeerRemoved(peer_id) => {
-                let _ = self
-                    .peer_events
-                    .send(PeerContextEvent::PeerRemoved(peer_id));
-                self.events.emit(CoreEvent::PeerRemoved(peer_id));
-            }
-            PeerEvent::PeerConnAdded(info) => {
-                let _ = self.peer_events.send(PeerContextEvent::PeerConnAdded);
-                self.events.emit(CoreEvent::PeerConnAdded(info));
-            }
-            PeerEvent::PeerConnRemoved(info) => {
-                let _ = self.peer_events.send(PeerContextEvent::PeerConnRemoved);
-                self.events.emit(CoreEvent::PeerConnRemoved(info));
-            }
-            PeerEvent::PeerInfoUpdated(peer_ids) => {
-                self.events.emit(CoreEvent::PeerInfoUpdated(peer_ids));
-            }
+        let context_event = match &event {
+            PeerEvent::PeerAdded(peer_id) => Some(PeerContextEvent::PeerAdded(*peer_id)),
+            PeerEvent::PeerRemoved(peer_id) => Some(PeerContextEvent::PeerRemoved(*peer_id)),
+            PeerEvent::PeerConnAdded(_) => Some(PeerContextEvent::PeerConnAdded),
+            PeerEvent::PeerConnRemoved(_) => Some(PeerContextEvent::PeerConnRemoved),
+            PeerEvent::PeerInfoUpdated(_) => None,
+        };
+        if let Some(context_event) = context_event {
+            let _ = self.peer_events.send(context_event);
         }
+        let event = match event {
+            PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
+            PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
+            PeerEvent::PeerConnAdded(info) => CoreEvent::PeerConnAdded(info),
+            PeerEvent::PeerConnRemoved(info) => CoreEvent::PeerConnRemoved(info),
+            PeerEvent::PeerInfoUpdated(peer_ids) => CoreEvent::PeerInfoUpdated(peer_ids),
+        };
+        self.events.emit(event);
     }
 
     fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
