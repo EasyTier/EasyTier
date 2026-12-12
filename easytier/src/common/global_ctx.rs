@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex},
 };
 
@@ -353,25 +353,6 @@ impl GlobalCtx {
             .into_iter()
             .filter(|listener| protocols.contains(&listener.scheme().to_ascii_lowercase()))
             .collect()
-    }
-}
-
-impl GlobalCtx {
-    pub fn dns_export_config(&self) -> easytier_core::config::dns::DnsExportConfig {
-        let (hostname, ipv4, ipv6) = self.dns_answer_inputs();
-        self.config
-            .get_dns()
-            .unwrap_or_default()
-            .export_config(&hostname, ipv4, ipv6)
-    }
-
-    pub(crate) fn dns_answer_inputs(&self) -> (String, Option<Ipv4Addr>, Vec<Ipv6Addr>) {
-        let ipv4 = self.get_ipv4().map(|ip| ip.address());
-        let ipv6 = self
-            .get_ipv6()
-            .map(|ip| vec![ip.address()])
-            .unwrap_or_default();
-        (self.get_hostname(), ipv4, ipv6)
     }
 }
 

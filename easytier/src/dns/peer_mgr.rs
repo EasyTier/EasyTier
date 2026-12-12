@@ -69,10 +69,17 @@ impl DnsPeerMgrInner {
     pub fn snapshot(&self) -> DnsSnapshot {
         let global_ctx = &self.global_ctx;
 
-        let (hostname, ipv4, ipv6) = global_ctx.dns_answer_inputs();
         let config = global_ctx.config.get_dns().unwrap_or_default();
         let zones: Vec<DnsZoneConfigRaw> = config
-            .iter_zones(&hostname, ipv4, ipv6)
+            .iter_zones(
+                &global_ctx.get_hostname(),
+                global_ctx.get_ipv4().map(|ip| ip.address()),
+                global_ctx
+                    .get_ipv6()
+                    .map(|ip| ip.address())
+                    .into_iter()
+                    .collect(),
+            )
             .map(ZoneConfig::into_raw)
             .chain(
                 self.peers
@@ -192,7 +199,7 @@ impl DnsPeerMgrRpc for DnsPeerMgrInner {
         _: Self::Controller,
         _: GetExportConfigRequest,
     ) -> rpc_types::error::Result<GetExportConfigResponse> {
-        Ok(self.global_ctx.dns_export_config())
+        Ok(self.packet_plane.dns_export_config())
     }
 }
 
@@ -513,7 +520,7 @@ listeners = []
     }
 
     #[tokio::test]
-    async fn get_export_config_returns_global_ctx_export() {
+    async fn get_export_config_returns_the_advertised_export() {
         let process = CoreProcessRuntime::new();
         let mut inst = instance_with_zone(
             process.clone(),
@@ -533,7 +540,17 @@ listeners = []
         .await
         .expect("get_export_config should succeed");
 
-        assert_eq!(got, inst.get_global_ctx().dns_export_config());
+        // Peers compare this against the digest the route advertises.
+        assert_eq!(
+            got,
+            inst.get_core_instance().packet_plane().dns_export_config()
+        );
+        assert!(
+            got.zones
+                .iter()
+                .flat_map(|zones| &zones.items)
+                .any(|zone| zone.origin.as_deref() == Some("exported-zone.test"))
+        );
 
         inst.clear_resources().await;
     }

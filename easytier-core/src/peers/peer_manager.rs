@@ -1492,6 +1492,10 @@ impl PeerManagerCore {
         &self.network_name
     }
 
+    pub(crate) fn dns_export_config(&self) -> crate::config::dns::DnsExportConfig {
+        self.context.dns_export_config()
+    }
+
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
         P2pPolicyFlags {

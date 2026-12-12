@@ -124,6 +124,11 @@ impl CorePacketPlane {
         self.peer_manager.get_peer_rpc_mgr()
     }
 
+    /// The DNS zones this node exports, as its route advertises them.
+    pub fn dns_export_config(&self) -> crate::config::dns::DnsExportConfig {
+        self.peer_manager.dns_export_config()
+    }
+
     pub async fn route_peer_info(
         &self,
         peer_id: PeerId,
