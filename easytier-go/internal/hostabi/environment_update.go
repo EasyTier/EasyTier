@@ -14,7 +14,7 @@ const maxEnvironmentPayload = 64 * 1024
 
 // environmentStore keeps the latest versioned environment snapshot per guest
 // instance handle. The guest pulls it from take_environment_update during its
-// drive loop; the host never writes guest memory for an update until asked.
+// drive loop.
 type environmentStore struct {
 	mu     sync.RWMutex
 	latest map[uint64]environmentUpdate
@@ -29,9 +29,16 @@ func newEnvironmentStore() *environmentStore {
 	return &environmentStore{latest: make(map[uint64]environmentUpdate)}
 }
 
-func (store *environmentStore) Store(handle uint64, payload []byte) error {
+func CheckEnvironmentPayloadSize(payload []byte) error {
 	if len(payload) > maxEnvironmentPayload {
 		return fmt.Errorf("EasyTier environment update exceeds %d bytes", maxEnvironmentPayload)
+	}
+	return nil
+}
+
+func (store *environmentStore) Store(handle uint64, payload []byte) error {
+	if err := CheckEnvironmentPayloadSize(payload); err != nil {
+		return err
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()

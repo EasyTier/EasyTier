@@ -226,6 +226,7 @@ mod abi {
     mod web_client;
 
     const MAX_CREATE_CONFIG_LEN: usize = 16 * 1024 * 1024;
+    const MAX_ENVIRONMENT_UPDATE_LEN: usize = 64 * 1024;
     #[cfg(feature = "wasm-host-tunnel")]
     const MAX_HOST_TUNNEL_METADATA_LEN: usize = 16 * 1024;
     const MAX_GUEST_BUFFER_LEN: usize = MAX_CREATE_CONFIG_LEN;
@@ -383,7 +384,7 @@ mod abi {
                 core,
                 execution: Mutex::new(WasiExecution {
                     environment_generation: 0,
-                    environment_buffer: vec![0; size_of::<u64>() + 64 * 1024],
+                    environment_buffer: vec![0; size_of::<u64>() + MAX_ENVIRONMENT_UPDATE_LEN],
                     protected_tcp_port_leases: protected_tcp_ports,
                     runtime,
                     runtime_driver,
@@ -529,8 +530,7 @@ mod abi {
                 return Ok(());
             }
             execution.environment_generation = generation;
-            let update: WasiCoreInstanceUpdateConfig = serde_json::from_slice(payload)?;
-            update.validate()?;
+            let update = WasiCoreInstanceUpdateConfig::decode(payload)?;
             execution.protected_tcp_port_leases = CONTEXT.with(|context| {
                 update
                     .environment
@@ -779,6 +779,16 @@ mod abi {
                 INVALID_INPUT
             }
         })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn easytier_validate_environment_update(pointer: u32, length: u32) -> i32 {
+        match read_guest_buffer(pointer, length, MAX_ENVIRONMENT_UPDATE_LEN)
+            .and_then(|payload| WasiCoreInstanceUpdateConfig::decode(&payload))
+        {
+            Ok(_) => 0,
+            Err(_) => INVALID_INPUT,
+        }
     }
 
     #[unsafe(no_mangle)]

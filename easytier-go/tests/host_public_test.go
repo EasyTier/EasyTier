@@ -87,11 +87,35 @@ func TestPublicEnvironmentUpdate(t *testing.T) {
 	}
 	checkAddress(initial)
 	next := netip.MustParseAddr("192.0.2.2")
-	update := platform.EnvironmentSnapshot{InterfaceIPv4s: []netip.Addr{next}}
+	update := platform.EnvironmentSnapshot{
+		InterfaceIPv4s:    []netip.Addr{next},
+		MappedListeners:   []string{"tcp://127.0.0.1:65535"},
+		ProtectedTCPPorts: []uint16{65535},
+	}
 	if err := instance.UpdateEnvironment(ctx, update); err != nil {
 		t.Fatal(err)
 	}
-	checkAddress(next)
+	for index, listener := range []string{
+		"wss://192.0.2.999:443/",
+		"tcp://127.0.0.1:65536",
+		"udp://[invalid]:11010",
+	} {
+		invalid := platform.EnvironmentSnapshot{
+			InterfaceIPv4s:  []netip.Addr{netip.AddrFrom4([4]byte{192, 0, 2, byte(10 + index)})},
+			MappedListeners: []string{listener},
+		}
+		if err := instance.UpdateEnvironment(ctx, invalid); err == nil {
+			t.Errorf("accepted invalid mapped listener %q", listener)
+		}
+		checkAddress(next)
+	}
+	update.InterfaceIPv4s = []netip.Addr{netip.MustParseAddr("192.0.2.3")}
+	update.MappedListeners = []string{"wss:/relay.example.org:443/"}
+	update.ProtectedTCPPorts = []uint16{443}
+	if err := instance.UpdateEnvironment(ctx, update); err != nil {
+		t.Fatal(err)
+	}
+	checkAddress(update.InterfaceIPv4s[0])
 	if err := instance.Close(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -80,6 +80,7 @@ pub const GUEST_EXPORTS: &[&str] = &[
     // Guest-memory buffers.
     "easytier_buffer_alloc",
     "easytier_buffer_free",
+    "easytier_validate_environment_update",
     // Instance lifecycle and external runtime driving.
     "easytier_instance_create",
     "easytier_instance_start",

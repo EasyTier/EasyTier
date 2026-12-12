@@ -12,6 +12,7 @@ import (
 
 	"github.com/easytier/easytier/easytier-go/internal/contextutil"
 	"github.com/easytier/easytier/easytier-go/internal/coreabi"
+	"github.com/easytier/easytier/easytier-go/internal/hostabi"
 	"github.com/easytier/easytier/easytier-go/internal/reactor"
 	"github.com/easytier/easytier/easytier-go/platform"
 )
@@ -31,6 +32,7 @@ type command struct {
 }
 
 type guestCore interface {
+	ValidateEnvironmentUpdate(context.Context, []byte) error
 	Start(context.Context) error
 	Stop(context.Context) error
 	Drive(context.Context) (coreabi.State, error)
@@ -147,11 +149,22 @@ func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platfo
 	if err != nil {
 		return err
 	}
+	if err := hostabi.CheckEnvironmentPayloadSize(payload); err != nil {
+		return err
+	}
 	host := instance.host
 	host.mu.Lock()
 	defer host.mu.Unlock()
+	host.guestMu.Lock()
+	defer host.guestMu.Unlock()
 	if _, active := host.instances[instance]; !active || host.closed || instance.closing.Load() {
 		return net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := instance.core.ValidateEnvironmentUpdate(ctx, payload); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
