@@ -9,10 +9,11 @@ use std::{
     future::poll_fn,
     io,
     pin::{Pin, pin},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 
+use atomic_shim::AtomicU64;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tracing::debug;
 
@@ -335,7 +336,8 @@ where
 
         // The copy registered its waker above. The timer only bounds how long
         // it may stay pending, and only one deadline is armed at a time.
-        let Some(deadline) = state.deadline(Instant::now(), &mut idle_deadline) else {
+        let now = Instant::now();
+        let Some(deadline) = state.deadline(now, &mut idle_deadline) else {
             return Poll::Pending;
         };
         let timer = timer.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
@@ -343,7 +345,7 @@ where
             timer.as_mut().reset(deadline);
             timer_deadline = Some(deadline);
         }
-        if timer.as_mut().poll(cx).is_pending() {
+        if now < deadline && timer.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
         }
 
@@ -727,6 +729,30 @@ mod tests {
 
         let ended = relay.await.unwrap();
         assert_ended_at(ended, started + REQUEST_SHUTDOWN_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuously_readable_response_cannot_starve_the_deadline() {
+        for (request_shutdown, limit) in [
+            (true, REQUEST_SHUTDOWN_GRACE),
+            (false, RESPONSE_DROPPED_LIMIT),
+        ] {
+            let (mut client, request) = tokio::io::duplex(64);
+            if request_shutdown {
+                client.shutdown().await.unwrap();
+            }
+            let mut source = tokio::io::join(request, dropped_response());
+            let mut dst = tokio::io::join(tokio::io::repeat(0x5a), tokio::io::sink());
+            let mut relay = pin!(relay_tcp(&mut source, &mut dst, finish_request()));
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(&mut relay).is_pending());
+            tokio::time::advance(limit).await;
+            assert!(matches!(
+                futures::poll!(&mut relay),
+                Poll::Ready(Ok(RelayEnd::ResponseDrainExpired { request_shutdown: ended }))
+                    if ended == request_shutdown
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]

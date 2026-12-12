@@ -308,6 +308,10 @@ where
             // acknowledged its whole request; deliver it before closing. A
             // destination that answered and then stays silent is released by
             // the response idle limit.
+            // During rolling upgrades we accept that a v2.7.1 destination
+            // may discard acknowledged request bytes still queued for TCP
+            // on RST. Both versions negotiate v1, so the source cannot tell
+            // whether the destination drains those bytes after FIN.
             WrappedTransportKind::Kcp => RelayPolicy {
                 request_shutdown_idle: Some(REQUEST_SHUTDOWN_IDLE_TIMEOUT),
                 response_write_failure: ResponseWriteFailure::FinishRequestIf(|_| true),
