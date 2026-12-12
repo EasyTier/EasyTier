@@ -534,6 +534,7 @@ impl NetworkApi {
                     support_heartbeat_policy: false,
                     support_manual_routes_patch: false,
                     support_dns_config_patch: None,
+                    support_port_forward_comments: false,
                 }),
             };
             machines.push(ListMachineItem {

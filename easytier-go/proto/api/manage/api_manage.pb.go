@@ -1114,6 +1114,7 @@ type PortForwardConfig struct {
 	DstIp         string                 `protobuf:"bytes,3,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
 	DstPort       uint32                 `protobuf:"varint,4,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
 	Proto         string                 `protobuf:"bytes,5,opt,name=proto,proto3" json:"proto,omitempty"`
+	Comment       *string                `protobuf:"bytes,6,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1179,6 +1180,13 @@ func (x *PortForwardConfig) GetDstPort() uint32 {
 func (x *PortForwardConfig) GetProto() string {
 	if x != nil {
 		return x.Proto
+	}
+	return ""
+}
+
+func (x *PortForwardConfig) GetComment() string {
+	if x != nil && x.Comment != nil {
+		return *x.Comment
 	}
 	return ""
 }
@@ -2439,13 +2447,16 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x11NetworkPeerConfig\x12\x10\n" +
 	"\x03uri\x18\x01 \x01(\tR\x03uri\x12+\n" +
 	"\x0fpeer_public_key\x18\x02 \x01(\tH\x00R\rpeerPublicKey\x88\x01\x01B\x12\n" +
-	"\x10_peer_public_key\"\x91\x01\n" +
+	"\x10_peer_public_key\"\xbc\x01\n" +
 	"\x11PortForwardConfig\x12\x17\n" +
 	"\abind_ip\x18\x01 \x01(\tR\x06bindIp\x12\x1b\n" +
 	"\tbind_port\x18\x02 \x01(\rR\bbindPort\x12\x15\n" +
 	"\x06dst_ip\x18\x03 \x01(\tR\x05dstIp\x12\x19\n" +
 	"\bdst_port\x18\x04 \x01(\rR\adstPort\x12\x14\n" +
-	"\x05proto\x18\x05 \x01(\tR\x05proto\"\x90\x03\n" +
+	"\x05proto\x18\x05 \x01(\tR\x05proto\x12\x1d\n" +
+	"\acomment\x18\x06 \x01(\tH\x00R\acomment\x88\x01\x01B\n" +
+	"\n" +
+	"\b_comment\"\x90\x03\n" +
 	"\n" +
 	"MyNodeInfo\x123\n" +
 	"\fvirtual_ipv4\x18\x01 \x01(\v2\x10.common.Ipv4InetR\vvirtualIpv4\x12\x1a\n" +
@@ -2673,6 +2684,7 @@ func file_api_manage_proto_init() {
 	file_api_manage_proto_msgTypes[1].OneofWrappers = []any{}
 	file_api_manage_proto_msgTypes[4].OneofWrappers = []any{}
 	file_api_manage_proto_msgTypes[5].OneofWrappers = []any{}
+	file_api_manage_proto_msgTypes[6].OneofWrappers = []any{}
 	file_api_manage_proto_msgTypes[7].OneofWrappers = []any{}
 	file_api_manage_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
