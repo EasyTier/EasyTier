@@ -15,7 +15,7 @@ pub mod resolv_conf;
 
 mod state;
 
-pub(crate) use state::{SystemDnsSlot, SystemDnsState};
+pub(crate) use state::SystemDnsState;
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct OSConfig {

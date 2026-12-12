@@ -1,32 +1,18 @@
-use std::collections::HashSet;
 use std::io::{self, IoSlice};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-#[cfg(mobile)]
-use std::time::Duration;
 
-#[cfg(mobile)]
-use easytier_core::config::dns::NameServerAddr;
-use easytier_core::gateway::{HijackStack, tokio_smoltcp};
-use easytier_core::instance::CorePacketPlane;
+use easytier_core::gateway::tokio_smoltcp;
 use futures::io::{AsyncRead, AsyncWrite};
 use hickory_net::runtime::{
     Accepted, DnsTcpListener, DnsTcpStream, DnsUdpSocket, TokioTime, iocompat::AsyncIoTokioAsStd,
 };
-#[cfg(mobile)]
-use hickory_net::xfer::Protocol;
-#[cfg(mobile)]
-use hickory_server::Server;
-#[cfg(mobile)]
-use hickory_server::server::{RequestHandler, Tcp, Udp};
-#[cfg(test)]
-use tokio::sync::mpsc;
 
 pub(crate) struct SmolUdpSocket(tokio_smoltcp::UdpSocket);
 
 impl SmolUdpSocket {
-    fn new(socket: tokio_smoltcp::UdpSocket) -> Self {
+    pub(crate) fn new(socket: tokio_smoltcp::UdpSocket) -> Self {
         Self(socket)
     }
 }
@@ -144,7 +130,7 @@ impl DnsTcpStream for SmolTcpStream {
 pub(crate) struct SmolTcpListener(tokio_smoltcp::TcpListener);
 
 impl SmolTcpListener {
-    fn new(listener: tokio_smoltcp::TcpListener) -> Self {
+    pub(crate) fn new(listener: tokio_smoltcp::TcpListener) -> Self {
         Self(listener)
     }
 }
@@ -162,79 +148,6 @@ impl DnsTcpListener for SmolTcpListener {
     }
 }
 
-/// The hijack stack with hickory's socket types: what the DNS server binds.
-#[cfg(test)]
-type IngressSender = mpsc::Sender<io::Result<Vec<u8>>>;
-#[cfg(test)]
-type EgressReceiver = mpsc::Receiver<Vec<u8>>;
-
-pub(crate) struct DnsSmoltcpStack(HijackStack);
-
-impl DnsSmoltcpStack {
-    #[cfg(test)]
-    pub(crate) fn new_channel(
-        ips: &HashSet<IpAddr>,
-        mtu: usize,
-    ) -> (Self, IngressSender, EgressReceiver) {
-        let (stack, ingress, egress) = HijackStack::new_channel(ips, mtu);
-        (Self(stack), ingress, egress)
-    }
-
-    pub(crate) async fn attach(
-        packet_plane: &CorePacketPlane,
-        ips: HashSet<IpAddr>,
-        mtu: usize,
-    ) -> Self {
-        Self(HijackStack::attach(packet_plane, ips, mtu).await)
-    }
-
-    pub(crate) async fn udp_bind(&self, addr: SocketAddr) -> io::Result<SmolUdpSocket> {
-        self.0.udp_bind(addr).await.map(SmolUdpSocket::new)
-    }
-
-    pub(crate) async fn tcp_bind(&self, addr: SocketAddr) -> io::Result<SmolTcpListener> {
-        self.0.tcp_bind(addr).await.map(SmolTcpListener::new)
-    }
-
-    /// Binds every endpoint on this stack and registers it with the hickory
-    /// server, returning the endpoints that were bound.
-    #[cfg(mobile)]
-    pub(crate) async fn bind<T: RequestHandler>(
-        &self,
-        server: &mut Server<T>,
-        endpoints: impl IntoIterator<Item = NameServerAddr>,
-        tcp_timeout: Duration,
-    ) -> HashSet<NameServerAddr> {
-        let mut bound = HashSet::new();
-        for endpoint in endpoints {
-            let addr = endpoint.socket_addr().expect("an endpoint carries a port");
-            tracing::info!(?endpoint, "binding mobile smoltcp DNS server endpoint");
-            let bind_result = match endpoint.protocol() {
-                Some(Protocol::Tcp) => self.tcp_bind(addr).await.map(|listener| {
-                    server.register(Tcp::new(listener).stream_timeout(Some(tcp_timeout)));
-                }),
-                Some(Protocol::Udp) => self.udp_bind(addr).await.map(|socket| {
-                    server.register(Udp::new(socket));
-                }),
-                _ => continue,
-            };
-            match bind_result {
-                Ok(()) => {
-                    bound.insert(endpoint);
-                }
-                Err(error) => {
-                    tracing::error!(
-                        ?addr,
-                        ?error,
-                        "failed to bind mobile smoltcp DNS server endpoint"
-                    );
-                }
-            }
-        }
-        bound
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -244,10 +157,10 @@ mod tests {
     use std::time::Duration;
 
     use easytier_core::config::toml::TomlConfig;
-    use easytier_core::gateway::HijackPacketFilter;
     use easytier_core::gateway::tokio_smoltcp::{
         BufferSize, Net, NetConfig, channel_device::ChannelDevice, smoltcp as smol,
     };
+    use easytier_core::gateway::{HijackPacketFilter, HijackStack};
     use easytier_core::packet::ZCPacket;
     use easytier_core::peers::NicPacketFilter as _;
     use easytier_core::process_runtime::CoreProcessRuntime;
@@ -263,7 +176,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
-    use super::DnsSmoltcpStack;
+    use super::{SmolTcpListener, SmolUdpSocket};
     use crate::instance::test_instance::TestInstance;
 
     const DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 101);
@@ -404,15 +317,19 @@ mod tests {
     #[tokio::test]
     async fn smoltcp_hijacks_ipv4_and_ipv6_udp_dns_queries() {
         let ips = HashSet::from([IpAddr::V4(DNS_V4), IpAddr::V6(DNS_V6)]);
-        let (stack, server_ingress, server_egress) = DnsSmoltcpStack::new_channel(&ips, 1500);
+        let (stack, server_ingress, server_egress) = HijackStack::new_channel(&ips, 1500);
         let client_net = build_client_net(server_ingress, server_egress);
 
         let v4_target = SocketAddr::new(IpAddr::V4(DNS_V4), 53);
         let v6_target = SocketAddr::new(IpAddr::V6(DNS_V6), 53);
 
         let mut server = Server::builder(build_test_catalog()).build();
-        server.register(Udp::new(stack.udp_bind(v4_target).await.unwrap()));
-        server.register(Udp::new(stack.udp_bind(v6_target).await.unwrap()));
+        server.register(Udp::new(SmolUdpSocket::new(
+            stack.udp_bind(v4_target).await.unwrap(),
+        )));
+        server.register(Udp::new(SmolUdpSocket::new(
+            stack.udp_bind(v6_target).await.unwrap(),
+        )));
         let shutdown = server.shutdown_token().clone();
         let server_task = tokio::spawn(async move {
             let _ = server.block_until_done().await;
@@ -464,15 +381,17 @@ mod tests {
     #[tokio::test]
     async fn smoltcp_hijacks_tcp_dns_large_response_and_closes_cleanly() {
         let ips = HashSet::from([IpAddr::V4(DNS_V4)]);
-        let (stack, server_ingress, server_egress) = DnsSmoltcpStack::new_channel(&ips, 1500);
+        let (stack, server_ingress, server_egress) = HijackStack::new_channel(&ips, 1500);
         let client_net = build_client_net(server_ingress, server_egress);
 
         let v4_target = SocketAddr::new(IpAddr::V4(DNS_V4), 53);
 
         let mut server = Server::builder(build_test_catalog()).build();
         server.register(
-            Tcp::new(stack.tcp_bind(v4_target).await.unwrap())
-                .stream_timeout(Some(Duration::from_secs(5))),
+            Tcp::new(SmolTcpListener::new(
+                stack.tcp_bind(v4_target).await.unwrap(),
+            ))
+            .stream_timeout(Some(Duration::from_secs(5))),
         );
         let shutdown = server.shutdown_token().clone();
         let server_task = tokio::spawn(async move {
@@ -517,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn smoltcp_replies_to_icmpv4_and_icmpv6_echo_requests() {
         let ips = HashSet::from([IpAddr::V4(DNS_V4), IpAddr::V6(DNS_V6)]);
-        let (_stack, server_ingress, mut server_egress) = DnsSmoltcpStack::new_channel(&ips, 1500);
+        let (_stack, server_ingress, mut server_egress) = HijackStack::new_channel(&ips, 1500);
 
         // Build IPv4 ICMP Echo Request to DNS_V4
         let payload = b"et-ping";
@@ -600,7 +519,7 @@ mod tests {
         );
         let packet_plane = instance.get_core_instance().packet_plane();
         let ips = HashSet::from([IpAddr::V4(DNS_V4)]);
-        let _attached = DnsSmoltcpStack::attach(&packet_plane, ips.clone(), 1500).await;
+        let _attached = HijackStack::attach(&packet_plane, ips.clone(), 1500).await;
 
         let (tx, mut rx) = mpsc::channel(4);
         let filter = HijackPacketFilter::new(ips, tx);

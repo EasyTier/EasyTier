@@ -5,22 +5,20 @@ use tokio::sync::Mutex;
 
 use super::{OSConfig, SystemConfig};
 
-/// The platform DNS settings this process currently owns.
-pub(crate) struct SystemDnsState {
+/// The platform DNS settings this process currently owns, if any.
+#[derive(Default)]
+pub(crate) struct SystemDnsState(Arc<Mutex<Option<Active>>>);
+
+/// The configurator owning the settings of one interface.
+struct Active {
     ifname: String,
     configurator: Arc<dyn SystemConfig>,
     applied: Option<OSConfig>,
 }
 
-pub(crate) type SystemDnsSlot = Arc<Mutex<Option<SystemDnsState>>>;
-
 impl SystemDnsState {
-    pub(crate) fn slot() -> SystemDnsSlot {
-        Arc::new(Mutex::new(None))
-    }
-
-    pub(crate) async fn close(slot: &SystemDnsSlot) {
-        let guard = slot.clone().lock_owned().await;
+    pub(crate) async fn close(&self) {
+        let guard = self.0.clone().lock_owned().await;
         let _ = tokio::task::spawn_blocking(move || {
             let mut guard = guard;
             if let Some(active) = guard.take()
@@ -32,8 +30,8 @@ impl SystemDnsState {
         .await;
     }
 
-    pub(crate) async fn refresh(slot: &SystemDnsSlot) {
-        let guard = slot.clone().lock_owned().await;
+    pub(crate) async fn refresh(&self) {
+        let guard = self.0.clone().lock_owned().await;
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(active) = guard.as_ref()
                 && active.applied.is_some()
@@ -45,12 +43,8 @@ impl SystemDnsState {
         .await;
     }
 
-    pub(crate) async fn apply(
-        slot: &SystemDnsSlot,
-        ifname: String,
-        desired: OSConfig,
-    ) -> anyhow::Result<()> {
-        let guard = slot.clone().lock_owned().await;
+    pub(crate) async fn apply(&self, ifname: String, desired: OSConfig) -> anyhow::Result<()> {
+        let guard = self.0.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut guard = guard;
             if let Some(active) = guard.as_ref()
@@ -71,7 +65,7 @@ impl SystemDnsState {
                 configurator.prepare().with_context(|| {
                     format!("failed to prepare system DNS configurator for {ifname}")
                 })?;
-                *guard = Some(Self {
+                *guard = Some(Active {
                     ifname: ifname.clone(),
                     configurator,
                     applied: None,
