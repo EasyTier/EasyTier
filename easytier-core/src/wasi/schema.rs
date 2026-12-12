@@ -11,19 +11,18 @@ pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
 #[cfg(all(target_os = "wasi", feature = "management"))]
 pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
 
-pub(crate) const WASI_CORE_INSTANCE_UPDATE_CONFIG_VERSION: u32 =
-    crate::wasi::abi::CORE_INSTANCE_UPDATE_CONFIG_VERSION;
-
 /// Versioned dynamic environment update payload.
+#[cfg(target_os = "wasi")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WasiCoreInstanceUpdateConfig {
     pub version: u32,
     pub environment: HostConnectorEnvironmentSnapshot,
 }
 
+#[cfg(target_os = "wasi")]
 impl WasiCoreInstanceUpdateConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.version != WASI_CORE_INSTANCE_UPDATE_CONFIG_VERSION {
+        if self.version != crate::wasi::abi::CORE_INSTANCE_UPDATE_CONFIG_VERSION {
             anyhow::bail!(
                 "unsupported host core instance update config version: {}",
                 self.version

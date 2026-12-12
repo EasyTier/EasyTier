@@ -321,6 +321,9 @@ func (host *Host) removeWebClient(client *WebClient) {
 
 func (host *Host) removeInstance(instance *Instance) {
 	host.mu.Lock()
+	if instance.guestHandle != 0 {
+		host.adapter.DropEnvironment(instance.guestHandle)
+	}
 	delete(host.instances, instance)
 	host.mu.Unlock()
 }

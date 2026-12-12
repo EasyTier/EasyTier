@@ -2,10 +2,15 @@ package hostabi
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
 	"sync"
 
 	"github.com/metacubex/wazero/api"
 )
+
+const maxEnvironmentPayload = 64 * 1024
 
 // environmentStore keeps the latest versioned environment snapshot per guest
 // instance handle. The guest pulls it from take_environment_update during its
@@ -24,13 +29,20 @@ func newEnvironmentStore() *environmentStore {
 	return &environmentStore{latest: make(map[uint64]environmentUpdate)}
 }
 
-func (store *environmentStore) Store(handle uint64, payload []byte) {
+func (store *environmentStore) Store(handle uint64, payload []byte) error {
+	if len(payload) > maxEnvironmentPayload {
+		return fmt.Errorf("EasyTier environment update exceeds %d bytes", maxEnvironmentPayload)
+	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	entry := store.latest[handle]
+	if entry.generation == math.MaxUint64 {
+		return fmt.Errorf("EasyTier environment generation exhausted")
+	}
 	entry.generation++
 	entry.payload = append(entry.payload[:0], payload...)
 	store.latest[handle] = entry
+	return nil
 }
 
 func (store *environmentStore) Take(handle, lastGeneration uint64) (environmentUpdate, bool) {
@@ -45,8 +57,14 @@ func (store *environmentStore) Take(handle, lastGeneration uint64) (environmentU
 	return environmentUpdate{generation: entry.generation, payload: append([]byte(nil), entry.payload...)}, true
 }
 
-func (adapter *Adapter) StoreEnvironment(handle uint64, payload []byte) {
-	adapter.environment.Store(handle, payload)
+func (adapter *Adapter) StoreEnvironment(handle uint64, payload []byte) error {
+	return adapter.environment.Store(handle, payload)
+}
+
+func (adapter *Adapter) DropEnvironment(handle uint64) {
+	adapter.environment.mu.Lock()
+	defer adapter.environment.mu.Unlock()
+	delete(adapter.environment.latest, handle)
 }
 
 func (adapter *Adapter) takeEnvironmentUpdateFunction() api.GoModuleFunction {
@@ -76,13 +94,17 @@ func (adapter *Adapter) takeEnvironmentUpdate(
 	if !ok {
 		return 0
 	}
-	if uint64(len(update.payload)) > uint64(bufferLength) {
+	size := uint32(8 + len(update.payload))
+	if size > bufferLength {
 		return statusInvalid
 	}
-	if !module.Memory().Write(buffer, update.payload) {
+	destination, ok := module.Memory().Read(buffer, size)
+	if !ok {
 		return statusMemory
 	}
-	return int32(len(update.payload))
+	binary.LittleEndian.PutUint64(destination, update.generation)
+	copy(destination[8:], update.payload)
+	return int32(size)
 }
 
 var takeEnvironmentUpdateParameterTypes = []api.ValueType{

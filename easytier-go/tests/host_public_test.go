@@ -56,6 +56,50 @@ func TestPublicLifecycleDoesNotExposeWazero(t *testing.T) {
 	}
 }
 
+func TestPublicEnvironmentUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	initial := netip.MustParseAddr("192.0.2.1")
+	host, err := corehost.New(ctx, corehost.Options{Platform: platform.Services{
+		Snapshot: platform.EnvironmentSnapshot{InterfaceIPv4s: []netip.Addr{initial}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(ctx)
+	instance, err := host.CreateInstance(ctx, instanceConfig(t, 1, "10.144.0.1", 0, false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkAddress := func(want netip.Addr) {
+		t.Helper()
+		node, err := instance.ShowNodeInfo(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addresses := node.GetIpList().GetInterfaceIpv4S()
+		if len(addresses) != 1 || addresses[0].GetAddr() != binary.BigEndian.Uint32(want.AsSlice()) {
+			t.Fatalf("interface addresses = %v, want %s", addresses, want)
+		}
+	}
+	checkAddress(initial)
+	next := netip.MustParseAddr("192.0.2.2")
+	update := platform.EnvironmentSnapshot{InterfaceIPv4s: []netip.Addr{next}}
+	if err := instance.UpdateEnvironment(ctx, update); err != nil {
+		t.Fatal(err)
+	}
+	checkAddress(next)
+	if err := instance.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.UpdateEnvironment(ctx, update); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("update after close = %v, want net.ErrClosed", err)
+	}
+}
+
 func TestPublicFacadeConnectsTwoCoresAndExchangesPacket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

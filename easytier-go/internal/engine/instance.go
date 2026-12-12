@@ -147,7 +147,18 @@ func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platfo
 	if err != nil {
 		return err
 	}
-	instance.host.adapter.StoreEnvironment(instance.guestHandle, payload)
+	host := instance.host
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if _, active := host.instances[instance]; !active || host.closed || instance.closing.Load() {
+		return net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := host.adapter.StoreEnvironment(instance.guestHandle, payload); err != nil {
+		return err
+	}
 	select {
 	case instance.completions <- struct{}{}:
 	default:

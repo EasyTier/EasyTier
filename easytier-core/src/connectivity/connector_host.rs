@@ -14,10 +14,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use arc_swap::ArcSwap;
@@ -106,6 +103,11 @@ pub trait ConnectorHostSocketBackend: HostSocketBackend + HostTcpListenerBackend
 
 impl<T> ConnectorHostSocketBackend for T where T: HostSocketBackend + HostTcpListenerBackend {}
 
+struct VersionedEnvironment {
+    generation: u64,
+    snapshot: HostConnectorEnvironmentSnapshot,
+}
+
 /// Adapts mechanical host sockets and captured environment state to the
 /// shared connector composition.
 pub struct HostConnectorRuntime<B, E>
@@ -116,11 +118,8 @@ where
     socket_runtime: HostSocketRuntime,
     sockets: HostSocketFactory<B>,
     listeners: HostTcpListenerFactory<B>,
-    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
+    environment: ArcSwap<VersionedEnvironment>,
     environment_io: Arc<E>,
-    /// Bumped by the host adapter whenever a new environment snapshot is
-    /// stored. Connector address caches use it to invalidate immediately.
-    environment_epoch: Arc<AtomicU64>,
     external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
 
@@ -132,24 +131,32 @@ where
     pub fn new(
         runtime: HostSocketRuntime,
         backend: Arc<B>,
-        environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
+        environment: HostConnectorEnvironmentSnapshot,
         environment_io: Arc<E>,
     ) -> Self {
         Self {
             socket_runtime: runtime.clone(),
             sockets: HostSocketFactory::new(runtime.clone(), backend.clone()),
             listeners: HostTcpListenerFactory::new(runtime, backend),
-            environment,
+            environment: ArcSwap::from_pointee(VersionedEnvironment {
+                generation: 0,
+                snapshot: environment,
+            }),
             environment_io,
-            environment_epoch: Arc::new(AtomicU64::new(0)),
             external_tunnel_connector: None,
         }
     }
 
-    /// Shares the host environment update epoch with the instance runtime.
-    pub fn with_environment_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
-        self.environment_epoch = epoch;
-        self
+    #[cfg(any(test, target_os = "wasi"))]
+    pub(crate) fn update_environment(
+        &self,
+        generation: u64,
+        snapshot: HostConnectorEnvironmentSnapshot,
+    ) {
+        self.environment.store(Arc::new(VersionedEnvironment {
+            generation,
+            snapshot,
+        }));
     }
 
     pub fn with_external_tunnel_connector(
@@ -247,11 +254,11 @@ where
     }
 
     async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-        self.environment.load().ip_list()
+        self.environment.load().snapshot.ip_list()
     }
 
     fn environment_epoch(&self) -> u64 {
-        self.environment_epoch.load(Ordering::Acquire)
+        self.environment.load().generation
     }
 
     async fn preferred_ipv6_source(
@@ -259,7 +266,7 @@ where
         ip: Ipv6Addr,
         _context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
-        self.environment.load().preferred_ipv6_source(ip)
+        self.environment.load().snapshot.preferred_ipv6_source(ip)
     }
 }
 
@@ -273,11 +280,11 @@ where
     }
 
     fn mapped_listeners(&self) -> Vec<Url> {
-        self.environment.load().mapped_listeners.clone()
+        self.environment.load().snapshot.mapped_listeners.clone()
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
-        self.environment.load().local_ips.contains(ip)
+        self.environment.load().snapshot.local_ips.contains(ip)
     }
 }
 
@@ -296,30 +303,12 @@ where
     B: ConnectorHostSocketBackend,
     E: HostConnectorEnvironmentIo,
 {
-    new_connector_host_shared(
+    let runtime = Arc::new(HostConnectorRuntime::new(
         socket_runtime,
         backend,
-        Arc::new(ArcSwap::from_pointee(environment)),
+        environment,
         environment_io,
-        Arc::new(AtomicU64::new(0)),
-    )
-}
-
-pub fn new_connector_host_shared<B, E>(
-    socket_runtime: HostSocketRuntime,
-    backend: Arc<B>,
-    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
-    environment_io: Arc<E>,
-    environment_epoch: Arc<AtomicU64>,
-) -> ConnectorHost<B, E>
-where
-    B: ConnectorHostSocketBackend,
-    E: HostConnectorEnvironmentIo,
-{
-    let runtime = Arc::new(
-        HostConnectorRuntime::new(socket_runtime, backend, environment, environment_io)
-            .with_environment_epoch(environment_epoch),
-    );
+    ));
     ConnectorHostAdapter::new(runtime.clone(), runtime)
 }
 
@@ -334,31 +323,8 @@ where
     B: ConnectorHostSocketBackend,
     E: HostConnectorEnvironmentIo,
 {
-    new_connector_host_with_external_tunnel_shared(
-        socket_runtime,
-        backend,
-        Arc::new(ArcSwap::from_pointee(environment)),
-        environment_io,
-        connector,
-        Arc::new(AtomicU64::new(0)),
-    )
-}
-
-pub fn new_connector_host_with_external_tunnel_shared<B, E>(
-    socket_runtime: HostSocketRuntime,
-    backend: Arc<B>,
-    environment: Arc<ArcSwap<HostConnectorEnvironmentSnapshot>>,
-    environment_io: Arc<E>,
-    connector: Arc<dyn ExternalTunnelConnector>,
-    environment_epoch: Arc<AtomicU64>,
-) -> ConnectorHost<B, E>
-where
-    B: ConnectorHostSocketBackend,
-    E: HostConnectorEnvironmentIo,
-{
     let runtime = Arc::new(
         HostConnectorRuntime::new(socket_runtime, backend, environment, environment_io)
-            .with_environment_epoch(environment_epoch)
             .with_external_tunnel_connector(connector),
     );
     ConnectorHostAdapter::new(runtime.clone(), runtime)
@@ -398,21 +364,38 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn host_connector_runtime_reports_shared_environment_epoch() {
-        let epoch = Arc::new(AtomicU64::new(0));
-        let runtime = HostConnectorRuntime::new(
+    #[tokio::test]
+    async fn updated_snapshot_replaces_cached_addresses_for_all_connector_paths() {
+        let runtime = Arc::new(HostConnectorRuntime::new(
             HostSocketRuntime::new(),
             Arc::new(UnsupportedBackend::default()),
-            Arc::new(ArcSwap::from_pointee(
-                HostConnectorEnvironmentSnapshot::default(),
-            )),
+            test_environment_snapshot(),
             Arc::new(TestEnvironmentIo::default()),
-        )
-        .with_environment_epoch(epoch.clone());
-        assert_eq!(ConnectorRuntime::environment_epoch(&runtime), 0);
-        epoch.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(ConnectorRuntime::environment_epoch(&runtime), 1);
+        ));
+        let host = ConnectorHostAdapter::new(runtime.clone(), runtime.clone());
+        let context = SocketContext::default();
+        assert_eq!(
+            host.collect_ip_addrs(&context).await,
+            test_environment_snapshot().ip_list()
+        );
+
+        let next = HostConnectorEnvironmentSnapshot {
+            interface_ipv4s: vec![Ipv4Addr::new(192, 0, 2, 2)],
+            ..Default::default()
+        };
+        runtime.update_environment(7, next.clone());
+        assert_eq!(runtime.environment_epoch(), 7);
+        assert_eq!(
+            host.interface_addrs().await.unwrap().interface_ipv4s,
+            next.interface_ipv4s
+        );
+        assert_eq!(
+            host.collect_foreign_ip_addrs(&context).await,
+            next.ip_list()
+        );
+        assert_eq!(host.collect_ip_addrs(&context).await, next.ip_list());
+        assert!(host.mapped_listeners().is_empty());
+        assert!(!host.is_local_ip(&"192.0.2.1".parse().unwrap()));
     }
 
     #[derive(Default)]

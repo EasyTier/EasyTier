@@ -165,7 +165,7 @@ func encodeEnvironmentSnapshot(
 		}
 	}
 	for index, address := range snapshot.LocalIPs {
-		if !address.IsValid() {
+		if !address.IsValid() || address.Zone() != "" {
 			return environmentSnapshot{}, fmt.Errorf("local IP %d is invalid", index)
 		}
 		encoded.LocalIPs[index] = address.String()
@@ -206,5 +206,5 @@ func encodeOptionalIP(
 }
 
 func isIPv6(address netip.Addr) bool {
-	return address.Is6() && !address.Is4In6()
+	return address.Is6() && !address.Is4In6() && address.Zone() == ""
 }

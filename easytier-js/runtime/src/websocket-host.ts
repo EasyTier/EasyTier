@@ -154,6 +154,7 @@ export class WebSocketHost {
     ) => (handle === PACKET_SINK_HANDLE ? 0 : HOST_INVALID),
     start_packet_write_ready: () => HOST_UNSUPPORTED,
     take_packet_write_ready: () => HOST_UNSUPPORTED,
+    take_environment_update: () => 0,
     start_read: () => HOST_UNSUPPORTED,
     take_read: () => HOST_UNSUPPORTED,
     start_write: () => HOST_UNSUPPORTED,
