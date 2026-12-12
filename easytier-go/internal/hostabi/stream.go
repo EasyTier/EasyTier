@@ -84,26 +84,22 @@ func (adapter *Adapter) takeRead(
 	destination uint32,
 	capacity uint32,
 ) int32 {
-	var written int
-	var memErr bool
-	err := adapter.reactor.TakeReadInto(operation, func(data []byte) {
-		if uint32(len(data)) > capacity {
-			memErr = true
+	var result int32
+	err := adapter.reactor.TakeReadInto(operation, func(data []byte, readErr error) {
+		if readErr != nil {
 			return
 		}
-		if len(data) > 0 && !module.Memory().Write(destination, data) {
-			memErr = true
+		if uint32(len(data)) > capacity ||
+			(len(data) > 0 && !module.Memory().Write(destination, data)) {
+			result = statusMemory
 			return
 		}
-		written = len(data)
+		result = int32(len(data))
 	})
 	if err != nil {
 		return operationStatus(err)
 	}
-	if memErr {
-		return statusMemory
-	}
-	return int32(written)
+	return result
 }
 
 func (adapter *Adapter) startWrite(

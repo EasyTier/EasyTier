@@ -105,6 +105,9 @@ func (reactor *Reactor) runStreamRead(
 ) {
 	defer reactor.workers.Done()
 	n, err := stream.connection.Read(buffer)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
 
 	reactor.mu.Lock()
 	stream.readRunning = false
@@ -128,13 +131,13 @@ func (reactor *Reactor) runStreamRead(
 
 func (reactor *Reactor) TakeRead(operation uint64) ([]byte, error) {
 	var data []byte
-	err := reactor.TakeReadInto(operation, func(chunk []byte) {
+	err := reactor.TakeReadInto(operation, func(chunk []byte, _ error) {
 		data = append([]byte(nil), chunk...)
 	})
 	return data, err
 }
 
-func (reactor *Reactor) TakeReadInto(operation uint64, consume func([]byte)) error {
+func (reactor *Reactor) TakeReadInto(operation uint64, consume func([]byte, error)) error {
 	reactor.mu.Lock()
 	waiter, exists := reactor.reads[operation]
 	if !exists || reactor.operations[operation] != operationRead {
@@ -157,9 +160,7 @@ func (reactor *Reactor) TakeReadInto(operation uint64, consume func([]byte)) err
 		if take > int(waiter.capacity) {
 			take = int(waiter.capacity)
 		}
-		if consume != nil {
-			consume(stream.readData[:take])
-		}
+		chunk := stream.readData[:take]
 		if take == len(stream.readData) {
 			stream.readData = nil
 			err = stream.readErr
@@ -170,6 +171,9 @@ func (reactor *Reactor) TakeReadInto(operation uint64, consume func([]byte)) err
 			}
 		} else {
 			stream.readData = stream.readData[take:]
+		}
+		if consume != nil {
+			consume(chunk, err)
 		}
 	} else {
 		err = net.ErrClosed
@@ -189,9 +193,6 @@ func (reactor *Reactor) TakeReadInto(operation uint64, consume func([]byte)) err
 	task.launch(reactor)
 	if ready {
 		reactor.signalCompletion()
-	}
-	if errors.Is(err, io.EOF) {
-		err = nil
 	}
 	return err
 }

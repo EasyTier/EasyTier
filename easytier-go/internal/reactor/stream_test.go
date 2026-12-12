@@ -323,12 +323,12 @@ func TestStreamReadReusesBufferAndReleasesOnClose(t *testing.T) {
 		waitForCompletion(t, runtime)
 
 		var got []byte
-		if err := runtime.TakeReadInto(i, func(chunk []byte) {
+		if err := runtime.TakeReadInto(i, func(chunk []byte, _ error) {
 			if len(chunk) > 0 {
 				if firstPtr == nil {
 					firstPtr = &chunk[0]
 				} else if &chunk[0] != firstPtr {
-					t.Fatalf("expected read buffer to be reused across operations")
+					t.Error("expected read buffer to be reused across operations")
 				}
 			}
 			got = append(got, chunk...)
@@ -384,12 +384,12 @@ func TestTakeReadIntoSupportsPartialReads(t *testing.T) {
 
 	waitForCompletion(t, runtime)
 	var first, second string
-	if err := runtime.TakeReadInto(2, func(chunk []byte) {
+	if err := runtime.TakeReadInto(2, func(chunk []byte, _ error) {
 		first = string(chunk)
 	}); err != nil {
 		t.Fatalf("take second read: %v", err)
 	}
-	if err := runtime.TakeReadInto(3, func(chunk []byte) {
+	if err := runtime.TakeReadInto(3, func(chunk []byte, _ error) {
 		second = string(chunk)
 	}); err != nil {
 		t.Fatalf("take third read: %v", err)
@@ -416,7 +416,7 @@ func BenchmarkStreamRead64KiB(b *testing.B) {
 		}
 		for {
 			n := 0
-			err := r.TakeReadInto(op, func(chunk []byte) {
+			err := r.TakeReadInto(op, func(chunk []byte, _ error) {
 				n = copy(dst, chunk)
 			})
 			if err == ErrPending {
