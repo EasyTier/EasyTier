@@ -312,6 +312,25 @@ const gatewayFollowed = () =>
     && initialNodes.value.length === 1
     && initialNodes.value[0] === gatewayInfo.value?.peer_url;
 
+const networkInheritedPeers = computed<string[]>(() => {
+    const current = network.value;
+    if (!current) {
+        return [];
+    }
+    switch (current.networking_method) {
+        case 'Gateway':
+            return gatewayInfo.value?.enabled && gatewayInfo.value?.peer_url
+                ? [gatewayInfo.value.peer_url]
+                : [];
+        case 'Manual':
+            return [...(current.peer_urls ?? [])];
+        case 'PublicServer':
+            return current.public_server_url ? [current.public_server_url] : [];
+        default:
+            return [];
+    }
+});
+
 const loadSettingsForm = () => {
     if (!network.value) {
         return;
@@ -325,27 +344,7 @@ const loadSettingsForm = () => {
         regenerate_secret: false,
     };
     settingsSecretBaseline.value = network.value.network_secret;
-    // Present every networking method as an initial-node list: the gateway
-    // URL for gateway networks, the stored peers otherwise.
-    switch (network.value.networking_method) {
-        case 'Gateway':
-            initialNodes.value =
-                gatewayInfo.value?.enabled && gatewayInfo.value?.peer_url
-                    ? [gatewayInfo.value.peer_url]
-                    : [];
-            break;
-        case 'Manual':
-            initialNodes.value = [...(network.value.peer_urls ?? [])];
-            break;
-        case 'PublicServer':
-            initialNodes.value = network.value.public_server_url
-                ? [network.value.public_server_url]
-                : [];
-            break;
-        default:
-            initialNodes.value = [];
-            break;
-    }
+    initialNodes.value = [...networkInheritedPeers.value];
     settingsLoaded.value = true;
 };
 
@@ -393,7 +392,6 @@ const configSaving = ref(false);
 const configLoaded = ref(false);
 const configMember = ref<CentralNetworkMember | null>(null);
 const configForm = ref<NetworkTypes.NetworkConfig>(NetworkTypes.DEFAULT_NETWORK_CONFIG());
-const configBaseline = ref<{ network_name: string; network_secret: string }>({ network_name: '', network_secret: '' });
 let configRequest = 0;
 
 watch(editMemberVisible, (visible) => {
@@ -408,10 +406,6 @@ const loadMemberConfigForm = async (member: CentralNetworkMember) => {
         const raw = await api?.get_member_config(networkId.value, member.device_id);
         if (request !== configRequest) return;
         configForm.value = NetworkTypes.normalizeNetworkConfig(raw);
-        configBaseline.value = {
-            network_name: String(configForm.value.network_name ?? ''),
-            network_secret: String(configForm.value.network_secret ?? ''),
-        };
         configLoaded.value = true;
     } catch (e: any) {
         if (request !== configRequest) return;
@@ -421,15 +415,9 @@ const loadMemberConfigForm = async (member: CentralNetworkMember) => {
 
 const saveMemberConfig = async () => {
     if (!configMember.value) return;
-    const form = configForm.value;
-    if (String(form.network_name ?? '') !== configBaseline.value.network_name
-        || String(form.network_secret ?? '') !== configBaseline.value.network_secret) {
-        toast.add({ severity: 'warn', summary: t('web.network_detail.advanced_config'),
-            detail: t('web.network_detail.identity_ignored'), life: 4000 });
-    }
     configSaving.value = true;
     try {
-        await api?.set_member_config(networkId.value, configMember.value.device_id, NetworkTypes.toBackendNetworkConfig(form));
+        await api?.set_member_config(networkId.value, configMember.value.device_id, NetworkTypes.toBackendNetworkConfig(configForm.value));
         editMemberVisible.value = false;
         await loadAll();
         toast.add({ severity: 'success', summary: t('web.network_detail.advanced_config'), detail: t('web.device_management.config_saved'), life: 2000 });
@@ -1306,8 +1294,8 @@ const switchTab = async (tab: string) => {
                     </TabPanel>
                     <TabPanel value="advanced">
                         <div v-if="!configLoaded" class="flex justify-center py-6"><ProgressSpinner /></div>
-                        <Config v-else v-model:cur-network="configForm" :config-invalid="false" :hide-secure-mode="true"
-                            :edit-vpn-portal-clients="true" />
+                        <Config v-else v-model:cur-network="configForm" :config-invalid="false" mode="member-override"
+                            :inherited-peers="networkInheritedPeers" />
                     </TabPanel>
                 </TabPanels>
             </Tabs>

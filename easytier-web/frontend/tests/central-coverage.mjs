@@ -259,16 +259,26 @@ try {
         await eventualPing(a, b.vip);
         return ping(a, b.vip);
     });
-    await step(['M04', 'M05'], 'advanced overrides and protected central identity', async () => {
-        await setOverride(a, { ...baseOverride(a), mtu: 1300, instance_id: randomUUID(), network_name: 'hijack', network_secret: 'hijack', dhcp: true, virtual_ipv4: '1.2.3.4', peer_urls: ['tcp://127.0.0.1:9'] });
+    await step(['M04', 'M05'], 'advanced overrides, protected central identity, and per-member peer overrides', async () => {
+        await setOverride(a, { ...baseOverride(a), mtu: 1300, instance_id: randomUUID(), network_name: 'hijack', network_secret: 'hijack', hostname: 'hijack', dhcp: true, virtual_ipv4: '1.2.3.4' });
         await waitFor(async () => (await runtimeConfig(a)).mtu === 1300, 'MTU override');
         const actual = await runtimeConfig(a);
         assert.equal(actual.network_name, network.network_name); assert.equal(actual.instance_id, network.network_id); assert.equal(actual.virtual_ipv4, a.vip);
         assert.notEqual(actual.network_secret, 'hijack');
+        assert.deepEqual(actual.peer_urls, [peerUrl]);
+        const stored = await request('GET', `${memberPath(a)}/config`);
+        for (const field of ['network_name', 'network_secret', 'instance_id', 'virtual_ipv4', 'hostname', 'dhcp']) {
+            assert.equal(stored[field], undefined);
+        }
+        const memberPeer = `tcp://${b.ip}:11010`;
+        await setOverride(a, { ...baseOverride(a), peer_urls: [memberPeer] });
+        await waitFor(async () => JSON.stringify((await runtimeConfig(a)).peer_urls) === JSON.stringify([memberPeer]), 'member peer override applied');
+        assert.deepEqual((await runtimeConfig(b)).peer_urls, [peerUrl]);
         await request('DELETE', `${memberPath(a)}/config`, undefined, 204);
         assert.deepEqual(await request('GET', `${memberPath(a)}/config`), {});
         await setOverride(a, baseOverride(a));
-        return { identity: actual.network_name, mtu: actual.mtu };
+        await waitFor(async () => JSON.stringify((await runtimeConfig(a)).peer_urls) === JSON.stringify([peerUrl]), 'base override restored');
+        return { identity: actual.network_name, mtu: actual.mtu, memberPeer };
     });
     await step(['M07'], 'concurrent member changes preserve both updates', async () => {
         await Promise.all([request('PATCH', memberPath(a), { hostname_override: 'concurrent-a' }), request('PATCH', memberPath(b), { hostname_override: 'concurrent-b' })]);

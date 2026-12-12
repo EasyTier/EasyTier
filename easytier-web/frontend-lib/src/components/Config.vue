@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { v4 as uuidv4 } from 'uuid'
-import { AutoComplete, Button, Checkbox, Dialog, Divider, InputNumber, InputSwitch, InputText, MultiSelect, Panel, Password, SelectButton, ToggleButton } from 'primevue'
+import { AutoComplete, Button, Checkbox, Dialog, Divider, InputNumber, InputSwitch, InputText, MultiSelect, Panel, Password, SelectButton, Tag, ToggleButton } from 'primevue'
 import InputGroup from 'primevue/inputgroup'
 import InputGroupAddon from 'primevue/inputgroupaddon'
 import {
@@ -24,12 +24,8 @@ const props = defineProps<{
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
-  /// Hide the secure-mode switch and the temporary-credential entry; for
-  /// callers where secure mode is a network-level property managed
-  /// elsewhere.
-  hideSecureMode?: boolean
-  /// Central members save their clients through the configuration owner.
-  editVpnPortalClients?: boolean
+  mode?: 'standalone' | 'member-override'
+  inheritedPeers?: string[]
 }>()
 
 defineEmits(['runNetwork'])
@@ -38,6 +34,19 @@ const curNetwork = defineModel('curNetwork', {
   type: Object as () => NetworkConfig,
   default: DEFAULT_NETWORK_CONFIG,
 })
+
+const isMemberOverride = computed(() => props.mode === 'member-override')
+const inheritedPeerUrls = computed(() =>
+  (props.inheritedPeers ?? []).map((url) => url.trim()).filter((url) => url.length > 0),
+)
+const hasPeerOverride = computed(() =>
+  (curNetwork.value.peer_urls ?? []).some((url) => url.trim().length > 0),
+)
+
+function clearPeerOverride() {
+  curNetwork.value.peer_urls = []
+  curNetwork.value.peers = []
+}
 
 // --- network identity: shared secret (default) or admin-issued credential ---
 const identityMode = ref<'secret' | 'credential'>('secret')
@@ -288,9 +297,9 @@ function removeVpnPortalClient(index: number) {
     <div class="flex flex-col h-full">
       <div class="flex flex-col">
         <div class="w-full self-center ">
-          <Panel :header="t('basic_settings')">
+          <Panel :header="isMemberOverride ? t('initial_nodes') : t('basic_settings')">
             <div class="flex flex-col gap-y-2">
-              <div class="flex flex-row gap-x-9 flex-wrap">
+              <div v-if="!isMemberOverride" class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
                   <div class="flex items-center" for="virtual_ip">
                     <label class="mr-2"> {{ t('virtual_ipv4') }} </label>
@@ -313,11 +322,11 @@ function removeVpnPortalClient(index: number) {
                 </div>
               </div>
 
-              <div class="flex flex-row gap-x-9 flex-wrap">
+              <div v-if="!isMemberOverride" class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
                   <label for="network_name">{{ t('network_name') }}</label>
                   <InputText id="network_name" v-model="curNetwork.network_name" aria-describedby="network_name-help" />
-                  <div v-if="!hideSecureMode && identityMode === 'secret'" class="flex items-center gap-2">
+                  <div v-if="identityMode === 'secret'" class="flex items-center gap-2">
                     <InputSwitch inputId="secure_mode" v-model="secureModeEnabled" />
                     <label for="secure_mode" class="cursor-pointer">{{ t('secure_mode') }}</label>
                     <span class="pi pi-question-circle text-sm" v-tooltip.top="t('secure_mode_hint')"></span>
@@ -327,12 +336,10 @@ function removeVpnPortalClient(index: number) {
                   <label for="network_secret">{{ t('network_secret') }}</label>
                   <Password id="network_secret" v-model="curNetwork.network_secret"
                     aria-describedby="network_secret-help" toggleMask :feedback="false" fluid />
-                  <template v-if="!hideSecureMode">
-                    <button type="button" class="self-start text-sm underline cursor-pointer bg-transparent border-none p-0"
-                      @click="useCredentialMode">
-                      {{ t('use_credential') }} <i class="pi pi-angle-right"></i>
-                    </button>
-                  </template>
+                  <button type="button" class="self-start text-sm underline cursor-pointer bg-transparent border-none p-0"
+                    @click="useCredentialMode">
+                    {{ t('use_credential') }} <i class="pi pi-angle-right"></i>
+                  </button>
                 </div>
                 <div v-else class="flex flex-col gap-2 basis-5/12 grow">
                   <label for="credential_secret">{{ t('credential_secret') }}</label>
@@ -340,25 +347,41 @@ function removeVpnPortalClient(index: number) {
                     aria-describedby="credential_secret-help" toggleMask :feedback="false" fluid
                     :class="{ 'p-invalid': credentialInvalid }" />
                   <small id="credential_secret-help" class="text-xs">{{ t('credential_secret_hint') }}</small>
-                  <template v-if="!hideSecureMode">
-                    <div class="text-xs">{{ t('credential_mode_hint') }}</div>
-                    <button type="button" class="self-start text-sm underline cursor-pointer bg-transparent border-none p-0"
-                      @click="useSecretMode">
-                      <i class="pi pi-angle-left"></i> {{ t('use_network_secret') }}
-                    </button>
-                  </template>
+                  <div class="text-xs">{{ t('credential_mode_hint') }}</div>
+                  <button type="button" class="self-start text-sm underline cursor-pointer bg-transparent border-none p-0"
+                    @click="useSecretMode">
+                    <i class="pi pi-angle-left"></i> {{ t('use_network_secret') }}
+                  </button>
                 </div>
               </div>
 
               <div class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
-                  <div class="flex items-center">
-                    <label for="initial_nodes">{{ t('initial_nodes') }}</label>
-                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-2">
+                      <label for="initial_nodes">{{ t('initial_nodes') }}</label>
+                      <span class="pi pi-question-circle self-center"
+                        v-tooltip="t(isMemberOverride ? 'initial_nodes_override_help' : 'initial_nodes_help')"></span>
+                      <Tag v-if="isMemberOverride"
+                        :value="t(hasPeerOverride ? 'initial_nodes_overridden' : 'initial_nodes_inherited')"
+                        :severity="hasPeerOverride ? 'info' : 'secondary'" />
+                    </div>
+                    <Button v-if="isMemberOverride && hasPeerOverride"
+                      :label="t('initial_nodes_use_network_default')" icon="pi pi-replay" text size="small"
+                      severity="secondary" @click="clearPeerOverride" />
+                  </div>
+                  <div v-if="isMemberOverride && !hasPeerOverride" data-testid="inherited-peers-preview"
+                    class="flex flex-col gap-1 rounded-md border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/40 px-3 py-2 text-xs text-surface-500 dark:text-surface-400">
+                    <div v-for="peer in inheritedPeerUrls" :key="peer"
+                      class="font-mono text-surface-700 dark:text-surface-200 break-all">
+                      {{ peer }}
+                    </div>
+                    <div v-if="inheritedPeerUrls.length === 0">{{ t('initial_nodes_inherited_standalone') }}</div>
                   </div>
                   <div class="items-center flex flex-col p-fluid gap-y-2">
                     <UrlListInput id="initial_nodes" v-model="curNetwork.peer_urls" :protos="protos"
-                      defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
+                      defaultUrl="tcp://:11010"
+                      :add-label="isMemberOverride && !hasPeerOverride ? t('override_initial_nodes') : t('add_initial_node')"
                       :placeholder="t('initial_node_placeholder')" />
                   </div>
                 </div>
@@ -387,7 +410,7 @@ function removeVpnPortalClient(index: number) {
                 </div>
               </div>
 
-              <div class="flex flex-row gap-x-9 flex-wrap">
+              <div v-if="!isMemberOverride" class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
                   <label for="hostname">{{ t('hostname') }}</label>
                   <InputText id="hostname" v-model="curNetwork.hostname" aria-describedby="hostname-help" :format="true"
@@ -409,7 +432,7 @@ function removeVpnPortalClient(index: number) {
                   <Checkbox v-model="vpnPortalEnabled" input-id="vpn_portal_enabled" :binary="true" />
                   <label for="vpn_portal_enabled">{{ t('vpn_portal_enable') }}</label>
                 </div>
-                <p class="text-sm text-surface-500 dark:text-surface-400">{{ t(editVpnPortalClients ? 'vpn_portal_config_clients_help' : 'vpn_portal_setup_help') }}</p>
+                <p class="text-sm text-surface-500 dark:text-surface-400">{{ t(isMemberOverride ? 'vpn_portal_config_clients_help' : 'vpn_portal_setup_help') }}</p>
                 <details v-if="vpnPortalEnabled && curNetwork.vpn_portal_config">
                   <summary class="cursor-pointer text-sm">{{ t('vpn_portal_advanced') }}</summary>
                   <div class="flex flex-col gap-2 mt-3">
@@ -418,7 +441,7 @@ function removeVpnPortalClient(index: number) {
                       :placeholder="t('vpn_portal_wireguard_listen_placeholder')" />
                   </div>
                 </details>
-                <template v-if="editVpnPortalClients && vpnPortalEnabled && curNetwork.vpn_portal_config">
+                <template v-if="isMemberOverride && vpnPortalEnabled && curNetwork.vpn_portal_config">
                   <div class="flex items-center justify-between gap-3">
                     <label>{{ t('vpn_portal_clients') }}</label>
                     <Button icon="pi pi-plus" :label="t('vpn_portal_add_client')" severity="secondary" size="small"
@@ -658,19 +681,21 @@ function removeVpnPortalClient(index: number) {
             </div>
           </Panel>
 
-          <Divider />
+          <template v-if="!isMemberOverride">
+            <Divider />
 
-          <Panel :header="t('acl.title')" toggleable collapsed>
-            <div v-if="curNetwork.acl" class="flex flex-col gap-y-2">
-              <AclManager v-model="curNetwork.acl" />
-            </div>
-            <div v-else class="flex justify-center p-4">
-              <Button :label="t('acl.enabled')"
-                @click="curNetwork.acl = { acl_v1: { chains: [], group: { declares: [], members: [] } } }" />
-            </div>
-          </Panel>
+            <Panel :header="t('acl.title')" toggleable collapsed>
+              <div v-if="curNetwork.acl" class="flex flex-col gap-y-2">
+                <AclManager v-model="curNetwork.acl" />
+              </div>
+              <div v-else class="flex justify-center p-4">
+                <Button :label="t('acl.enabled')"
+                  @click="curNetwork.acl = { acl_v1: { chains: [], group: { declares: [], members: [] } } }" />
+              </div>
+            </Panel>
+          </template>
 
-          <div class="flex pt-6 justify-center">
+          <div v-if="!isMemberOverride" class="flex pt-6 justify-center">
             <Button :label="actionLabel || t('run_network')" icon="pi pi-arrow-right" icon-pos="right" :disabled="configInvalid || credentialInvalid"
               @click="$emit('runNetwork', curNetwork)" />
           </div>
