@@ -690,7 +690,7 @@ impl PeerConn {
             .pinned_remote_static_pubkey(self.tunnel_info.as_ref())
     }
 
-    async fn send_noise_msg<Msg: prost::Message + Debug>(
+    async fn send_noise_msg<Msg: prost::Message>(
         &self,
         pb: Msg,
         packet_type: PacketType,
@@ -698,14 +698,14 @@ impl PeerConn {
         metric_network_name: &str,
         hs: &mut snow::HandshakeState,
     ) -> Result<(), Error> {
-        tracing::info!(
-            "send noise msg: {:?}, packet_type: {:?}, from: {:?}, to: {:?}",
-            pb,
-            packet_type,
-            self.my_peer_id,
-            remote_peer_id
-        );
         let payload = pb.encode_to_vec();
+        tracing::info!(
+            packet_type = ?packet_type,
+            from = ?self.my_peer_id,
+            to = ?remote_peer_id,
+            payload_len = payload.len(),
+            "send noise msg"
+        );
         let mut msg = vec![0u8; 4096];
         let msg_len = hs
             .write_message(&payload, &mut msg)

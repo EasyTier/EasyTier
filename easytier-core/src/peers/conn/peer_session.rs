@@ -182,7 +182,7 @@ impl PeerSessionStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, root_key_32))]
     pub fn apply_initiator_action(
         &self,
         key: &SessionKey,

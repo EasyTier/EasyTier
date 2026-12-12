@@ -228,7 +228,7 @@ pub struct SecureDatagramSession {
 impl std::fmt::Debug for SecureDatagramSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecureDatagramSession")
-            .field("root_key", &self.root_key)
+            .field("root_key", &"[REDACTED]")
             .field("session_generation", &self.session_generation)
             .field("send_epoch", &self.send_epoch)
             .field("send_seq", &self.send_seq)
@@ -1036,5 +1036,28 @@ mod tests {
         s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, true);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
+    }
+
+    #[test]
+    fn debug_redacts_root_key() {
+        let root_key = [
+            0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x12, 0x34, 0x56, 0x78, 0x9a,
+            0xbc, 0xde, 0xf0, 0x42,
+        ];
+        let s = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        let debug_output = format!("{s:?}");
+        assert!(debug_output.contains("[REDACTED]"));
+        assert!(!debug_output.contains("222, 173, 190, 239"));
+        assert!(!debug_output.contains("deadbeef"));
+        assert!(!debug_output.contains("DEADBEEF"));
+        assert!(!debug_output.contains(&format!("{root_key:?}")));
     }
 }

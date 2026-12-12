@@ -11,6 +11,77 @@ include!(concat!(env!("OUT_DIR"), "/peer_rpc.rs"));
 #[cfg(feature = "json-rpc")]
 include!(concat!(env!("OUT_DIR"), "/peer_rpc.serde.rs"));
 
+impl std::fmt::Debug for PeerConnNoiseMsg2Pb {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerConnNoiseMsg2Pb")
+            .field("b_network_name", &self.b_network_name)
+            .field("role_hint", &self.role_hint)
+            .field("action", &self.action)
+            .field("b_session_generation", &self.b_session_generation)
+            .field(
+                "root_key_32",
+                &self.root_key_32.as_ref().map(|_| "<redacted>"),
+            )
+            .field("initial_epoch", &self.initial_epoch)
+            .field("b_conn_id", &self.b_conn_id)
+            .field("a_conn_id_echo", &self.a_conn_id_echo)
+            .field(
+                "secret_proof_32",
+                &self.secret_proof_32.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "server_encryption_algorithm",
+                &self.server_encryption_algorithm,
+            )
+            .field("features", &self.features)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PeerConnNoiseMsg3Pb {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerConnNoiseMsg3Pb")
+            .field("a_conn_id_echo", &self.a_conn_id_echo)
+            .field("b_conn_id_echo", &self.b_conn_id_echo)
+            .field(
+                "secret_proof_32",
+                &self.secret_proof_32.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_digest",
+                &if self.secret_digest.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RelayNoiseMsg2Pb {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelayNoiseMsg2Pb")
+            .field("action", &self.action)
+            .field("b_session_generation", &self.b_session_generation)
+            .field(
+                "root_key_32",
+                &self.root_key_32.as_ref().map(|_| "<redacted>"),
+            )
+            .field("initial_epoch", &self.initial_epoch)
+            .field("b_conn_id", &self.b_conn_id)
+            .field("a_conn_id_echo", &self.a_conn_id_echo)
+            .field(
+                "server_encryption_algorithm",
+                &self.server_encryption_algorithm,
+            )
+            .finish()
+    }
+}
+
 impl PeerGroupInfo {
     pub fn generate_with_proof(group_name: String, group_secret: String, peer_id: PeerId) -> Self {
         let mut mac = Hmac::<Sha256>::new_from_slice(group_secret.as_bytes())
@@ -508,5 +579,41 @@ mod tests {
 
         assert!(proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, "sec-1"));
         assert!(!proof.verify_credential_hmac("sec-1"));
+    }
+
+    #[test]
+    fn noise_handshake_messages_redact_secrets_in_debug() {
+        let root_key = vec![0xAB, 0xCD, 0xEF, 0x91];
+        let secret_proof = vec![0x55, 0x66, 0x77, 0x88];
+        let secret_digest = vec![0x19, 0x28, 0x37, 0x46];
+
+        let msg2 = PeerConnNoiseMsg2Pb {
+            b_network_name: "net".to_owned(),
+            root_key_32: Some(root_key.clone()),
+            secret_proof_32: Some(secret_proof.clone()),
+            ..Default::default()
+        };
+        let msg2_dbg = format!("{msg2:?}");
+        assert!(msg2_dbg.contains("<redacted>"));
+        assert!(!msg2_dbg.contains("171, 205, 239, 145"));
+        assert!(!msg2_dbg.contains("85, 102, 119, 136"));
+
+        let msg3 = PeerConnNoiseMsg3Pb {
+            secret_proof_32: Some(secret_proof),
+            secret_digest,
+            ..Default::default()
+        };
+        let msg3_dbg = format!("{msg3:?}");
+        assert!(msg3_dbg.contains("<redacted>"));
+        assert!(!msg3_dbg.contains("85, 102, 119, 136"));
+        assert!(!msg3_dbg.contains("25, 40, 55, 70"));
+
+        let relay_msg2 = RelayNoiseMsg2Pb {
+            root_key_32: Some(root_key),
+            ..Default::default()
+        };
+        let relay_msg2_dbg = format!("{relay_msg2:?}");
+        assert!(relay_msg2_dbg.contains("<redacted>"));
+        assert!(!relay_msg2_dbg.contains("171, 205, 239, 145"));
     }
 }
