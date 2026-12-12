@@ -22,6 +22,24 @@ pub struct UpsertResponderSessionReturn {
     pub initial_epoch: u32,
 }
 
+enum PendingResponderSessionKind {
+    Create {
+        root_key: [u8; 32],
+        send_algorithm: String,
+        recv_algorithm: String,
+    },
+    Existing(Arc<PeerSession>),
+}
+
+pub struct PendingResponderSession {
+    key: SessionKey,
+    kind: PendingResponderSessionKind,
+    pub action: PeerSessionAction,
+    pub session_generation: u32,
+    pub root_key: Option<[u8; 32]>,
+    pub initial_epoch: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerSessionAction {
     Join,
@@ -113,6 +131,132 @@ impl PeerSessionStore {
     }
 
     #[tracing::instrument(skip(self))]
+    pub fn prepare_responder_session(
+        &self,
+        key: &SessionKey,
+        a_session_generation: Option<u32>,
+        send_algorithm: String,
+        recv_algorithm: String,
+    ) -> Result<PendingResponderSession, anyhow::Error> {
+        tracing::event!(tracing::Level::INFO, ?key, "prepare_responder_session");
+        let existing = self
+            .sessions
+            .get(key)
+            .map(|v| v.session.clone())
+            .filter(|s| s.is_valid());
+        match existing {
+            None => {
+                let root_key = PeerSession::new_root_key();
+                let session_generation = 1u32;
+                let initial_epoch = 0u32;
+                Ok(PendingResponderSession {
+                    key: key.clone(),
+                    kind: PendingResponderSessionKind::Create {
+                        root_key,
+                        send_algorithm,
+                        recv_algorithm,
+                    },
+                    action: PeerSessionAction::Create,
+                    session_generation,
+                    root_key: Some(root_key),
+                    initial_epoch,
+                })
+            }
+            Some(session) => {
+                session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
+                let local_gen = session.session_generation();
+                if a_session_generation.is_some_and(|g| g == local_gen) {
+                    Ok(PendingResponderSession {
+                        key: key.clone(),
+                        kind: PendingResponderSessionKind::Existing(session),
+                        action: PeerSessionAction::Join,
+                        session_generation: local_gen,
+                        root_key: None,
+                        initial_epoch: 0,
+                    })
+                } else {
+                    let initial_epoch = session.next_sync_epoch();
+                    let root_key = session.root_key();
+                    Ok(PendingResponderSession {
+                        key: key.clone(),
+                        kind: PendingResponderSessionKind::Existing(session),
+                        action: PeerSessionAction::Sync,
+                        session_generation: local_gen,
+                        root_key: Some(root_key),
+                        initial_epoch,
+                    })
+                }
+            }
+        }
+    }
+
+    #[tracing::instrument(skip(self, pending))]
+    pub fn commit_responder_session(
+        &self,
+        pending: PendingResponderSession,
+        peer_static_pubkey: Option<[u8; 32]>,
+    ) -> Result<Arc<PeerSession>, anyhow::Error> {
+        let key = pending.key;
+        match pending.kind {
+            PendingResponderSessionKind::Create {
+                root_key,
+                send_algorithm,
+                recv_algorithm,
+            } => {
+                if let Some(existing) = self.sessions.get(&key)
+                    && !existing.session.is_valid()
+                {
+                    drop(existing);
+                    self.sessions.remove(&key);
+                }
+                let (session, existed) = {
+                    let mut existed = true;
+                    let entry = self.sessions.entry(key.clone()).or_insert_with(|| {
+                        existed = false;
+                        PeerSessionEntry::new(Arc::new(PeerSession::new(
+                            key.peer_id,
+                            root_key,
+                            pending.session_generation,
+                            pending.initial_epoch,
+                            send_algorithm.clone(),
+                            recv_algorithm.clone(),
+                            peer_static_pubkey,
+                        )))
+                    });
+                    entry.touch();
+                    (entry.session.clone(), existed)
+                };
+                if existed {
+                    session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
+                    session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
+                    session.sync_root_key(
+                        root_key,
+                        pending.session_generation,
+                        pending.initial_epoch,
+                        true,
+                    );
+                }
+                Ok(session)
+            }
+            PendingResponderSessionKind::Existing(session) => {
+                if !session.is_valid() {
+                    return Err(anyhow!("responder session invalidated during handshake"));
+                }
+                session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
+                if let Some(entry) = self.sessions.get(&key) {
+                    if Arc::ptr_eq(&entry.session, &session) {
+                        entry.touch();
+                    }
+                } else {
+                    self.sessions
+                        .insert(key, PeerSessionEntry::new(session.clone()));
+                }
+                Ok(session)
+            }
+        }
+    }
+
+    #[tracing::instrument(skip(self))]
     pub fn upsert_responder_session(
         &self,
         key: &SessionKey,
@@ -122,63 +266,24 @@ impl PeerSessionStore {
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Result<UpsertResponderSessionReturn, anyhow::Error> {
         tracing::event!(tracing::Level::INFO, ?key, "upsert_responder_session");
-        let existing = self
-            .sessions
-            .get(key)
-            .map(|v| {
-                v.touch();
-                v.session.clone()
-            })
-            .filter(|s| s.is_valid());
-        match existing {
-            None => {
-                let root_key = PeerSession::new_root_key();
-                let session_generation = 1u32;
-                let initial_epoch = 0u32;
-                let session = Arc::new(PeerSession::new(
-                    key.peer_id,
-                    root_key,
-                    session_generation,
-                    initial_epoch,
-                    send_algorithm,
-                    recv_algorithm,
-                    peer_static_pubkey,
-                ));
-                self.sessions
-                    .insert(key.clone(), PeerSessionEntry::new(session.clone()));
-                Ok(UpsertResponderSessionReturn {
-                    session,
-                    action: PeerSessionAction::Create,
-                    session_generation,
-                    root_key: Some(root_key),
-                    initial_epoch,
-                })
-            }
-            Some(session) => {
-                session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
-                session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
-                let local_gen = session.session_generation();
-                if a_session_generation.is_some_and(|g| g == local_gen) {
-                    Ok(UpsertResponderSessionReturn {
-                        session,
-                        action: PeerSessionAction::Join,
-                        session_generation: local_gen,
-                        root_key: None,
-                        initial_epoch: 0,
-                    })
-                } else {
-                    let initial_epoch = session.next_sync_epoch();
-                    let root_key = session.root_key();
-                    Ok(UpsertResponderSessionReturn {
-                        session,
-                        action: PeerSessionAction::Sync,
-                        session_generation: local_gen,
-                        root_key: Some(root_key),
-                        initial_epoch,
-                    })
-                }
-            }
-        }
+        let pending = self.prepare_responder_session(
+            key,
+            a_session_generation,
+            send_algorithm,
+            recv_algorithm,
+        )?;
+        let action = pending.action;
+        let session_generation = pending.session_generation;
+        let root_key = pending.root_key;
+        let initial_epoch = pending.initial_epoch;
+        let session = self.commit_responder_session(pending, peer_static_pubkey)?;
+        Ok(UpsertResponderSessionReturn {
+            session,
+            action,
+            session_generation,
+            root_key,
+            initial_epoch,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -570,5 +675,67 @@ mod tests {
             store.sessions.get(&key).unwrap().last_used_at.load(),
             last_used_at
         );
+    }
+
+    #[test]
+    fn prepare_responder_session_does_not_mutate_store_before_commit() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("net".to_string(), 20);
+
+        let pending = store
+            .prepare_responder_session(
+                &key,
+                None,
+                "aes-gcm".to_string(),
+                "aes-gcm".to_string(),
+            )
+            .unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        assert!(pending.root_key.is_some());
+        assert!(
+            !store.sessions.contains_key(&key),
+            "prepare must not publish session before commit"
+        );
+
+        let committed = store
+            .commit_responder_session(pending, Some([1u8; 32]))
+            .unwrap();
+        assert!(store.contains_valid(&key));
+        assert_eq!(store.get(&key).unwrap().root_key(), committed.root_key());
+    }
+
+    #[test]
+    fn concurrent_prepare_and_commit_reconciles_safely() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("net".to_string(), 20);
+
+        let pending1 = store
+            .prepare_responder_session(
+                &key,
+                None,
+                "aes-gcm".to_string(),
+                "aes-gcm".to_string(),
+            )
+            .unwrap();
+        let pending2 = store
+            .prepare_responder_session(
+                &key,
+                None,
+                "aes-gcm".to_string(),
+                "aes-gcm".to_string(),
+            )
+            .unwrap();
+        let rk2 = pending2.root_key.unwrap();
+
+        let s1 = store
+            .commit_responder_session(pending1, Some([7u8; 32]))
+            .unwrap();
+        let s2 = store
+            .commit_responder_session(pending2, Some([7u8; 32]))
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(s2.root_key(), rk2);
+        assert_eq!(store.get(&key).unwrap().root_key(), rk2);
     }
 }

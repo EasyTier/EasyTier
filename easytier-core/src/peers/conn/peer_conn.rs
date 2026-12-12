@@ -44,7 +44,7 @@ use crate::{
     config::PeerId,
     foundation::stats::CounterHandle,
     packet::{PacketType, ZCPacket},
-    peers::conn::peer_session::{PeerSessionStore, SessionKey, UpsertResponderSessionReturn},
+    peers::conn::peer_session::{PeerSessionStore, SessionKey},
     peers::error::Error,
     proto::{
         common::{SecureModeConfig, TunnelInfo},
@@ -1122,32 +1122,25 @@ impl PeerConn {
         };
 
         let algo = self.context.flags().encryption_algorithm.clone();
-        let UpsertResponderSessionReturn {
-            session,
-            action,
-            session_generation: b_session_generation,
-            root_key: root_key_32,
-            initial_epoch,
-        } = self.get_peer_session_store().upsert_responder_session(
+        let pending_session = self.get_peer_session_store().prepare_responder_session(
             &SessionKey::new(remote_network_name.clone(), remote_peer_id),
             msg1_pb.a_session_generation,
             algo.clone(),
             msg1_pb.client_encryption_algorithm.clone(),
-            None,
         )?;
 
         let b_conn_id = uuid::Uuid::new_v4();
         let msg2_pb = PeerConnNoiseMsg2Pb {
             b_network_name: b_network_name_for_reply,
             role_hint,
-            action: match action {
+            action: match pending_session.action {
                 PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
                 PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
                 PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
             },
-            b_session_generation,
-            root_key_32: root_key_32.map(|k| k.to_vec()),
-            initial_epoch,
+            b_session_generation: pending_session.session_generation,
+            root_key_32: pending_session.root_key.map(|k| k.to_vec()),
+            initial_epoch: pending_session.initial_epoch,
             b_conn_id: Some(b_conn_id.into()),
             a_conn_id_echo: msg1_pb.a_conn_id,
             secret_proof_32,
@@ -1200,9 +1193,7 @@ impl PeerConn {
         } else {
             None
         };
-        session.check_or_set_peer_static_pubkey(remote_static_key)?;
-
-        // Verify client authentication using unified logic
+        // Verify client authentication using unified logic before publishing the session
         // Note: Server doesn't use pinned_pubkey since it's the responder
         let secure_auth_level = if role_hint == 1 {
             self.verify_remote_auth(
@@ -1217,6 +1208,10 @@ impl PeerConn {
         } else {
             SecureAuthLevel::EncryptedUnauthenticated
         };
+
+        let session = self
+            .get_peer_session_store()
+            .commit_responder_session(pending_session, remote_static_key)?;
         let peer_identity_type = self.classify_remote_identity(
             &remote_network_name,
             secure_auth_level,
