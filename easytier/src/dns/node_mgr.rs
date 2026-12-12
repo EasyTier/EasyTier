@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::Error;
 use easytier_core::socket::SocketContext;
@@ -6,6 +7,7 @@ use hickory_proto::rr::{LowerName, Name};
 use hickory_server::zone_handler::Catalog;
 use indexmap::IndexSet;
 use moka::future::Cache;
+use moka::notification::RemovalCause;
 use uuid::Uuid;
 
 use crate::common::dns::RuntimeDnsIoProvider;
@@ -63,15 +65,31 @@ pub struct DnsNodeMgrDirtyFlags {
 pub struct DnsNodeMgr {
     nodes: Cache<Uuid, DnsNodeInfo>,
     socket_context: SocketContext,
-    pub dirty: DnsNodeMgrDirtyFlags,
+    pub dirty: Arc<DnsNodeMgrDirtyFlags>,
 }
 
 impl DnsNodeMgr {
     pub fn with_socket_context(socket_context: SocketContext) -> Self {
+        let dirty = Arc::new(DnsNodeMgrDirtyFlags::default());
+        // A node that stops heartbeating takes its zones, addresses and
+        // listeners with it.
+        let nodes = Cache::builder()
+            .time_to_idle(DNS_NODE_TTI)
+            .eviction_listener({
+                let dirty = dirty.clone();
+                move |_, _, cause: RemovalCause| {
+                    if cause.was_evicted() {
+                        dirty.catalog.mark();
+                        dirty.addresses.mark();
+                        dirty.listeners.mark();
+                    }
+                }
+            })
+            .build();
         Self {
-            nodes: Cache::builder().time_to_idle(DNS_NODE_TTI).build(),
+            nodes,
             socket_context,
-            dirty: Default::default(),
+            dirty,
         }
     }
 
@@ -171,6 +189,9 @@ impl DnsNodeMgrRpc for DnsNodeMgr {
             .id
             .ok_or_else(|| anyhow::anyhow!("missing id in heartbeat request: {:?}", input))?
             .into();
+        // Expiry is lazy: evict idle nodes now so their eviction is noticed.
+        // The elected node's own heartbeats keep this running.
+        self.nodes.run_pending_tasks().await;
 
         let resync = if let Some(snapshot) = input.snapshot.as_ref() {
             let new = DnsNodeInfo::try_from(snapshot)?;
@@ -655,5 +676,27 @@ mod tests {
 
         let after_expiry = send_heartbeat(&mgr, heartbeat_digest_only(id, digest.into())).await;
         assert!(after_expiry.resync);
+    }
+
+    #[tokio::test]
+    async fn idle_node_expiry_marks_dirty_on_next_heartbeat() {
+        let mgr = DnsNodeMgr::with_socket_context(SocketContext::default());
+        let stale = Uuid::new_v4();
+        let snapshot = snapshot_with(
+            vec![valid_zone_data("stale.test", "10.9.9.9", vec![])],
+            vec!["udp://10.9.0.1:53"],
+            vec!["udp://127.0.0.1:5353"],
+        );
+        let _ = send_heartbeat(&mgr, heartbeat_with_snapshot(stale, snapshot)).await;
+        assert!(mgr.iter_listeners().next().is_some());
+
+        sleep(DNS_NODE_TTI + Duration::from_millis(300)).await;
+        reset_dirty(&mgr);
+
+        let _ = send_heartbeat(&mgr, heartbeat_digest_only(Uuid::new_v4(), vec![])).await;
+        assert!(mgr.dirty.catalog.peek());
+        assert!(mgr.dirty.addresses.peek());
+        assert!(mgr.dirty.listeners.peek());
+        assert!(mgr.iter_listeners().next().is_none());
     }
 }
