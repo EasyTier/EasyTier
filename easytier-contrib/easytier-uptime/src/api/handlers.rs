@@ -1,7 +1,7 @@
 use std::ops::{Div, Mul};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, IntoActiveModel, ModelTrait, Order, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TryIntoModel,
@@ -19,8 +19,9 @@ use crate::health_checker_manager::HealthCheckerManager;
 use axum_extra::extract::Query;
 use std::sync::Arc;
 
-#[derive(Clone)]
+#[derive(Clone, FromRef)]
 pub struct AppState {
+    pub admin: Arc<AdminAuth>,
     pub db: Db,
     pub health_checker_manager: Arc<HealthCheckerManager>,
 }
@@ -270,11 +271,28 @@ pub struct InstanceFilterParams {
 }
 
 // 管理员相关处理器
-use crate::config::AppConfig;
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::Serialize;
+
+pub struct AdminAuth {
+    password: String,
+    encoding_key: EncodingKey,
+    decoding_key: DecodingKey,
+}
+
+impl AdminAuth {
+    pub fn new(password: String, jwt_secret: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(!jwt_secret.is_empty(), "JWT_SECRET must not be empty");
+        let secret = jwt_secret.as_bytes();
+        Ok(Self {
+            password,
+            encoding_key: EncodingKey::from_secret(secret)?,
+            decoding_key: DecodingKey::from_secret(secret)?,
+        })
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AdminClaims {
@@ -295,15 +313,14 @@ pub async fn get_node_connect_url(
 }
 
 pub async fn admin_login(
+    State(admin): State<Arc<AdminAuth>>,
     Json(request): Json<AdminLoginRequest>,
 ) -> ApiResult<Json<ApiResponse<AdminLoginResponse>>> {
     request
         .validate()
         .map_err(|e| ApiError::Validation(e.to_string()))?;
 
-    let config = AppConfig::default();
-
-    if request.password != config.security.admin_password {
+    if request.password != admin.password {
         return Err(ApiError::Unauthorized("Invalid password".to_string()));
     }
 
@@ -316,12 +333,8 @@ pub async fn admin_login(
         iat: now.timestamp() as usize,
     };
 
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(config.security.jwt_secret.as_ref()),
-    )
-    .map_err(|e| ApiError::Internal(format!("Token generation failed: {}", e)))?;
+    let token = encode(&Header::default(), &claims, &admin.encoding_key)
+        .map_err(|e| ApiError::Internal(format!("Token generation failed: {e}")))?;
 
     Ok(Json(ApiResponse::success(AdminLoginResponse {
         token,
@@ -335,7 +348,7 @@ pub async fn admin_get_nodes(
     Query(filters): Query<AdminNodeFilterParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiResponse<PaginatedResponse<NodeResponse>>>> {
-    verify_admin_token(&headers)?;
+    verify_admin_token(&app_state.admin, &headers)?;
 
     let page = pagination.page.unwrap_or(1);
     let per_page = pagination.per_page.unwrap_or(200);
@@ -431,7 +444,7 @@ pub async fn admin_approve_node(
     Path(id): Path<i32>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    verify_admin_token(&headers)?;
+    verify_admin_token(&app_state.admin, &headers)?;
 
     let node = entity::shared_nodes::Entity::find_by_id(id)
         .one(app_state.db.orm_db())
@@ -457,7 +470,7 @@ pub async fn admin_update_node(
     headers: HeaderMap,
     Json(request): Json<UpdateNodeRequest>,
 ) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    verify_admin_token(&headers)?;
+    verify_admin_token(&app_state.admin, &headers)?;
     request.validate()?;
 
     let mut node = NodeOperations::get_node_by_id(&app_state.db, id)
@@ -530,7 +543,7 @@ pub async fn admin_revoke_approval(
     Path(id): Path<i32>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    verify_admin_token(&headers)?;
+    verify_admin_token(&app_state.admin, &headers)?;
 
     let node = entity::shared_nodes::Entity::find_by_id(id)
         .one(app_state.db.orm_db())
@@ -555,7 +568,7 @@ pub async fn admin_delete_node(
     Path(id): Path<i32>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiResponse<String>>> {
-    verify_admin_token(&headers)?;
+    verify_admin_token(&app_state.admin, &headers)?;
 
     let node = entity::shared_nodes::Entity::find_by_id(id)
         .one(app_state.db.orm_db())
@@ -569,14 +582,15 @@ pub async fn admin_delete_node(
     )))
 }
 
-pub async fn admin_verify_token(headers: HeaderMap) -> ApiResult<Json<ApiResponse<String>>> {
-    verify_admin_token(&headers)?;
+pub async fn admin_verify_token(
+    State(admin): State<Arc<AdminAuth>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ApiResponse<String>>> {
+    verify_admin_token(&admin, &headers)?;
     Ok(Json(ApiResponse::message("Token is valid".to_string())))
 }
 
-fn verify_admin_token(headers: &HeaderMap) -> ApiResult<()> {
-    let config = AppConfig::default();
-
+fn verify_admin_token(admin: &AdminAuth, headers: &HeaderMap) -> ApiResult<()> {
     let auth_header = headers
         .get("authorization")
         .ok_or_else(|| ApiError::Unauthorized("Missing authorization header".to_string()))?;
@@ -589,12 +603,8 @@ fn verify_admin_token(headers: &HeaderMap) -> ApiResult<()> {
         .strip_prefix("Bearer ")
         .ok_or_else(|| ApiError::Unauthorized("Invalid authorization format".to_string()))?;
 
-    let _claims = decode::<AdminClaims>(
-        token,
-        &DecodingKey::from_secret(config.security.jwt_secret.as_ref()),
-        &Validation::default(),
-    )
-    .map_err(|_| ApiError::Unauthorized("Invalid token".to_string()))?;
+    decode::<AdminClaims>(token, &admin.decoding_key, &Validation::default())
+        .map_err(|_| ApiError::Unauthorized("Invalid token".to_string()))?;
 
     Ok(())
 }
@@ -604,4 +614,33 @@ pub async fn get_all_tags(
 ) -> ApiResult<Json<ApiResponse<Vec<String>>>> {
     let tags = NodeOperations::get_all_tags(&app_state.db).await?;
     Ok(Json(ApiResponse::success(tags)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_auth_rejects_empty_jwt_secret_at_startup() {
+        let Err(error) = AdminAuth::new("test-admin".into(), "") else {
+            panic!("empty JWT_SECRET was accepted");
+        };
+        assert!(error.to_string().contains("JWT_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn admin_login_issues_a_verifiable_token() {
+        let admin = Arc::new(AdminAuth::new("test-admin".into(), "test-jwt-secret").unwrap());
+        let request = AdminLoginRequest {
+            password: "test-admin".into(),
+        };
+        let Json(response) = admin_login(State(admin.clone()), Json(request))
+            .await
+            .unwrap();
+        let token = response.data.unwrap().token;
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let Json(verified) = admin_verify_token(State(admin), headers).await.unwrap();
+        assert!(verified.success);
+    }
 }
