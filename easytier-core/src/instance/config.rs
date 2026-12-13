@@ -393,6 +393,10 @@ impl CoreInstanceConfig {
                             name: client.name,
                             virtual_ip: client.virtual_ip,
                             groups: client.groups,
+                            public_key: client.public_key,
+                            preshared_key: client.preshared_key,
+                            full_tunnel: client.full_tunnel,
+                            mtu: client.mtu,
                         })
                         .collect(),
                 }),

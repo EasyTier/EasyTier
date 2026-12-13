@@ -4,6 +4,8 @@
 //! configured client identities, attached-peer lifetimes, per-client
 //! generations, and raw IPv4 packet forwarding at the Host packet seam.
 
+#[cfg(feature = "proxy-packet")]
+use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
@@ -11,6 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cidr::Ipv4Inet;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -23,6 +26,7 @@ use crate::{
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
     events::{CoreEvent, CoreEventSink},
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
+    gateway::dhcp::DhcpIpv4Reservations,
     peers::{
         attached::{AttachedPeerConfig, AttachedPeerRuntime},
         error::Error as PeerError,
@@ -32,14 +36,45 @@ use crate::{
     tunnel::TunnelError,
 };
 
-pub const MAX_VPN_PORTAL_CLIENTS: usize = 64;
+#[cfg(feature = "proxy-packet")]
+use crate::gateway::magic_dns::{MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const MAX_VPN_PORTAL_CLIENTS: usize = 64;
+pub const DEFAULT_WIREGUARD_MTU: u16 = 1320;
+pub const DEFAULT_MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 101);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalClientConfig {
     pub name: String,
     pub virtual_ip: Ipv4Inet,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    #[serde(default)]
+    pub full_tunnel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+}
+
+impl std::fmt::Debug for PortalClientConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PortalClientConfig")
+            .field("name", &self.name)
+            .field("virtual_ip", &self.virtual_ip)
+            .field("groups", &self.groups)
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("full_tunnel", &self.full_tunnel)
+            .field("mtu", &self.mtu)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +115,9 @@ pub struct PortalClientConfigPlan {
     pub address: Ipv4Addr,
     pub allowed_ips: Vec<String>,
     pub listener_url: url::Url,
+    pub dns: Option<Ipv4Addr>,
+    pub mtu: u16,
+    pub full_tunnel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +156,15 @@ pub trait PortalHost: Send + Sync + 'static {
 
     fn name(&self) -> String;
 
+    /// Renders a client configuration safe for read-only status/RPC snapshots
+    /// (private keys and preshared keys are redacted by default).
     fn render_client_config(&self, plan: &PortalClientConfigPlan) -> String;
+
+    /// Renders a client configuration with real secrets included for privileged
+    /// export. Defaults to `render_client_config` for hosts without secrets.
+    fn render_client_config_with_secrets(&self, plan: &PortalClientConfigPlan) -> String {
+        self.render_client_config(plan)
+    }
 
     /// Replaces the configured client set at runtime without restarting the
     /// listeners. Established sessions of untouched clients must stay intact;
@@ -191,6 +237,26 @@ struct PortalRuntime {
     listener_urls: Vec<url::Url>,
 }
 
+#[cfg(feature = "proxy-packet")]
+#[derive(Clone)]
+enum MagicDnsResolverRef {
+    Strong(Arc<dyn MagicDnsQueryResolver>),
+    Weak(std::sync::Weak<dyn MagicDnsQueryResolver>),
+}
+
+#[cfg(feature = "proxy-packet")]
+impl MagicDnsResolverRef {
+    fn upgrade(&self) -> Option<Arc<dyn MagicDnsQueryResolver>> {
+        match self {
+            Self::Strong(arc) => Some(arc.clone()),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
+#[cfg(feature = "proxy-packet")]
+type SharedMagicDnsResolver = Arc<StdRwLock<Option<(Ipv4Addr, MagicDnsResolverRef)>>>;
+
 pub struct PortalModule {
     operation: Mutex<()>,
     peer_manager: Arc<PeerManagerCore>,
@@ -201,6 +267,8 @@ pub struct PortalModule {
     statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
     session_locks: Arc<RwLock<BTreeMap<String, Arc<Mutex<()>>>>>,
     traffic_metrics: Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>>,
+    #[cfg(feature = "proxy-packet")]
+    magic_dns_resolver: SharedMagicDnsResolver,
     runtime: Mutex<Option<PortalRuntime>>,
 }
 
@@ -244,8 +312,67 @@ impl PortalModule {
             statuses: Arc::new(RwLock::new(BTreeMap::new())),
             session_locks: Arc::new(RwLock::new(BTreeMap::new())),
             traffic_metrics: Arc::new(StdRwLock::new(traffic_metrics)),
+            #[cfg(feature = "proxy-packet")]
+            magic_dns_resolver: Arc::new(StdRwLock::new(None)),
             runtime: Mutex::new(None),
         }))
+    }
+
+    /// Returns all configured VPN portal client IPv4 addresses (including
+    /// offline clients) so DHCP allocators reserve them from assignment.
+    pub fn reserved_ipv4_addresses(&self) -> Vec<Ipv4Inet> {
+        self.config
+            .as_ref()
+            .map(|config| {
+                config
+                    .read()
+                    .unwrap()
+                    .clients
+                    .iter()
+                    .map(|client| client.virtual_ip)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub fn set_magic_dns_resolver(
+        &self,
+        fake_ip: Ipv4Addr,
+        resolver: Arc<dyn MagicDnsQueryResolver>,
+    ) {
+        *self.magic_dns_resolver.write().unwrap() =
+            Some((fake_ip, MagicDnsResolverRef::Strong(resolver)));
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn set_magic_dns_resolver_weak(
+        &self,
+        fake_ip: Ipv4Addr,
+        resolver: std::sync::Weak<dyn MagicDnsQueryResolver>,
+    ) {
+        *self.magic_dns_resolver.write().unwrap() =
+            Some((fake_ip, MagicDnsResolverRef::Weak(resolver)));
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub fn clear_magic_dns_resolver(&self) {
+        *self.magic_dns_resolver.write().unwrap() = None;
+    }
+
+    fn active_magic_dns_ip(&self) -> Option<Ipv4Addr> {
+        #[cfg(feature = "proxy-packet")]
+        if let Some((fake_ip, resolver)) = self.magic_dns_resolver.read().unwrap().as_ref()
+            && resolver.upgrade().is_some()
+        {
+            return Some(*fake_ip);
+        }
+        self.runtime_config
+            .snapshot()
+            .peer
+            .flags
+            .accept_dns
+            .then_some(DEFAULT_MAGIC_DNS_IP)
     }
     #[cfg(feature = "vpn-portal")]
     pub(crate) fn validate_runtime_config(
@@ -396,6 +523,8 @@ impl PortalModule {
                 self.statuses.clone(),
                 self.session_locks.clone(),
                 self.traffic_metrics.clone(),
+                #[cfg(feature = "proxy-packet")]
+                self.magic_dns_resolver.clone(),
                 self.events.clone(),
                 cancel.clone(),
                 start_signal.clone(),
@@ -424,6 +553,7 @@ impl PortalModule {
         statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
         session_locks: Arc<RwLock<BTreeMap<String, Arc<Mutex<()>>>>>,
         traffic_metrics: Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>>,
+        #[cfg(feature = "proxy-packet")] magic_dns_resolver: SharedMagicDnsResolver,
         events: Arc<dyn CoreEventSink>,
         cancel: CancellationToken,
         start_signal: CancellationToken,
@@ -449,6 +579,8 @@ impl PortalModule {
                             statuses.clone(),
                             session_locks.clone(),
                             traffic_metrics.clone(),
+                            #[cfg(feature = "proxy-packet")]
+                            magic_dns_resolver.clone(),
                             events.clone(),
                             cancel.clone(),
                         ));
@@ -476,6 +608,7 @@ impl PortalModule {
         statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
         session_locks: Arc<RwLock<BTreeMap<String, Arc<Mutex<()>>>>>,
         traffic_metrics: Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>>,
+        #[cfg(feature = "proxy-packet")] magic_dns_resolver: SharedMagicDnsResolver,
         events: Arc<dyn CoreEventSink>,
         cancel: CancellationToken,
     ) {
@@ -514,6 +647,28 @@ impl PortalModule {
             status.error = None;
             status.generation
         };
+
+        let client_ip = client.virtual_ip.address();
+        let conflict = peer_manager
+            .list_route_snapshots()
+            .await
+            .into_iter()
+            .find(|route| {
+                route
+                    .ipv4_addr
+                    .map(Ipv4Inet::from)
+                    .is_some_and(|inet| inet.address() == client_ip)
+                    && route.hostname != client.name
+            });
+        if let Some(conflict) = conflict {
+            let message = format!(
+                "virtual IP {} conflicts with existing mesh peer {} ({})",
+                client_ip, conflict.peer_id, conflict.hostname
+            );
+            tracing::warn!(client = %client.name, %message, "rejecting VPN portal client due to IP conflict");
+            Self::finish_generation(&statuses, &client.name, generation, Some(message)).await;
+            return;
+        }
 
         let attached = match AttachedPeerRuntime::connect(
             peer_manager,
@@ -568,10 +723,50 @@ impl PortalModule {
             let name = client.name.clone();
             let virtual_ip = client.virtual_ip.address();
             let traffic = traffic.clone();
+            #[cfg(feature = "proxy-packet")]
+            let dns_sink = client_sink.clone();
+            #[cfg(feature = "proxy-packet")]
+            let dns_resolver = magic_dns_resolver;
             tokio::spawn(async move {
                 while let Some(payload) = client_stream.recv().await {
                     if !has_ipv4_source(&payload, virtual_ip) {
                         tracing::warn!(client = %name, expected = ?virtual_ip, "VPN client source does not match its assigned address");
+                        continue;
+                    }
+                    #[cfg(feature = "proxy-packet")]
+                    if let Some((fake_ip, resolver)) = dns_resolver
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|(ip, r)| r.upgrade().map(|arc| (*ip, arc)))
+                        && let Some(dns_pkt) = parse_ipv4_udp_dns_query(&payload, fake_ip)
+                    {
+                        traffic.record_upload(payload.len());
+                        let query = MagicDnsQuery {
+                            source: SocketAddr::new(IpAddr::V4(dns_pkt.src_ip), dns_pkt.src_port),
+                            payload: dns_pkt.dns_payload,
+                        };
+                        let dns_sink = dns_sink.clone();
+                        let traffic = traffic.clone();
+                        tokio::spawn(async move {
+                            let response = match resolver.resolve(query).await {
+                                MagicDnsQueryResult::Response(response) => response,
+                                MagicDnsQueryResult::Forward { response, .. } => response.await,
+                            };
+                            if let Some(dns_response) = response
+                                && let Some(reply_packet) = build_ipv4_udp_dns_reply(
+                                    fake_ip,
+                                    dns_pkt.src_ip,
+                                    dns_pkt.src_port,
+                                    &dns_response,
+                                )
+                            {
+                                let bytes = reply_packet.len();
+                                if dns_sink.send(reply_packet).await.is_ok() {
+                                    traffic.record_download(bytes);
+                                }
+                            }
+                        });
                         continue;
                     }
                     if let Err(error) = attached.send_packet(&payload).await {
@@ -745,6 +940,7 @@ impl PortalModule {
             .filter(|runtime| !runtime.cancel.is_cancelled())
             .and_then(|runtime| runtime.listener_urls.first().cloned());
         let allowed_ips = self.allowed_ips().await;
+        let magic_dns_ip = self.active_magic_dns_ip();
         let statuses = self.statuses.read().await;
         let clients = config
             .clients
@@ -753,16 +949,13 @@ impl PortalModule {
                 let status = statuses.get(&client.name).cloned().unwrap_or_default();
                 let client_config = match (self.host.as_ref(), listener_url.as_ref()) {
                     (Some(host), Some(listener_url)) => {
-                        let mut client_allowed_ips = allowed_ips.clone();
-                        client_allowed_ips.push(client.virtual_ip.network().to_string());
-                        client_allowed_ips.sort();
-                        client_allowed_ips.dedup();
-                        host.render_client_config(&PortalClientConfigPlan {
-                            name: client.name.clone(),
-                            address: client.virtual_ip.address(),
-                            allowed_ips: client_allowed_ips,
-                            listener_url: listener_url.clone(),
-                        })
+                        let plan = Self::build_client_config_plan(
+                            client,
+                            &allowed_ips,
+                            listener_url,
+                            magic_dns_ip,
+                        );
+                        host.render_client_config(&plan)
                     }
                     _ => String::new(),
                 };
@@ -789,6 +982,61 @@ impl PortalModule {
         }
     }
 
+    /// Privileged export helper that renders a single client's configuration
+    /// with unredacted secrets (`PrivateKey` for server-derived clients and
+    /// `PresharedKey` when configured). BYOK clients still emit the
+    /// `<YOUR_CLIENT_PRIVATE_KEY>` placeholder.
+    pub async fn render_client_config_with_secrets(&self, client_name: &str) -> Option<String> {
+        let client = self
+            .config
+            .as_ref()?
+            .read()
+            .unwrap()
+            .clients
+            .iter()
+            .find(|client| client.name == client_name)
+            .cloned()?;
+        let host = self.host.as_ref()?;
+        let listener_url = self
+            .runtime
+            .lock()
+            .await
+            .as_ref()
+            .filter(|runtime| !runtime.cancel.is_cancelled())
+            .and_then(|runtime| runtime.listener_urls.first().cloned())?;
+        let allowed_ips = self.allowed_ips().await;
+        let magic_dns_ip = self.active_magic_dns_ip();
+        let plan =
+            Self::build_client_config_plan(&client, &allowed_ips, &listener_url, magic_dns_ip);
+        Some(host.render_client_config_with_secrets(&plan))
+    }
+
+    fn build_client_config_plan(
+        client: &PortalClientConfig,
+        allowed_ips: &[String],
+        listener_url: &url::Url,
+        magic_dns_ip: Option<Ipv4Addr>,
+    ) -> PortalClientConfigPlan {
+        let mut client_allowed_ips = allowed_ips.to_vec();
+        client_allowed_ips.push(client.virtual_ip.network().to_string());
+        if client.full_tunnel {
+            client_allowed_ips.push("0.0.0.0/0".to_owned());
+        } else if let Some(dns_ip) = magic_dns_ip {
+            client_allowed_ips.push(format!("{dns_ip}/32"));
+        }
+        client_allowed_ips.sort();
+        client_allowed_ips.dedup();
+        PortalClientConfigPlan {
+            name: client.name.clone(),
+            address: client.virtual_ip.address(),
+            allowed_ips: client_allowed_ips,
+            listener_url: listener_url.clone(),
+            dns: magic_dns_ip,
+            mtu: client.mtu.unwrap_or(DEFAULT_WIREGUARD_MTU),
+            full_tunnel: client.full_tunnel,
+        }
+    }
+
     async fn allowed_ips(&self) -> Vec<String> {
         let snapshot = self.runtime_config.snapshot();
         let mut allowed = BTreeSet::new();
@@ -800,6 +1048,12 @@ impl PortalModule {
             allowed.insert(format!("{}/{}", mapped.address, mapped.prefix_len));
         }
         allowed.into_iter().collect()
+    }
+}
+
+impl DhcpIpv4Reservations for PortalModule {
+    fn reserved_ipv4(&self) -> Vec<Ipv4Inet> {
+        self.reserved_ipv4_addresses()
     }
 }
 
@@ -840,6 +1094,22 @@ pub fn validate_clients(
                 );
             }
         }
+        if let Some(public_key) = client.public_key.as_deref().filter(|k| !k.is_empty()) {
+            validate_base64_key_32(public_key, &client.name, "public_key")?;
+        }
+        if let Some(preshared_key) = client.preshared_key.as_deref().filter(|k| !k.is_empty()) {
+            validate_base64_key_32(preshared_key, &client.name, "preshared_key")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_base64_key_32(encoded: &str, client_name: &str, field: &str) -> anyhow::Result<()> {
+    let decoded = BASE64_STANDARD.decode(encoded).map_err(|_| {
+        anyhow::anyhow!("VPN portal client {client_name} has invalid base64 {field}")
+    })?;
+    if decoded.len() != 32 {
+        anyhow::bail!("VPN portal client {client_name} {field} must decode to 32 bytes");
     }
     Ok(())
 }
@@ -921,6 +1191,128 @@ fn ipv4_source(payload: &[u8]) -> Option<Ipv4Addr> {
 
 fn has_ipv4_source(payload: &[u8], expected: Ipv4Addr) -> bool {
     ipv4_source(payload) == Some(expected)
+}
+
+#[cfg(feature = "proxy-packet")]
+struct ParsedIpv4UdpDnsQuery {
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dns_payload: Vec<u8>,
+}
+
+#[cfg(feature = "proxy-packet")]
+fn parse_ipv4_udp_dns_query(
+    payload: &[u8],
+    magic_dns_ip: Ipv4Addr,
+) -> Option<ParsedIpv4UdpDnsQuery> {
+    if payload.len() < 20 || payload[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(payload[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    if ihl < 20 || ihl > total_len || total_len != payload.len() {
+        return None;
+    }
+    let flags_and_frag = u16::from_be_bytes([payload[6], payload[7]]);
+    if (flags_and_frag & 0x3fff) != 0 {
+        return None;
+    }
+    if payload[9] != 17 {
+        return None;
+    }
+    let src_ip = Ipv4Addr::new(payload[12], payload[13], payload[14], payload[15]);
+    let dst_ip = Ipv4Addr::new(payload[16], payload[17], payload[18], payload[19]);
+    if dst_ip != magic_dns_ip {
+        return None;
+    }
+    let udp = &payload[ihl..];
+    if udp.len() < 8 {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if dst_port != 53 || udp_len != udp.len() {
+        return None;
+    }
+    Some(ParsedIpv4UdpDnsQuery {
+        src_ip,
+        src_port,
+        dns_payload: udp[8..].to_vec(),
+    })
+}
+
+#[cfg(feature = "proxy-packet")]
+fn build_ipv4_udp_dns_reply(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    dns_response: &[u8],
+) -> Option<Vec<u8>> {
+    let udp_len = 8usize.checked_add(dns_response.len())?;
+    let total_len = 20usize.checked_add(udp_len)?;
+    let udp_len_u16 = u16::try_from(udp_len).ok()?;
+    let total_len_u16 = u16::try_from(total_len).ok()?;
+
+    let mut packet = vec![0u8; total_len];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    packet[8] = 64; // TTL
+    packet[9] = 17; // UDP
+    packet[12..16].copy_from_slice(&src_ip.octets());
+    packet[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_checksum = internet_checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    packet[20..22].copy_from_slice(&53u16.to_be_bytes());
+    packet[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    packet[24..26].copy_from_slice(&udp_len_u16.to_be_bytes());
+    packet[28..].copy_from_slice(dns_response);
+    let udp_checksum = udp_ipv4_checksum(src_ip, dst_ip, &packet[20..]);
+    packet[26..28].copy_from_slice(&udp_checksum.to_be_bytes());
+    Some(packet)
+}
+
+#[cfg(feature = "proxy-packet")]
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(last) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(feature = "proxy-packet")]
+fn udp_ipv4_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let src = src_ip.octets();
+    let dst = dst_ip.octets();
+    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    sum += 17u32; // UDP protocol
+    sum += udp_segment.len() as u32;
+    let mut chunks = udp_segment.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(last) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    if checksum == 0 { 0xffff } else { checksum }
 }
 
 #[cfg(test)]
@@ -1143,6 +1535,10 @@ mod tests {
             name: name.to_owned(),
             virtual_ip: Ipv4Inet::new(virtual_ip, 24).unwrap(),
             groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            public_key: None,
+            preshared_key: None,
+            full_tunnel: false,
+            mtu: None,
         }
     }
 
@@ -1355,6 +1751,10 @@ mod tests {
                 name: "alice".to_owned(),
                 virtual_ip: "10.82.0.2/16".parse().unwrap(),
                 groups: vec!["ops".to_owned()],
+                public_key: None,
+                preshared_key: None,
+                full_tunnel: false,
+                mtu: None,
             }],
         };
 
@@ -1416,6 +1816,8 @@ mod tests {
             statuses.clone(),
             session_locks,
             traffic_metrics(&peer_manager, &["alice"]),
+            #[cfg(feature = "proxy-packet")]
+            Arc::new(StdRwLock::new(None)),
             Arc::new(()),
             cancel,
         ));
@@ -1541,6 +1943,8 @@ mod tests {
             statuses.clone(),
             session_locks,
             traffic_metrics(&peer_manager, &["alice"]),
+            #[cfg(feature = "proxy-packet")]
+            Arc::new(StdRwLock::new(None)),
             events.clone(),
             cancel.clone(),
         ));
@@ -1692,6 +2096,8 @@ mod tests {
             statuses.clone(),
             session_locks,
             traffic_metrics(&peer_manager, &["alice"]),
+            #[cfg(feature = "proxy-packet")]
+            Arc::new(StdRwLock::new(None)),
             events.clone(),
             CancellationToken::new(),
         ));
@@ -1994,6 +2400,10 @@ mod tests {
                     name: "alice".to_owned(),
                     virtual_ip: "10.90.0.2/16".parse().unwrap(),
                     groups: vec!["ops".to_owned()],
+                    public_key: None,
+                    preshared_key: None,
+                    full_tunnel: false,
+                    mtu: None,
                 }],
             }),
             Some(StaticPortalHost::new(vec![Box::new(
@@ -2243,5 +2653,154 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn portal_module_reserves_offline_client_ips_for_dhcp() {
+        let (peer_manager, runtime_config) = network_runtime();
+        let module = PortalModule::new(
+            peer_manager,
+            runtime_config,
+            Some(PortalRuntimeConfig {
+                clients: vec![
+                    client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"]),
+                    client("bob", Ipv4Addr::new(10, 82, 0, 3), &["ops"]),
+                ],
+            }),
+            None,
+            Arc::new(()),
+        )
+        .unwrap();
+        let reserved = module.reserved_ipv4();
+        assert_eq!(
+            reserved,
+            vec![
+                "10.82.0.2/24".parse::<Ipv4Inet>().unwrap(),
+                "10.82.0.3/24".parse::<Ipv4Inet>().unwrap(),
+            ]
+        );
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    #[tokio::test]
+    async fn portal_session_answers_magic_dns_udp_queries() {
+        struct MockDnsResolver;
+
+        #[async_trait]
+        impl MagicDnsQueryResolver for MockDnsResolver {
+            async fn resolve(&self, query: MagicDnsQuery) -> MagicDnsQueryResult {
+                let mut reply = query.payload;
+                reply.extend_from_slice(b"-ok");
+                MagicDnsQueryResult::Response(Some(reply))
+            }
+
+            fn overload_response(&self, _query: &MagicDnsQuery) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct TestChannelPortalListener {
+            url: url::Url,
+            receiver: mpsc::Receiver<PortalSession>,
+        }
+
+        #[async_trait]
+        impl SocketListener for TestChannelPortalListener {
+            type Accepted = PortalSession;
+
+            async fn listen(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+                self.receiver
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("test listener closed"))
+            }
+
+            fn local_url(&self) -> url::Url {
+                self.url.clone()
+            }
+        }
+
+        let (peer_manager, runtime_config) = network_runtime();
+        peer_manager.run().await.unwrap();
+        let (accept_tx, accept_rx) = mpsc::channel(4);
+        let listener = TestChannelPortalListener {
+            url: "test://127.0.0.1:10099".parse().unwrap(),
+            receiver: accept_rx,
+        };
+        let module = PortalModule::new(
+            peer_manager.clone(),
+            runtime_config,
+            Some(PortalRuntimeConfig {
+                clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
+            }),
+            Some(StaticPortalHost::new(vec![Box::new(listener)])),
+            Arc::new(()),
+        )
+        .unwrap();
+        let magic_dns_ip = Ipv4Addr::new(100, 100, 100, 101);
+        module.set_magic_dns_resolver(magic_dns_ip, Arc::new(MockDnsResolver));
+        module.start().await.unwrap();
+
+        let (to_portal, from_client) = mpsc::channel(4);
+        let (to_client, mut from_portal) = mpsc::channel(4);
+        let (_endpoint_tx, endpoint) = watch::channel("127.0.0.1:51820".to_owned());
+        accept_tx
+            .send(PortalSession {
+                client_name: "alice".to_owned(),
+                endpoint,
+                identity_private_key: [5u8; 32],
+                from_client,
+                to_client,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = module.info_snapshot().await;
+                if snapshot.clients[0].state == PortalClientState::Online {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("portal client never came online");
+
+        // Build raw IPv4/UDP DNS query packet from 10.82.0.2:40000 -> 100.100.100.101:53
+        let dns_query = b"peer.et.net";
+        let udp_len = (8 + dns_query.len()) as u16;
+        let total_len = (20 + udp_len) as u16;
+        let mut query_pkt = vec![0u8; total_len as usize];
+        query_pkt[0] = 0x45;
+        query_pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        query_pkt[8] = 64;
+        query_pkt[9] = 17;
+        query_pkt[12..16].copy_from_slice(&[10, 82, 0, 2]);
+        query_pkt[16..20].copy_from_slice(&magic_dns_ip.octets());
+        query_pkt[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        query_pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+        query_pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        query_pkt[28..].copy_from_slice(dns_query);
+
+        to_portal.send(query_pkt).await.unwrap();
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), from_portal.recv())
+            .await
+            .expect("timed out waiting for MagicDNS reply")
+            .expect("portal channel closed");
+        assert_eq!(&reply[12..16], &magic_dns_ip.octets());
+        assert_eq!(&reply[16..20], &[10, 82, 0, 2]);
+        assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 53);
+        assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 40000);
+        assert_eq!(&reply[28..], b"peer.et.net-ok");
+
+        module.stop().await;
+        peer_manager.clear_resources().await;
     }
 }

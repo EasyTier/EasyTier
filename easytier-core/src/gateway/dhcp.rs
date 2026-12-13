@@ -136,6 +136,10 @@ impl DhcpAllocator<Ipv4Inet> {
         used: &HashSet<Ipv4Inet>,
         rng: &mut impl Rng,
     ) -> DhcpDecision<Ipv4Inet> {
+        let used_ips = used
+            .iter()
+            .map(|peer| peer.address())
+            .collect::<HashSet<_>>();
         self.evaluate_with(
             has_routes,
             used,
@@ -153,7 +157,7 @@ impl DhcpAllocator<Ipv4Inet> {
                 (offset..span).chain(1..offset).find_map(|offset| {
                     let candidate =
                         Ipv4Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    (!used.contains(&candidate)).then_some(candidate)
+                    (!used_ips.contains(&candidate.address())).then_some(candidate)
                 })
             },
         )
@@ -224,6 +228,42 @@ pub struct DhcpRouteSnapshot {
 #[async_trait]
 pub trait DhcpRouteSource: Send + Sync + 'static {
     async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot;
+}
+
+/// Supplies static IPv4 addresses that must remain reserved from DHCP allocation
+/// even when their owners (such as configured VPN portal clients) are offline.
+pub trait DhcpIpv4Reservations: Send + Sync + 'static {
+    fn reserved_ipv4(&self) -> Vec<Ipv4Inet>;
+}
+
+/// Wraps a [`DhcpRouteSource`] and merges statically reserved IPv4 addresses
+/// into `used_ipv4` so native `--dhcp` peers never steal them.
+pub struct ReservedDhcpRouteSource {
+    inner: Arc<dyn DhcpRouteSource>,
+    reservations: Arc<dyn DhcpIpv4Reservations>,
+}
+
+impl ReservedDhcpRouteSource {
+    pub fn new(
+        inner: Arc<dyn DhcpRouteSource>,
+        reservations: Arc<dyn DhcpIpv4Reservations>,
+    ) -> Self {
+        Self {
+            inner,
+            reservations,
+        }
+    }
+}
+
+#[async_trait]
+impl DhcpRouteSource for ReservedDhcpRouteSource {
+    async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot {
+        let mut snapshot = self.inner.dhcp_route_snapshot().await;
+        for reserved in self.reservations.reserved_ipv4() {
+            snapshot.used_ipv4.insert(reserved);
+        }
+        snapshot
+    }
 }
 
 #[async_trait]
@@ -1266,6 +1306,41 @@ mod tests {
             DhcpDecision::Change {
                 previous: Some("fd12::1/126".parse().unwrap()),
                 next: Some("fd12::2/126".parse().unwrap()),
+            }
+        );
+    }
+
+    struct StaticIpv4Reservations(Vec<Ipv4Inet>);
+
+    impl DhcpIpv4Reservations for StaticIpv4Reservations {
+        fn reserved_ipv4(&self) -> Vec<Ipv4Inet> {
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_reserved_wg_ips_are_excluded_by_dhcp_allocator() {
+        // Host peer owns .1; offline WireGuard client reserves .2 (not in live OSPF routes).
+        let base_routes = Arc::new(StaticRouteSource {
+            snapshot: Mutex::new(DhcpRouteSnapshot {
+                has_routes: true,
+                used_ipv4: HashSet::from(["10.144.144.1/24".parse().unwrap()]),
+                used_ipv6: HashSet::new(),
+            }),
+        });
+        let reservations = Arc::new(StaticIpv4Reservations(vec![
+            "10.144.144.2/24".parse().unwrap(),
+            "10.144.144.3/32".parse().unwrap(),
+        ]));
+        let reserved_source = Arc::new(ReservedDhcpRouteSource::new(base_routes, reservations));
+        let snapshot = reserved_source.dhcp_route_snapshot().await;
+
+        let mut allocator = Ipv4Allocator::default();
+        assert_eq!(
+            allocator.evaluate(snapshot.has_routes, &snapshot.used_ipv4),
+            DhcpDecision::Change {
+                previous: None,
+                next: Some("10.144.144.4/24".parse().unwrap()),
             }
         );
     }

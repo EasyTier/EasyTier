@@ -849,6 +849,8 @@ where
             peer_manager.clone(),
             runtime_config.clone(),
             proxy_cidr_monitor_available,
+            #[cfg(all(feature = "proxy-packet", feature = "vpn-portal"))]
+            Some(vpn_portal.clone()),
         ));
 
         Ok(Arc::new(Self {
