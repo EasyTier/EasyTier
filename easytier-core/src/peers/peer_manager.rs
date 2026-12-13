@@ -55,7 +55,7 @@ use super::{
     conn::{
         peer_conn::{PeerConn, PeerConnId},
         peer_map::{PeerMap, direct_peer_info},
-        peer_session::PeerSessionStore,
+        peer_session::{ADMISSION_TIMEOUT, PeerSessionStore},
     },
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
@@ -1978,7 +1978,23 @@ pub(crate) struct PeerConnectionAdmission {
     foreign_network_manager: Arc<ForeignNetworkManager>,
     peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
-    reserved_my_peer_id_map: DashMap<String, PeerId>,
+    reserved_my_peer_id_map: DashMap<String, (PeerId, usize)>,
+}
+
+struct ReservedPeerId<'a> {
+    admission: &'a PeerConnectionAdmission,
+    network: String,
+}
+
+impl Drop for ReservedPeerId<'_> {
+    fn drop(&mut self) {
+        let reservations = &self.admission.reserved_my_peer_id_map;
+        reservations.remove_if_mut(&self.network, |_, (_, count)| {
+            *count -= 1;
+            *count == 0
+        });
+        shrink_dashmap(reservations, None);
+    }
 }
 
 impl PeerConnectionAdmission {
@@ -2004,6 +2020,19 @@ impl PeerConnectionAdmission {
     }
 
     pub async fn add_client_tunnel_with_peer_id_hint(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        crate::foundation::time::timeout(
+            ADMISSION_TIMEOUT,
+            self.admit_client(tunnel, origin, peer_id_hint),
+        )
+        .await?
+    }
+
+    async fn admit_client(
         &self,
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
@@ -2049,13 +2078,17 @@ impl PeerConnectionAdmission {
         Ok((peer_id, conn_id))
     }
 
-    fn release_reserved_peer_id(&self, network_name: &str) {
-        self.reserved_my_peer_id_map.remove(network_name);
-        shrink_dashmap(&self.reserved_my_peer_id_map, None);
-    }
-
     #[tracing::instrument(ret, skip(self, tunnel))]
     async fn add_tunnel_as_server_with_origin(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        crate::foundation::time::timeout(ADMISSION_TIMEOUT, self.admit_server(tunnel, origin))
+            .await?
+    }
+
+    async fn admit_server(
         &self,
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
@@ -2072,52 +2105,43 @@ impl PeerConnectionAdmission {
             self.peer_session_store.clone(),
             origin,
         );
-        let mut reserved_peer_id_network_name = None;
-        let handshake_ret = conn
-            .do_handshake_as_server_ext(|peer, network_name: &str| {
-                if network_name == self.context.network_identity().network_name {
-                    return Ok(());
-                }
-
-                let mut peer_id = self
-                    .foreign_network_manager
-                    .get_network_peer_id(network_name);
-                if peer_id.is_none() {
-                    reserved_peer_id_network_name = Some(network_name.to_string());
-                    peer_id = Some(
-                        *self
-                            .reserved_my_peer_id_map
-                            .entry(network_name.to_string())
-                            .or_insert_with(random_peer_id)
-                            .value(),
-                    );
-                }
-                peer.set_peer_id(peer_id.unwrap());
-
-                tracing::info!(
-                    ?peer_id,
-                    ?network_name,
-                    "handshake as server with foreign network, new peer id: {}, peer id in foreign manager: {:?}",
-                    peer.get_my_peer_id(), peer_id
-                );
-
-                Ok(())
-            })
-            .await;
-
-        if let Err(err) = handshake_ret {
-            if let Some(network_name) = reserved_peer_id_network_name {
-                self.release_reserved_peer_id(&network_name);
+        let mut reservation = None;
+        conn.do_handshake_as_server_ext(|peer, network_name: &str| {
+            if network_name == self.context.network_identity().network_name {
+                return Ok(());
             }
-            return Err(err);
-        }
+            if origin == PeerConnectionOrigin::Attached {
+                return Err(Error::SecretKeyError(
+                    "attached ring peer must belong to the local network".to_string(),
+                ));
+            }
+            if let Some((peer_id, context)) = self
+                .foreign_network_manager
+                .handshake_context(network_name)?
+            {
+                peer.set_peer_id(peer_id);
+                peer.set_foreign_context(context);
+            } else {
+                let mut reserved = self
+                    .reserved_my_peer_id_map
+                    .entry(network_name.to_owned())
+                    .or_insert_with(|| (random_peer_id(), 0));
+                reserved.1 += 1;
+                peer.set_peer_id(reserved.0);
+                reservation = Some(ReservedPeerId {
+                    admission: self,
+                    network: network_name.to_owned(),
+                });
+            }
+            Ok(())
+        })
+        .await?;
 
         let peer_identity = conn.get_network_identity();
         let peer_network_name = peer_identity.network_name.clone();
         let local_identity = self.context.network_identity();
         let is_local_network = peer_network_name == local_identity.network_name;
         if origin == PeerConnectionOrigin::Attached && !is_local_network {
-            self.release_reserved_peer_id(&peer_network_name);
             return Err(Error::SecretKeyError(
                 "attached ring peer must belong to the local network".to_string(),
             ));
@@ -2136,7 +2160,6 @@ impl PeerConnectionAdmission {
             conn.matches_local_network_secret() || trusted_foreign_credential;
 
         if !is_local_network && self.context.flags().private_mode && !foreign_network_allowed {
-            self.release_reserved_peer_id(&peer_network_name);
             return Err(Error::SecretKeyError(
                 "private mode is turned on, foreign network secret mismatch".to_string(),
             ));
@@ -2167,12 +2190,8 @@ impl PeerConnectionAdmission {
             self.foreign_network_manager.add_peer_conn(conn).await
         };
 
-        if let Err(err) = add_peer_ret {
-            self.release_reserved_peer_id(&peer_network_name);
-            return Err(err);
-        }
-
-        self.release_reserved_peer_id(&peer_network_name);
+        add_peer_ret?;
+        drop(reservation);
 
         tracing::info!("add tunnel as server done");
         Ok((peer_id, conn_id))
@@ -4579,6 +4598,49 @@ mod tests {
             .network_identity
             .network_secret_digest = None;
         assert!(build_portable_for_test(credential_without_secure_mode).is_err());
+    }
+
+    #[tokio::test]
+    async fn last_foreign_peer_can_reconnect_without_a_hint() {
+        let portable = |name: &str| {
+            let mut runtime = portable_runtime_config(name);
+            runtime.network_identity = NetworkIdentity::new(name.into(), format!("{name}-secret"));
+            runtime.secure_mode = Some(credential_secure_mode());
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.relay_network_whitelist = "guest".into();
+            build_portable_config_for_test(config).unwrap()
+        };
+        let client = portable("guest");
+        let server = portable("portal");
+        let network = &server.foreign_network_manager;
+        let key =
+            crate::peers::conn::peer_session::SessionKey::new("guest".into(), client.my_peer_id());
+        let connect = || async {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (sent, received) = tokio::join!(
+                client.add_client_tunnel(left),
+                server.add_tunnel_as_server_with_origin(right, PeerConnectionOrigin::Listener)
+            );
+            let admitted = received.unwrap();
+            sent.unwrap();
+            admitted
+        };
+        let (id, conn) = connect().await;
+        let old = server.peer_session_store.get(&key).unwrap();
+        network.close_peer_conn(id, &conn).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while network.get_network_peer_id("guest").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(connect().await.0, id);
+        let current = server.peer_session_store.get(&key).unwrap();
+        assert!(!old.is_valid());
+        assert!(old.root_key() != current.root_key());
+        client.clear_resources().await;
+        server.clear_resources().await;
     }
 
     #[tokio::test]

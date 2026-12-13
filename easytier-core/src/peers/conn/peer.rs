@@ -36,6 +36,11 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+struct ConnectionBinding {
+    key: Vec<u8>,
+    unverified: Option<std::sync::Weak<super::peer_session::PeerSession>>,
+}
+
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
@@ -69,7 +74,7 @@ pub struct Peer {
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
-    peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
+    connection_binding: Arc<RwLock<Option<ConnectionBinding>>>,
     #[allow(dead_code)]
     default_conn_clear_task: AbortOnDropHandle<()>,
 }
@@ -85,8 +90,8 @@ impl Peer {
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
         let peer_identity_type = Arc::new(AtomicCell::new(None));
         let peer_identity_type_copy = peer_identity_type.clone();
-        let peer_public_key = Arc::new(RwLock::new(None));
-        let peer_public_key_copy = peer_public_key.clone();
+        let connection_binding = Arc::new(RwLock::new(None));
+        let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
@@ -134,7 +139,7 @@ impl Peer {
                                 shrink_dashmap(&conns_copy, Some(4));
                                 if conns_copy.is_empty() {
                                     peer_identity_type_copy.store(None);
-                                    *peer_public_key_copy.write() = None;
+                                    *connection_binding_copy.write() = None;
                                 }
                             }
                         }
@@ -185,42 +190,50 @@ impl Peer {
             flow_bindings,
             data_active,
             peer_identity_type,
-            peer_public_key,
+            connection_binding,
             default_conn_clear_task,
         }
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
         let conn_identity_type = conn.get_peer_identity_type();
-        let peer_identity_type = self.peer_identity_type.load();
-        if let Some(peer_identity_type) = peer_identity_type {
-            if peer_identity_type != conn_identity_type {
+        let close_notifier = conn.get_close_notifier();
+        let conn_info = conn.get_conn_info();
+        let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
+        {
+            let mut binding = self.connection_binding.write();
+            if let Some(peer_identity_type) = self.peer_identity_type.load()
+                && peer_identity_type != conn_identity_type
+                && !(peer_identity_type == PeerIdentityType::SharedNode
+                    && conn_identity_type == PeerIdentityType::Admin
+                    && conn_info.network_name == self.context.network_name()
+                    && !conn_pubkey.is_empty())
+            {
                 return Err(Error::SecretKeyError(format!(
                     "peer identity type mismatch. peer: {:?}, conn: {:?}",
                     peer_identity_type, conn_identity_type
                 )));
             }
-        } else {
-            self.peer_identity_type.store(Some(conn_identity_type));
-        }
-
-        let close_notifier = conn.get_close_notifier();
-        let conn_info = conn.get_conn_info();
-        let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
-        {
-            let mut peer_pubkey = self.peer_public_key.write();
-            if let Some(existing_pubkey) = peer_pubkey.as_ref() {
-                if existing_pubkey != &conn_pubkey {
-                    return Err(Error::SecretKeyError(format!(
-                        "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
-                        self.peer_node_id,
-                        existing_pubkey.len(),
-                        conn_pubkey.len()
-                    )));
-                }
-            } else {
-                *peer_pubkey = Some(conn_pubkey);
+            if let Some(existing) = binding.as_ref()
+                && existing.key != conn_pubkey
+            {
+                return Err(Error::SecretKeyError(format!(
+                    "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
+                    self.peer_node_id,
+                    existing.key.len(),
+                    conn_pubkey.len()
+                )));
             }
+            let previous = binding
+                .as_ref()
+                .and_then(|entry| entry.unverified.as_ref())
+                .and_then(std::sync::Weak::upgrade);
+            let unverified = conn.admit_session(&self.context, previous)?;
+            self.peer_identity_type.store(Some(conn_identity_type));
+            *binding = Some(ConnectionBinding {
+                key: conn_pubkey,
+                unverified,
+            });
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
@@ -399,7 +412,10 @@ impl Peer {
     }
 
     pub fn get_peer_public_key(&self) -> Option<Vec<u8>> {
-        self.peer_public_key.read().clone()
+        self.connection_binding
+            .read()
+            .as_ref()
+            .map(|entry| entry.key.clone())
     }
 }
 
@@ -464,6 +480,43 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[tokio::test]
+    async fn retired_root_cannot_keep_a_cached_or_flow_bound_tunnel_live() {
+        use crate::peers::{conn::peer_session::SessionKey, tests::admin_context};
+        let peer = new_peer();
+        peer.close_event_listener.abort();
+        let mut servers = Vec::new();
+        let mut ids = Vec::new();
+        let sessions = Arc::new(PeerSessionStore::new());
+        let key = SessionKey::new("net".into(), 2);
+        for _ in 0..2 {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client = PeerConn::new(1, admin_context(1), left, sessions.clone());
+            let mut server = PeerConn::new(
+                2,
+                admin_context(2),
+                right,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (sent, received) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(()))
+            );
+            sent.unwrap();
+            received.unwrap();
+            ids.push(client.get_conn_id());
+            peer.add_peer_conn(client).await.unwrap();
+            servers.push(server);
+            assert_eq!(
+                peer.select_flow_conn(flow(101)).unwrap().get_conn_id(),
+                *ids.last().unwrap()
+            );
+            assert!(sessions.get(&key).unwrap().is_valid());
+        }
+        assert!(peer.conns.get(&ids[0]).unwrap().is_closed());
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), ids[1]);
     }
 
     #[tokio::test]

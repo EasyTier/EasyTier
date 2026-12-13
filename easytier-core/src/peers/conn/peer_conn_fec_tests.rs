@@ -172,6 +172,8 @@ async fn handshake(client: &mut PeerConn, server: &mut PeerConn) {
     .expect("peer handshake timed out");
     client_result.unwrap();
     server_result.unwrap();
+    client.commit_session(&client.context.clone()).unwrap();
+    server.commit_session(&server.context.clone()).unwrap();
     assert_eq!(client.get_peer_id(), 2);
     assert_eq!(server.get_peer_id(), 1);
 }
