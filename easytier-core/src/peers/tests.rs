@@ -592,6 +592,7 @@ async fn unverified_msg2_is_connection_only() {
     let key = SessionKey::new("net".into(), 2);
     assert!(sessions.get(&key).is_none());
     assert!(sessions.generation(&key).is_none());
+    assert!(sessions.reject_downgrade(&key).is_ok());
 }
 
 #[tokio::test]
