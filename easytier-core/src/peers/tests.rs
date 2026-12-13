@@ -596,6 +596,109 @@ async fn peer_conn_noise_empty_secret_digest_does_not_bypass_authentication() {
 }
 
 #[tokio::test]
+async fn peer_conn_noise_aborted_or_unauthenticated_msg1_leaves_session_store_untouched() {
+    use crate::peers::conn::peer_session::SessionKey;
+
+    let client_peer_id = 1u32;
+    let session_key = SessionKey::new("net".to_owned(), client_peer_id);
+
+    // Case 1: Client sends Msg1, receives Msg2, and aborts without sending Msg3.
+    {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let store = Arc::new(PeerSessionStore::new());
+        let mut client = NoiseTestPeer::new(client_peer_id, client_tunnel, true);
+        let mut server = PeerConn::new(
+            2,
+            Arc::new(
+                NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
+                    .with_secure_mode(secure_mode_config(2)),
+            ),
+            server_tunnel,
+            store.clone(),
+        );
+
+        let initiator = async {
+            let msg1 = PeerConnNoiseMsg1Pb {
+                version: 1,
+                a_network_name: "net".to_owned(),
+                a_conn_id: Some(uuid::Uuid::new_v4().into()),
+                client_encryption_algorithm: "aes-gcm".to_owned(),
+                ..Default::default()
+            };
+            client
+                .send(msg1, PacketType::NoiseHandshakeMsg1, PeerId::default())
+                .await;
+            let _ = client
+                .recv::<PeerConnNoiseMsg2Pb>(PacketType::NoiseHandshakeMsg2)
+                .await;
+            drop(client);
+        };
+        let ((), server_ret) = timeout(Duration::from_secs(2), async {
+            tokio::join!(initiator, server.do_handshake_as_server())
+        })
+        .await
+        .expect("aborted handshake should fail promptly");
+        assert!(server_ret.is_err());
+        assert!(
+            store.get(&session_key).is_none(),
+            "aborted Msg1 must not publish a session in PeerSessionStore"
+        );
+    }
+
+    // Case 2: Client sends Msg1 and an unauthenticated Msg3 (no valid secret_proof_32).
+    {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let store = Arc::new(PeerSessionStore::new());
+        let mut client = NoiseTestPeer::new(client_peer_id, client_tunnel, true);
+        let mut server = PeerConn::new(
+            2,
+            Arc::new(
+                NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
+                    .with_secure_mode(secure_mode_config(2)),
+            ),
+            server_tunnel,
+            store.clone(),
+        );
+
+        let a_conn_id = uuid::Uuid::new_v4();
+        let initiator = async {
+            let msg1 = PeerConnNoiseMsg1Pb {
+                version: 1,
+                a_network_name: "net".to_owned(),
+                a_conn_id: Some(a_conn_id.into()),
+                client_encryption_algorithm: "aes-gcm".to_owned(),
+                ..Default::default()
+            };
+            client
+                .send(msg1, PacketType::NoiseHandshakeMsg1, PeerId::default())
+                .await;
+            let (msg2, server_peer_id) = client
+                .recv::<PeerConnNoiseMsg2Pb>(PacketType::NoiseHandshakeMsg2)
+                .await;
+            let msg3 = PeerConnNoiseMsg3Pb {
+                a_conn_id_echo: Some(a_conn_id.into()),
+                b_conn_id_echo: msg2.b_conn_id,
+                secret_proof_32: None,
+                secret_digest: Vec::new(),
+            };
+            client
+                .send(msg3, PacketType::NoiseHandshakeMsg3, server_peer_id)
+                .await;
+        };
+        let ((), server_ret) = timeout(Duration::from_secs(2), async {
+            tokio::join!(initiator, server.do_handshake_as_server())
+        })
+        .await
+        .expect("unauthenticated handshake should complete with error");
+        assert!(server_ret.is_err());
+        assert!(
+            store.get(&session_key).is_none(),
+            "unauthenticated Msg3 must not publish a session in PeerSessionStore"
+        );
+    }
+}
+
+#[tokio::test]
 async fn peer_conn_noise_initiator_sends_zero_digest_without_secret_digest() {
     // HMAC digest mode without a network secret produces an empty digest.
     let client_ctx = SecretDigestPeerContext {

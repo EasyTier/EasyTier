@@ -167,6 +167,9 @@ fn main() -> anyhow::Result<()> {
             ".common.UUID",
             ".api.manage.ManagedCredentialConfig",
             ".api.manage.VpnPortalConfig",
+            ".peer_rpc.PeerConnNoiseMsg2Pb",
+            ".peer_rpc.PeerConnNoiseMsg3Pb",
+            ".peer_rpc.RelayNoiseMsg2Pb",
         ])
         .type_attribute(
             ".common.CompressionAlgoPb",
