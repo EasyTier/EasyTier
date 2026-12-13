@@ -36,11 +36,6 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
-struct ConnectionBinding {
-    key: Vec<u8>,
-    unverified: Option<std::sync::Weak<super::peer_session::PeerSession>>,
-}
-
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
     (
@@ -74,7 +69,7 @@ pub struct Peer {
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
-    connection_binding: Arc<RwLock<Option<ConnectionBinding>>>,
+    connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
     default_conn_clear_task: AbortOnDropHandle<()>,
 }
@@ -215,25 +210,18 @@ impl Peer {
                 )));
             }
             if let Some(existing) = binding.as_ref()
-                && existing.key != conn_pubkey
+                && *existing != conn_pubkey
             {
                 return Err(Error::SecretKeyError(format!(
                     "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
                     self.peer_node_id,
-                    existing.key.len(),
+                    existing.len(),
                     conn_pubkey.len()
                 )));
             }
-            let previous = binding
-                .as_ref()
-                .and_then(|entry| entry.unverified.as_ref())
-                .and_then(std::sync::Weak::upgrade);
-            let unverified = conn.admit_session(&self.context, previous)?;
+            conn.commit_session(&self.context)?;
             self.peer_identity_type.store(Some(conn_identity_type));
-            *binding = Some(ConnectionBinding {
-                key: conn_pubkey,
-                unverified,
-            });
+            *binding = Some(conn_pubkey);
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
@@ -412,10 +400,7 @@ impl Peer {
     }
 
     pub fn get_peer_public_key(&self) -> Option<Vec<u8>> {
-        self.connection_binding
-            .read()
-            .as_ref()
-            .map(|entry| entry.key.clone())
+        self.connection_binding.read().clone()
     }
 }
 

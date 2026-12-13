@@ -812,6 +812,7 @@ mod tests {
         network_identity: NetworkIdentity,
         secure_mode: SecureModeConfig,
         flags: Flags,
+        trusted_credential: Option<Vec<u8>>,
     }
 
     impl PeerContext for RelayTestContext {
@@ -825,6 +826,18 @@ mod tests {
 
         fn flags(&self) -> Flags {
             self.flags.clone()
+        }
+
+        fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            crate::peers::context::secret_proof_from_secret(
+                self.network_identity.network_secret.as_ref()?,
+                challenge,
+            )
+        }
+
+        fn is_credential_trusted(&self, key: &[u8], network: &str) -> bool {
+            network == self.network_identity.network_name
+                && self.trusted_credential.as_deref() == Some(key)
         }
     }
 
@@ -913,10 +926,11 @@ mod tests {
         }
     }
 
-    fn relay_test_context(seed: u8) -> (ArcPeerContext, Vec<u8>) {
+    fn relay_test_context(seed: u8) -> (RelayTestContext, Vec<u8>) {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
         let context = RelayTestContext {
+            trusted_credential: None,
             network_identity: NetworkIdentity {
                 network_name: "test".to_owned(),
                 network_secret: Some("secret".to_owned()),
@@ -932,28 +946,35 @@ mod tests {
                 ..Default::default()
             },
         };
-        (Arc::new(context), public.as_bytes().to_vec())
+        (context, public.as_bytes().to_vec())
     }
 
-    fn relay_test_pair() -> (
+    type RelayTestPair = (
         Arc<RelayPeerMap>,
         Arc<RelayPeerMap>,
         Arc<TestRelayTransport>,
         Arc<TestRelayTransport>,
-    ) {
-        let (context_a, pubkey_a) = relay_test_context(1);
-        let (context_b, pubkey_b) = relay_test_context(2);
+    );
+
+    fn relay_test_pair() -> RelayTestPair {
+        relay_pair_with_contexts(relay_test_context(1), relay_test_context(2))
+    }
+
+    fn relay_pair_with_contexts(
+        (context_a, pubkey_a): (RelayTestContext, Vec<u8>),
+        (context_b, pubkey_b): (RelayTestContext, Vec<u8>),
+    ) -> RelayTestPair {
         let transport_a = Arc::new(TestRelayTransport::new(pubkey_b));
         let transport_b = Arc::new(TestRelayTransport::new(pubkey_a));
         let relay_a = RelayPeerMap::new(
             transport_a.clone(),
-            context_a,
+            Arc::new(context_a),
             1,
             Arc::new(PeerSessionStore::new()),
         );
         let relay_b = RelayPeerMap::new(
             transport_b.clone(),
-            context_b,
+            Arc::new(context_b),
             2,
             Arc::new(PeerSessionStore::new()),
         );
@@ -985,6 +1006,80 @@ mod tests {
                 .push((msg, dst_peer_id, policy));
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn credential_direct_and_relay_share_datagram_state() {
+        use crate::peers::conn::peer_conn::PeerConn;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let mut credential = relay_test_context(1);
+        credential.0.network_identity = NetworkIdentity::new_credential("test".into());
+        let mut admin = relay_test_context(2);
+        admin.0.trusted_credential = Some(credential.1.clone());
+        let (client, server, _, _) = relay_pair_with_contexts(credential, admin);
+        let (left, right) = create_ring_tunnel_pair();
+        let mut direct = PeerConn::new(
+            1,
+            client.context.clone(),
+            left,
+            client.peer_session_store.clone(),
+        );
+        let mut incoming = PeerConn::new(
+            2,
+            server.context.clone(),
+            right,
+            server.peer_session_store.clone(),
+        );
+        let (sent, received) = tokio::join!(
+            direct.do_handshake_as_client(),
+            incoming.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        direct.commit_session(&client.context).unwrap();
+        incoming.commit_session(&server.context).unwrap();
+        let key = SessionKey::new("test".into(), 2);
+        let store = &client.peer_session_store;
+        assert!(store.get(&key).is_none());
+        assert!(store.generation(&key).is_none());
+        assert!(store.reject_downgrade(&key).is_ok());
+
+        let active = direct.session_for_test();
+        let responder = incoming.session_for_test();
+        let mut received = ZCPacket::new_with_payload(b"direct reply");
+        received.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        responder.encrypt_payload(2, 1, &mut received).unwrap();
+        let mut replay = received.clone();
+        active.decrypt_payload(2, 1, &mut received).unwrap();
+        assert_eq!(received.payload(), b"direct reply");
+
+        let mut sent = ZCPacket::new_with_payload(b"direct request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        active.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+
+        let relay = client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(active.root_key() == relay.root_key());
+        assert!(Arc::ptr_eq(&active, &relay));
+        assert!(Arc::ptr_eq(&active, &store.get(&key).unwrap()));
+        assert!(store.reject_downgrade(&key).is_err());
+        assert_eq!(
+            relay
+                .decrypt_payload(2, 1, &mut replay)
+                .unwrap_err()
+                .to_string(),
+            "replay rejected"
+        );
+
+        let mut sent = ZCPacket::new_with_payload(b"relay request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relay.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+        assert_eq!(sent.payload(), b"relay request");
     }
 
     #[tokio::test]
@@ -1070,7 +1165,7 @@ mod tests {
         let transport = Arc::new(ForwardedPacketTransport::default());
         let relay = RelayPeerMap::new(
             transport.clone(),
-            context,
+            Arc::new(context),
             2,
             Arc::new(PeerSessionStore::new()),
         );
