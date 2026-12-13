@@ -441,7 +441,13 @@ fn ring_url(id: RingSocketId) -> url::Url {
 }
 
 pub fn create_ring_tunnel_pair() -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
-    let (first, second) = create_ring_socket_pair(RING_TUNNEL_CAP);
+    create_ring_tunnel_pair_with_capacity(RING_TUNNEL_CAP)
+}
+
+pub(crate) fn create_ring_tunnel_pair_with_capacity(
+    capacity: usize,
+) -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
+    let (first, second) = create_ring_socket_pair(capacity);
     (
         Box::new(RingTunnel::new(first, None)),
         Box::new(RingTunnel::new(second, None)),
