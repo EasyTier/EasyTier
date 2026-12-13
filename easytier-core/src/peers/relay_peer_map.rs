@@ -616,7 +616,7 @@ impl RelayPeerMap {
     }
 
     async fn handle_relay_msg1(&self, msg1: ZCPacket, remote_peer_id: PeerId) -> Result<(), Error> {
-        let attempt = self.peer_session_store.begin()?;
+        let snapshot = self.peer_session_store.snapshot();
         let header = msg1
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
@@ -663,6 +663,7 @@ impl RelayPeerMap {
             ))));
         }
 
+        let attempt = self.peer_session_store.begin_inbound_ik(snapshot)?;
         let server_network_name = self.context.network_name();
         let algo = self.context.flags().encryption_algorithm;
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
@@ -1125,16 +1126,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_capacity_does_not_block_outgoing_xx_or_relay_ik() {
-        use crate::peers::{conn::peer_conn::PeerConn, tests::admin_context};
-        let (client, _server, _, _) = relay_test_pair();
+    async fn inbound_xx_ik_and_attached_have_independent_capacity() {
+        use crate::peers::{PeerConnectionOrigin, conn::peer_conn::PeerConn, tests::admin_context};
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+        use std::net::Ipv4Addr;
+
+        let (client, server, _, _) = relay_test_pair();
         let store = client.peer_session_store.clone();
-        let mut inbound = Vec::new();
-        while let Ok(attempt) = store.begin_inbound() {
-            inbound.push(attempt);
+        let mut public_xx = Vec::new();
+        for source in 1u32..=512 {
+            let source = Some(Ipv4Addr::from(source).into());
+            let Ok(attempt) = store.begin_inbound_xx(store.snapshot(), source) else {
+                break;
+            };
+            public_xx.push(attempt);
         }
-        assert!(!inbound.is_empty());
-        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        assert!(!public_xx.is_empty());
+        assert!(store.begin_inbound_xx(store.snapshot(), None).is_err());
+
+        let (left, right) = create_ring_tunnel_pair();
         let mut outgoing = PeerConn::new(1, admin_context(1), left, store.clone());
         let mut incoming = PeerConn::new(
             3,
@@ -1154,9 +1164,54 @@ mod tests {
             .handshake_session_once(2, NextHopPolicy::LeastCost)
             .await
             .unwrap();
-        assert!(store.begin_inbound().is_err());
-        drop(inbound);
-        assert!(store.begin_inbound().is_ok());
+
+        let mut outbound = Vec::new();
+        while let Ok(attempt) = store.begin() {
+            outbound.push(attempt);
+        }
+        assert!(!outbound.is_empty());
+        server
+            .handshake_session_once(1, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+
+        let (left, right) = create_ring_tunnel_pair();
+        let mut local = PeerConn::new(4, admin_context(4), left, Arc::new(PeerSessionStore::new()));
+        let mut attached = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            admin_context(1),
+            right,
+            None,
+            store.clone(),
+            PeerConnectionOrigin::Attached,
+        );
+        let (sent, received) = tokio::join!(
+            local.do_handshake_as_client(),
+            attached.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        local.commit_session(&admin_context(4)).unwrap();
+        attached.commit_session(&admin_context(1)).unwrap();
+
+        let mut inbound_ik = Vec::new();
+        while let Ok(attempt) = store.begin_inbound_ik(store.snapshot()) {
+            inbound_ik.push(attempt);
+        }
+        assert!(!inbound_ik.is_empty());
+        assert!(
+            server
+                .handshake_session_once(1, NextHopPolicy::LeastCost)
+                .await
+                .is_err()
+        );
+        drop(outbound);
+        client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        drop(public_xx);
+        assert!(store.begin_inbound_xx(store.snapshot(), None).is_ok());
     }
 
     #[tokio::test]

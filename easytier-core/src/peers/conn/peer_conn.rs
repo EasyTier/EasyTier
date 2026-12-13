@@ -4,6 +4,7 @@ use futures::{StreamExt, TryFutureExt};
 use std::{
     any::Any,
     fmt::Debug,
+    net::IpAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -556,6 +557,18 @@ impl PeerConn {
 
     pub(crate) fn is_attached(&self) -> bool {
         self.origin == PeerConnectionOrigin::Attached
+    }
+
+    fn transport_source_ip(&self) -> Option<IpAddr> {
+        let addr = self.tunnel_info.as_ref()?.resolved_remote_addr.as_ref()?;
+        let url = url::Url::try_from(addr).ok()?;
+        let ip = match url.host()? {
+            url::Host::Ipv4(ip) => IpAddr::V4(ip),
+            url::Host::Ipv6(ip) => IpAddr::V6(ip),
+            url::Host::Domain(host) => host.parse().ok()?,
+        };
+        let ip = ip.to_canonical();
+        (!ip.is_unspecified()).then_some(ip)
     }
 
     pub fn is_hole_punched(&self) -> bool {
@@ -1184,7 +1197,7 @@ impl PeerConn {
     where
         Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
     {
-        let attempt = self.peer_session_store.begin_inbound()?;
+        let snapshot = self.peer_session_store.snapshot();
         let prologue = b"easytier-peerconn-noise".to_vec();
 
         let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256"
@@ -1211,6 +1224,12 @@ impl PeerConn {
         )?;
         let remote_network_name = msg1_pb.a_network_name.clone();
         let declared = declared_key(&msg1_pb)?;
+        let attempt = if self.is_attached() {
+            self.peer_session_store.begin_attached(snapshot)?
+        } else {
+            self.peer_session_store
+                .begin_inbound_xx(snapshot, self.transport_source_ip())?
+        };
         self.record_control_rx(&remote_network_name, first_msg1_len);
 
         // this may update my peer id

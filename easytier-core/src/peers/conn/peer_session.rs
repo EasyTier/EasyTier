@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{
     Arc, RwLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -7,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure};
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -17,12 +20,37 @@ use crate::{config::PeerId, packet::ZCPacket};
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PENDING_SESSIONS: usize = 256;
+const MAX_PENDING_XX_PER_SOURCE: usize = 16;
 
 pub(crate) struct SessionAttempt {
+    // Release the source slot before returning the global slot.
+    _source_permit: Option<SourcePermit>,
     _permit: OwnedSemaphorePermit,
+    snapshot: SessionSnapshot,
+    replacing: Option<Replacement>,
+}
+
+pub(crate) struct SessionSnapshot {
     revision: u64,
     started: crate::foundation::time::Instant,
-    replacing: Option<Replacement>,
+}
+
+type InboundXxSources = Arc<Mutex<HashMap<Option<IpAddr>, usize>>>;
+
+struct SourcePermit {
+    counts: InboundXxSources,
+    source: Option<IpAddr>,
+}
+
+impl Drop for SourcePermit {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock();
+        let count = counts.get_mut(&self.source).expect("missing source count");
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.source);
+        }
+    }
 }
 
 struct Replacement {
@@ -104,7 +132,10 @@ pub struct PeerSessionStore {
     sessions: Arc<DashMap<SessionKey, PeerSessionEntry>>,
     connection_sessions: Arc<DashMap<SessionKey, ConnectionSession>>,
     permits: Arc<Semaphore>,
-    inbound: Arc<Semaphore>,
+    inbound_xx: Arc<Semaphore>,
+    inbound_ik: Arc<Semaphore>,
+    attached: Arc<Semaphore>,
+    inbound_xx_sources: InboundXxSources,
     replacing: Arc<DashSet<SessionKey>>,
     revision: Arc<AtomicU64>,
     retired: Arc<DashMap<SessionKey, (u64, crate::foundation::time::Instant)>>,
@@ -145,7 +176,10 @@ impl Default for PeerSessionStore {
             sessions: Arc::new(DashMap::new()),
             connection_sessions: Arc::new(DashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
-            inbound: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
+            inbound_xx: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
+            inbound_ik: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
+            attached: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
+            inbound_xx_sources: Arc::default(),
             replacing: Arc::new(DashSet::new()),
             revision: Arc::new(AtomicU64::new(0)),
             retired: Arc::new(DashMap::new()),
@@ -181,19 +215,59 @@ impl PeerSessionStore {
         Ok(())
     }
 
-    pub(crate) fn begin(&self) -> anyhow::Result<SessionAttempt> {
-        self.begin_with(&self.permits)
-    }
-
-    pub(crate) fn begin_inbound(&self) -> anyhow::Result<SessionAttempt> {
-        self.begin_with(&self.inbound)
-    }
-
-    fn begin_with(&self, permits: &Arc<Semaphore>) -> anyhow::Result<SessionAttempt> {
-        Ok(SessionAttempt {
-            _permit: permits.clone().try_acquire_owned()?,
+    pub(crate) fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
             started: crate::foundation::time::Instant::now(),
             revision: self.revision.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn begin(&self) -> anyhow::Result<SessionAttempt> {
+        Self::begin_with(&self.permits, self.snapshot())
+    }
+
+    pub(crate) fn begin_inbound_xx(
+        &self,
+        snapshot: SessionSnapshot,
+        source: Option<IpAddr>,
+    ) -> anyhow::Result<SessionAttempt> {
+        let mut attempt = Self::begin_with(&self.inbound_xx, snapshot)?;
+        let mut counts = self.inbound_xx_sources.lock();
+        let count = counts.entry(source).or_default();
+        ensure!(
+            *count < MAX_PENDING_XX_PER_SOURCE,
+            "too many pending XX handshakes for source"
+        );
+        *count += 1;
+        attempt._source_permit = Some(SourcePermit {
+            counts: self.inbound_xx_sources.clone(),
+            source,
+        });
+        Ok(attempt)
+    }
+
+    pub(crate) fn begin_inbound_ik(
+        &self,
+        snapshot: SessionSnapshot,
+    ) -> anyhow::Result<SessionAttempt> {
+        Self::begin_with(&self.inbound_ik, snapshot)
+    }
+
+    pub(crate) fn begin_attached(
+        &self,
+        snapshot: SessionSnapshot,
+    ) -> anyhow::Result<SessionAttempt> {
+        Self::begin_with(&self.attached, snapshot)
+    }
+
+    fn begin_with(
+        permits: &Arc<Semaphore>,
+        snapshot: SessionSnapshot,
+    ) -> anyhow::Result<SessionAttempt> {
+        Ok(SessionAttempt {
+            _source_permit: None,
+            _permit: permits.clone().try_acquire_owned()?,
+            snapshot,
             replacing: None,
         })
     }
@@ -214,14 +288,17 @@ impl PeerSessionStore {
             "peer session requires an upgraded handshake"
         );
         ensure!(
-            attempt.started.elapsed() < ADMISSION_TIMEOUT,
+            attempt.snapshot.started.elapsed() < ADMISSION_TIMEOUT,
             "expired session attempt"
         );
         let revision = current
             .map(|entry| entry.revision)
             .or_else(|| self.retired.get(key).map(|entry| entry.0))
             .unwrap_or_default();
-        ensure!(revision <= attempt.revision, "stale session attempt");
+        ensure!(
+            revision <= attempt.snapshot.revision,
+            "stale session attempt"
+        );
         Ok(())
     }
 
@@ -1008,16 +1085,42 @@ mod tests {
         let store = PeerSessionStore::new();
         let key = SessionKey::new("net".into(), 42);
         let public = [5; 32];
-        let blocked = store
-            .permits
-            .clone()
-            .try_acquire_many_owned(MAX_PENDING_SESSIONS as u32 - 1)
-            .unwrap();
-        let pending = candidate(&store, &key, public).unwrap();
-        assert!(store.begin().is_err());
+        let source = Some("192.0.2.1".parse().unwrap());
+        let begin_xx = || store.begin_inbound_xx(store.snapshot(), source);
+        let prepare = |attempt| {
+            store.prepare_responder(
+                attempt,
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                Some(public),
+                false,
+                true,
+            )
+        };
+        let slots = (1..MAX_PENDING_XX_PER_SOURCE)
+            .map(|_| begin_xx().unwrap())
+            .collect::<Vec<_>>();
+        let pending = prepare(begin_xx().unwrap()).unwrap();
+        assert!(begin_xx().is_err());
+        assert!(
+            store
+                .begin_inbound_xx(store.snapshot(), Some("192.0.2.2".parse().unwrap()))
+                .is_ok()
+        );
+        let unknown = (0..MAX_PENDING_XX_PER_SOURCE)
+            .map(|_| store.begin_inbound_xx(store.snapshot(), None).unwrap())
+            .collect::<Vec<_>>();
+        assert!(store.begin_inbound_xx(store.snapshot(), None).is_err());
+        drop(unknown);
+
+        let before_permit = store.snapshot();
         tokio::time::advance(ADMISSION_TIMEOUT).await;
         assert!(store.commit(pending, public, || Ok(None)).is_err());
-        let pending = candidate(&store, &key, public).unwrap();
+        let expired = store.begin_inbound_xx(before_permit, source).unwrap();
+        assert!(prepare(expired).is_err());
+        let pending = prepare(begin_xx().unwrap()).unwrap();
         let task = tokio::spawn(async move {
             std::future::pending::<()>().await;
             drop(pending);
@@ -1025,8 +1128,16 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(store.get(&key).is_none());
-        drop(blocked);
-        assert_eq!(store.permits.available_permits(), MAX_PENDING_SESSIONS);
+
+        let before_commit = store.snapshot();
+        let pending = prepare(begin_xx().unwrap()).unwrap();
+        store.commit(pending, public, || Ok(None)).unwrap();
+        let stale = store.begin_inbound_ik(before_commit).unwrap();
+        assert!(prepare(stale).is_err());
+        assert!(begin_xx().is_ok());
+        drop(slots);
+        assert_eq!(store.inbound_xx.available_permits(), MAX_PENDING_SESSIONS);
+        assert!(store.inbound_xx_sources.lock().is_empty());
     }
 
     #[test]
