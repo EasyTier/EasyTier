@@ -72,7 +72,7 @@ use crate::{
 
 use super::{
     DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, Route,
-    RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox,
+    RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox, RoutePeerIdentity,
     graph_algo::dijkstra_with_first_hop,
     route_peer_wire::{
         self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
@@ -275,6 +275,12 @@ impl OspfRouteTable {
 
     pub fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
         self.peer_infos.get(&peer_id).map(|x| x.clone())
+    }
+
+    fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+        self.peer_infos
+            .get(&peer_id)
+            .map(|info| RoutePeerIdentity::from(info.value()))
     }
 
     pub fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
@@ -4807,6 +4813,10 @@ impl Route for PeerRoute {
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
         self.service_impl.route_table.get_peer_info(peer_id)
+    }
+
+    async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+        self.service_impl.route_table.get_peer_identity(peer_id)
     }
 
     async fn get_peer_info_last_update_time(&self) -> Instant {

@@ -16,13 +16,12 @@ use crate::{
             peer_map::PeerMap,
             peer_session::{PeerSession, PeerSessionAction, PeerSessionStore, SessionKey},
         },
-        context::ArcPeerContext,
+        context::{ArcPeerContext, PeerContext},
         error::Error,
         foreign_network::client::ForeignNetworkClient,
-        route::NextHopPolicy,
+        route::{NextHopPolicy, RoutePeerIdentity},
         util::shrink_dashmap,
     },
-    proto::peer_rpc::RoutePeerInfo,
     proto::peer_rpc::{PeerConnSessionActionPb, RelayNoiseMsg1Pb, RelayNoiseMsg2Pb},
 };
 
@@ -64,16 +63,50 @@ pub struct RelayPeerMap {
     is_secure_mode_enabled: bool,
 }
 
+fn authorized_route_pubkey(
+    context: &dyn PeerContext,
+    peer_id: PeerId,
+    identity: Option<RoutePeerIdentity>,
+) -> Result<[u8; 32], Error> {
+    let info =
+        identity.ok_or_else(|| Error::RouteError(Some("route peer info not found".into())))?;
+    let pubkey = info
+        .noise_static_pubkey
+        .filter(|_| info.peer_id == peer_id)
+        .ok_or_else(|| Error::RouteError(Some("invalid relay peer or static pubkey".into())))?;
+    if info.is_credential_peer && !context.is_credential_trusted(&pubkey, &context.network_name()) {
+        return Err(Error::SecretKeyError(
+            "relay credential no longer trusted".into(),
+        ));
+    }
+    Ok(pubkey)
+}
+
+pub(crate) struct RelayPeerAuthorization<'a> {
+    context: &'a dyn PeerContext,
+    pubkey: [u8; 32],
+}
+
+impl RelayPeerAuthorization<'_> {
+    fn check(&self, peer_id: PeerId, identity: Option<RoutePeerIdentity>) -> Result<(), Error> {
+        if authorized_route_pubkey(self.context, peer_id, identity)? != self.pubkey {
+            return Err(Error::SecretKeyError("relay route key changed".into()));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait RelayRouteTransport: Send + Sync {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
 
     async fn send_msg_to_next_hop(
         &self,
         msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        authorization: Option<&RelayPeerAuthorization<'_>>,
     ) -> Result<(), Error>;
 }
 
@@ -84,8 +117,8 @@ pub struct PeerMapRelayRouteTransport {
 
 #[async_trait::async_trait]
 impl RelayRouteTransport for PeerMapRelayRouteTransport {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-        self.peer_map.get_route_peer_info(peer_id).await
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+        self.peer_map.get_route_peer_identity(peer_id).await
     }
 
     async fn send_msg_to_next_hop(
@@ -93,12 +126,17 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
         msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        authorization: Option<&RelayPeerAuthorization<'_>>,
     ) -> Result<(), Error> {
         let Some(next_hop) = self.peer_map.get_gateway_peer_id(dst_peer_id, policy).await else {
             return Err(Error::RouteError(Some(format!(
                 "next hop not found in route for peer {dst_peer_id:?}"
             ))));
         };
+        if let Some(authorization) = authorization {
+            let identity = self.get_route_peer_identity(dst_peer_id).await;
+            authorization.check(dst_peer_id, identity)?;
+        }
         if self.peer_map.has_peer(next_hop) {
             self.peer_map.send_msg_directly(msg, next_hop).await
         } else if let Some(foreign_network_client) = &self.foreign_network_client {
@@ -173,18 +211,22 @@ impl RelayPeerMap {
         Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
     }
 
-    async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<Vec<u8>, Error> {
-        let info = self
-            .route_transport
-            .get_route_peer_info(peer_id)
-            .await
-            .ok_or_else(|| Error::RouteError(Some("route peer info not found".to_string())))?;
-        if info.noise_static_pubkey.is_empty() {
-            return Err(Error::RouteError(Some(
-                "remote static pubkey not found".to_string(),
-            )));
+    async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<[u8; 32], Error> {
+        let identity = self.route_transport.get_route_peer_identity(peer_id).await;
+        authorized_route_pubkey(self.context.as_ref(), peer_id, identity)
+    }
+
+    async fn cached_session(&self, peer_id: PeerId) -> Result<Option<Arc<PeerSession>>, Error> {
+        let key = SessionKey::new(self.context.network_name(), peer_id);
+        let Some(session) = self.peer_session_store.get(&key) else {
+            return Ok(None);
+        };
+        let remote = self.get_remote_static_pubkey(peer_id).await?;
+        session.check_binding(&remote)?;
+        if !session.is_valid() {
+            return Err(Error::SecretKeyError("retired relay session".into()));
         }
-        Ok(info.noise_static_pubkey)
+        Ok(Some(session))
     }
 
     fn get_handshake_lock(&self, peer_id: PeerId) -> Arc<Mutex<()>> {
@@ -200,6 +242,7 @@ impl RelayPeerMap {
         packet_type: PacketType,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        authorization: Option<&RelayPeerAuthorization<'_>>,
     ) -> Result<(), Error> {
         let mut pkt = ZCPacket::new_with_payload(&payload);
         pkt.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, packet_type as u8);
@@ -207,7 +250,9 @@ impl RelayPeerMap {
             .unwrap()
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
         let pkt_len = pkt.buf_len() as u64;
-        self.send_via_next_hop(pkt, dst_peer_id, policy).await?;
+        self.route_transport
+            .send_msg_to_next_hop(pkt, dst_peer_id, policy, authorization)
+            .await?;
         self.context
             .record_control_tx(&self.metric_network_name, pkt_len);
         Ok(())
@@ -220,7 +265,7 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
         self.route_transport
-            .send_msg_to_next_hop(msg, dst_peer_id, policy)
+            .send_msg_to_next_hop(msg, dst_peer_id, policy, None)
             .await
     }
 
@@ -244,13 +289,13 @@ impl RelayPeerMap {
         self.states.entry(dst_peer_id).or_default().last_active_at = now;
 
         if self.is_secure_mode_enabled() {
-            match self.ensure_session(dst_peer_id, policy.clone()).await {
-                Ok(session) => {
+            match self.ensure_session(dst_peer_id, policy.clone()).await? {
+                Some(session) => {
                     // Allocate sequence numbers only when each fragment reaches
                     // the connection writer, including after pending flush.
                     msg.for_each_packet_mut(|packet| packet.peer_session = Some(session.clone()));
                 }
-                Err(_) => {
+                None => {
                     // Handshake in progress, buffer the packet instead of dropping it
                     self.buffer_pending_packet(dst_peer_id, msg, policy);
                     return Ok(());
@@ -273,6 +318,9 @@ impl RelayPeerMap {
     }
 
     async fn flush_pending_packets(&self, dst_peer_id: PeerId, session: Arc<PeerSession>) {
+        if !session.is_valid() {
+            return;
+        }
         let packets = self.pending_packets.remove(&dst_peer_id).map(|(_, v)| v);
         let Some(packets) = packets else { return };
         if packets.is_empty() {
@@ -286,6 +334,9 @@ impl RelayPeerMap {
         );
 
         for (mut pkt, policy) in packets {
+            if !session.is_valid() {
+                break;
+            }
             pkt.peer_session = Some(session.clone());
             let _ = self.send_via_next_hop(pkt, dst_peer_id, policy).await;
         }
@@ -304,11 +355,9 @@ impl RelayPeerMap {
         self: &Arc<Self>,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
-    ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
-        if let Some(session) = self.peer_session_store.get(&key) {
-            return Ok(session);
+    ) -> Result<Option<Arc<PeerSession>>, Error> {
+        if let Some(session) = self.cached_session(dst_peer_id).await? {
+            return Ok(Some(session));
         }
 
         let lock = self.get_handshake_lock(dst_peer_id);
@@ -320,9 +369,7 @@ impl RelayPeerMap {
                     .await
             });
         };
-        Err(Error::RouteError(Some(
-            "relay handshake in progress".to_string(),
-        )))
+        Ok(None)
     }
 
     #[tracing::instrument(skip(self, _lock_guard), level = "debug", ret)]
@@ -332,9 +379,7 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
         _lock_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<(), Error> {
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
-        if let Some(session) = self.peer_session_store.get(&key) {
+        if let Some(session) = self.cached_session(dst_peer_id).await? {
             self.flush_pending_packets(dst_peer_id, session).await;
             return Ok(());
         }
@@ -385,6 +430,7 @@ impl RelayPeerMap {
     ) -> Result<Arc<PeerSession>, Error> {
         let network = self.context.network_identity();
         let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
+        let attempt = self.peer_session_store.begin()?;
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
         let remote_static = self.get_remote_static_pubkey(dst_peer_id).await?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
@@ -402,13 +448,11 @@ impl RelayPeerMap {
             .build_initiator()
             .map_err(|e| Error::RouteError(Some(format!("build initiator failed: {e:?}"))))?;
 
-        let a_session_generation = self
-            .peer_session_store
-            .get(&session_key)
-            .map(|s| s.session_generation());
+        let a_session_generation = self.peer_session_store.generation(&session_key);
         let a_conn_id = uuid::Uuid::new_v4();
         let msg1_pb = RelayNoiseMsg1Pb {
             version: RELAY_NOISE_VERSION,
+            protected_session: true,
             a_session_generation,
             a_conn_id: Some(a_conn_id.into()),
             client_encryption_algorithm: self.context.flags().encryption_algorithm,
@@ -427,6 +471,7 @@ impl RelayPeerMap {
                 PacketType::RelayHandshake,
                 dst_peer_id,
                 policy,
+                None,
             )
             .await;
 
@@ -455,7 +500,7 @@ impl RelayPeerMap {
             &mut hs,
             msg2_pkt,
         )?;
-        if msg2_pb.a_conn_id_echo != Some(a_conn_id.into()) {
+        if msg2_pb.a_conn_id_echo != Some(a_conn_id.into()) || msg2_pb.b_conn_id.is_none() {
             return Err(Error::RouteError(Some(
                 "relay msg2 conn_id_echo mismatch".to_string(),
             )));
@@ -468,38 +513,35 @@ impl RelayPeerMap {
             PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
             PeerConnSessionActionPb::Create => PeerSessionAction::Create,
         };
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
         let root_key_bytes = msg2_pb
             .root_key_32
             .as_deref()
-            .filter(|v| v.len() == 32)
-            .map(|v| {
-                let mut key_bytes = [0u8; 32];
-                key_bytes.copy_from_slice(v);
-                key_bytes
-            });
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        if self.get_remote_static_pubkey(dst_peer_id).await? != remote_static {
+            return Err(Error::SecretKeyError("relay route key changed".into()));
+        }
         let algo = self.context.flags().encryption_algorithm;
-        let session = self
+        let pending = self
             .peer_session_store
-            .apply_initiator_action(
-                &session_key,
+            .prepare_initiator(
+                attempt,
+                session_key,
                 session_action,
                 msg2_pb.b_session_generation,
                 root_key_bytes,
                 msg2_pb.initial_epoch,
                 algo,
                 msg2_pb.server_encryption_algorithm.clone(),
-                remote_static_key,
+                remote_static,
+                msg2_pb.protected_session,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
-        Ok(session)
+        Ok(self
+            .peer_session_store
+            .commit(pending, remote_static, || Ok(None))?)
     }
 
     fn register_handshake_success(&self, dst_peer_id: PeerId) {
@@ -558,18 +600,7 @@ impl RelayPeerMap {
         }
     }
 
-    async fn handle_relay_msg1(&self, msg1: ZCPacket, remote_peer_id: PeerId) -> Result<(), Error> {
-        let header = msg1
-            .peer_manager_header()
-            .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
-        let ack_policy = if header.is_latency_first() || header.forward_counter > 0 {
-            // Older peers do not mark latency-first handshakes. A forwarded
-            // request must still avoid the stale direct-peer shortcut.
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
-
+    fn resolve_handshake_race(&self, remote_peer_id: PeerId) -> Result<(), Error> {
         // Check for bidirectional handshake race condition.
         // If we are also waiting for a RelayHandshakeAck from this peer,
         // use deterministic rule: the peer with smaller peer_id becomes initiator.
@@ -598,6 +629,19 @@ impl RelayPeerMap {
                 )));
             }
         }
+        Ok(())
+    }
+
+    async fn handle_relay_msg1(&self, msg1: ZCPacket, remote_peer_id: PeerId) -> Result<(), Error> {
+        let snapshot = self.peer_session_store.snapshot();
+        let header = msg1
+            .peer_manager_header()
+            .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
+        let ack_policy = if header.is_latency_first() || header.forward_counter > 0 {
+            NextHopPolicy::LeastCost
+        } else {
+            NextHopPolicy::LeastHop
+        };
 
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
@@ -617,51 +661,47 @@ impl RelayPeerMap {
             &mut hs,
             msg1,
         )?;
-        let remote_static = hs
+        let remote_static_key = hs
             .get_remote_static()
-            .map(|x: &[u8]| x.to_vec())
-            .unwrap_or_default();
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
-
+            .and_then(|key| key.try_into().ok())
+            .ok_or_else(|| {
+                Error::RouteError(Some("invalid relay initiator static pubkey".into()))
+            })?;
         // Verify initiator's static public key matches the expected key from route info
         let expected_pubkey = self.get_remote_static_pubkey(remote_peer_id).await?;
-        if remote_static != expected_pubkey {
+        if remote_static_key != expected_pubkey {
             return Err(Error::RouteError(Some(format!(
-                "responder: initiator static pubkey mismatch for peer {}, expected {} bytes, got {} bytes",
-                remote_peer_id,
-                expected_pubkey.len(),
-                remote_static.len()
+                "responder: initiator static pubkey mismatch for peer {remote_peer_id}"
             ))));
         }
 
+        let attempt = self.peer_session_store.begin_inbound_ik(snapshot)?;
         let server_network_name = self.context.network_name();
         let algo = self.context.flags().encryption_algorithm;
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
-        let upsert = self
+        let mut pending = self
             .peer_session_store
-            .upsert_responder_session(
-                &key,
+            .prepare_responder(
+                attempt,
+                key,
                 msg1_pb.a_session_generation,
                 algo.clone(),
                 msg1_pb.client_encryption_algorithm.clone(),
-                remote_static_key,
+                Some(remote_static_key),
+                false,
+                msg1_pb.protected_session,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
         let msg2_pb = RelayNoiseMsg2Pb {
-            action: match upsert.action {
+            protected_session: msg1_pb.protected_session,
+            action: match pending.action {
                 PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
                 PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
                 PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
             },
-            b_session_generation: upsert.session_generation,
-            root_key_32: upsert.root_key.map(|k| k.to_vec()),
-            initial_epoch: upsert.initial_epoch,
+            b_session_generation: pending.generation(),
+            root_key_32: pending.root_key().map(|k| k.to_vec()),
+            initial_epoch: pending.initial_epoch,
             b_conn_id: Some(uuid::Uuid::new_v4().into()),
             a_conn_id_echo: msg1_pb.a_conn_id,
             server_encryption_algorithm: algo,
@@ -672,19 +712,38 @@ impl RelayPeerMap {
             .write_message(&payload, &mut out)
             .map_err(|e| Error::RouteError(Some(format!("noise write msg2 failed: {e:?}"))))?;
 
-        self.register_handshake_success(remote_peer_id);
-
+        self.peer_session_store.reserve(&mut pending)?;
+        self.resolve_handshake_race(remote_peer_id)?;
+        let authorization = RelayPeerAuthorization {
+            context: self.context.as_ref(),
+            pubkey: remote_static_key,
+        };
         self.send_handshake_packet(
             out[..out_len].to_vec(),
             PacketType::RelayHandshakeAck,
             remote_peer_id,
             ack_policy,
+            msg2_pb.root_key_32.is_some().then_some(&authorization),
         )
         .await?;
 
-        // Flush any packets buffered while waiting for the handshake to complete
-        self.flush_pending_packets(remote_peer_id, upsert.session)
+        let identity = self
+            .route_transport
+            .get_route_peer_identity(remote_peer_id)
             .await;
+        let session = self
+            .peer_session_store
+            .commit(pending, remote_static_key, || {
+                authorization.check(remote_peer_id, identity)?;
+                Ok(None)
+            })?;
+
+        // Flush any packets buffered while waiting for the handshake to complete
+        if !session.is_valid() {
+            return Err(Error::SecretKeyError("retired relay response".into()));
+        }
+        self.register_handshake_success(remote_peer_id);
+        self.flush_pending_packets(remote_peer_id, session).await;
 
         Ok(())
     }
@@ -702,14 +761,11 @@ impl RelayPeerMap {
         } else {
             NextHopPolicy::LeastHop
         };
-        let network = self.context.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), from_peer_id);
-        let Some(session) = self.peer_session_store.get(&key) else {
+        let Some(session) = self.ensure_session(from_peer_id, handshake_policy).await? else {
             tracing::debug!(
                 "relay session not found for peer {}, try handshake",
                 from_peer_id
             );
-            self.ensure_session(from_peer_id, handshake_policy).await?;
             return Ok(false);
         };
         let now = Instant::now();
@@ -781,6 +837,7 @@ mod tests {
         network_identity: NetworkIdentity,
         secure_mode: SecureModeConfig,
         flags: Flags,
+        trusted_credential: Arc<StdMutex<Option<Vec<u8>>>>,
     }
 
     impl PeerContext for RelayTestContext {
@@ -795,22 +852,45 @@ mod tests {
         fn flags(&self) -> Flags {
             self.flags.clone()
         }
+
+        fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            crate::peers::context::secret_proof_from_secret(
+                self.network_identity.network_secret.as_ref()?,
+                challenge,
+            )
+        }
+
+        fn is_credential_trusted(&self, key: &[u8], network: &str) -> bool {
+            network == self.network_identity.network_name
+                && self.trusted_credential.lock().unwrap().as_deref() == Some(key)
+        }
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TestSendStage {
+        Data,
+        BeforeAck,
+        AfterAck,
+    }
+
+    type TestSendGate = (TestSendStage, oneshot::Sender<()>, oneshot::Receiver<()>);
 
     struct TestRelayTransport {
         remote: StdMutex<Option<Weak<RelayPeerMap>>>,
         remote_pubkey: Vec<u8>,
+        remote_is_credential: bool,
         ack_policies: StdMutex<Vec<NextHopPolicy>>,
         packets: StdMutex<Vec<ZCPacket>>,
         batch_lengths: StdMutex<Vec<usize>>,
-        packet_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        packet_gate: StdMutex<Option<TestSendGate>>,
     }
 
     impl TestRelayTransport {
-        fn new(remote_pubkey: Vec<u8>) -> Self {
+        fn new(remote_pubkey: Vec<u8>, remote_is_credential: bool) -> Self {
             Self {
                 remote: StdMutex::new(None),
                 remote_pubkey,
+                remote_is_credential,
                 ack_policies: StdMutex::new(Vec::new()),
                 packets: StdMutex::new(Vec::new()),
                 batch_lengths: StdMutex::new(Vec::new()),
@@ -822,39 +902,51 @@ mod tests {
             *self.remote.lock().unwrap() = Some(Arc::downgrade(remote));
         }
 
-        fn pause_next_packet(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        fn pause_next_packet(
+            &self,
+            stage: TestSendStage,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
             let (entered_tx, entered_rx) = oneshot::channel();
             let (resume_tx, resume_rx) = oneshot::channel();
-            *self.packet_gate.lock().unwrap() = Some((entered_tx, resume_rx));
+            *self.packet_gate.lock().unwrap() = Some((stage, entered_tx, resume_rx));
             (entered_rx, resume_tx)
+        }
+
+        async fn wait_at(&self, stage: TestSendStage) {
+            let gate = self
+                .packet_gate
+                .lock()
+                .unwrap()
+                .take_if(|(target, _, _)| *target == stage);
+            if let Some((_, entered, resume)) = gate {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
         }
     }
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for TestRelayTransport {
-        async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-            Some(RoutePeerInfo {
+        async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+            Some(RoutePeerIdentity {
                 peer_id,
-                noise_static_pubkey: self.remote_pubkey.clone(),
-                ..Default::default()
+                noise_static_pubkey: self.remote_pubkey.as_slice().try_into().ok(),
+                is_credential_peer: self.remote_is_credential,
             })
         }
 
         async fn send_msg_to_next_hop(
             &self,
             msg: ZCPacket,
-            _dst_peer_id: PeerId,
+            dst_peer_id: PeerId,
             policy: NextHopPolicy,
+            authorization: Option<&RelayPeerAuthorization<'_>>,
         ) -> Result<(), Error> {
             let packet_type = msg.peer_manager_header().unwrap().packet_type;
             if packet_type != PacketType::RelayHandshake as u8
                 && packet_type != PacketType::RelayHandshakeAck as u8
             {
-                let gate = self.packet_gate.lock().unwrap().take();
-                if let Some((entered, resume)) = gate {
-                    entered.send(()).unwrap();
-                    resume.await.unwrap();
-                }
+                self.wait_at(TestSendStage::Data).await;
                 self.batch_lengths.lock().unwrap().push(msg.batch_len());
                 let filter = PeerSessionTunnelFilter::new_with_peer(0, false);
                 for packet in msg.into_batch() {
@@ -865,6 +957,11 @@ mod tests {
                 return Ok(());
             }
             if packet_type == PacketType::RelayHandshakeAck as u8 {
+                self.wait_at(TestSendStage::BeforeAck).await;
+                if let Some(authorization) = authorization {
+                    let identity = self.get_route_peer_identity(dst_peer_id).await;
+                    authorization.check(dst_peer_id, identity)?;
+                }
                 self.ack_policies.lock().unwrap().push(policy.clone());
                 if matches!(policy, NextHopPolicy::LeastHop) {
                     return Ok(());
@@ -878,14 +975,19 @@ mod tests {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .ok_or_else(|| Error::RouteError(Some("test relay is unavailable".to_owned())))?;
-            remote.handle_handshake_packet(msg).await
+            remote.handle_handshake_packet(msg).await?;
+            if packet_type == PacketType::RelayHandshakeAck as u8 {
+                self.wait_at(TestSendStage::AfterAck).await;
+            }
+            Ok(())
         }
     }
 
-    fn relay_test_context(seed: u8) -> (ArcPeerContext, Vec<u8>) {
+    fn relay_test_context(seed: u8) -> (RelayTestContext, Vec<u8>) {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
         let context = RelayTestContext {
+            trusted_credential: Arc::default(),
             network_identity: NetworkIdentity {
                 network_name: "test".to_owned(),
                 network_secret: Some("secret".to_owned()),
@@ -901,28 +1003,41 @@ mod tests {
                 ..Default::default()
             },
         };
-        (Arc::new(context), public.as_bytes().to_vec())
+        (context, public.as_bytes().to_vec())
     }
 
-    fn relay_test_pair() -> (
+    type RelayTestPair = (
         Arc<RelayPeerMap>,
         Arc<RelayPeerMap>,
         Arc<TestRelayTransport>,
         Arc<TestRelayTransport>,
-    ) {
-        let (context_a, pubkey_a) = relay_test_context(1);
-        let (context_b, pubkey_b) = relay_test_context(2);
-        let transport_a = Arc::new(TestRelayTransport::new(pubkey_b));
-        let transport_b = Arc::new(TestRelayTransport::new(pubkey_a));
+    );
+
+    fn relay_test_pair() -> RelayTestPair {
+        relay_pair_with_contexts(relay_test_context(1), relay_test_context(2))
+    }
+
+    fn relay_pair_with_contexts(
+        (context_a, pubkey_a): (RelayTestContext, Vec<u8>),
+        (context_b, pubkey_b): (RelayTestContext, Vec<u8>),
+    ) -> RelayTestPair {
+        let transport_a = Arc::new(TestRelayTransport::new(
+            pubkey_b,
+            context_b.network_identity.network_secret.is_none(),
+        ));
+        let transport_b = Arc::new(TestRelayTransport::new(
+            pubkey_a,
+            context_a.network_identity.network_secret.is_none(),
+        ));
         let relay_a = RelayPeerMap::new(
             transport_a.clone(),
-            context_a,
+            Arc::new(context_a),
             1,
             Arc::new(PeerSessionStore::new()),
         );
         let relay_b = RelayPeerMap::new(
             transport_b.clone(),
-            context_b,
+            Arc::new(context_b),
             2,
             Arc::new(PeerSessionStore::new()),
         );
@@ -938,7 +1053,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for ForwardedPacketTransport {
-        async fn get_route_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+        async fn get_route_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
             None
         }
 
@@ -947,6 +1062,7 @@ mod tests {
             msg: ZCPacket,
             dst_peer_id: PeerId,
             policy: NextHopPolicy,
+            _authorization: Option<&RelayPeerAuthorization<'_>>,
         ) -> Result<(), Error> {
             self.packets
                 .lock()
@@ -957,12 +1073,297 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_direct_and_relay_share_datagram_state() {
+        use crate::peers::conn::peer_conn::PeerConn;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let mut credential = relay_test_context(1);
+        credential.0.network_identity = NetworkIdentity::new_credential("test".into());
+        let admin = relay_test_context(2);
+        *admin.0.trusted_credential.lock().unwrap() = Some(credential.1.clone());
+        let (client, server, _, _) = relay_pair_with_contexts(credential, admin);
+        let (left, right) = create_ring_tunnel_pair();
+        let mut direct = PeerConn::new(
+            1,
+            client.context.clone(),
+            left,
+            client.peer_session_store.clone(),
+        );
+        let mut incoming = PeerConn::new(
+            2,
+            server.context.clone(),
+            right,
+            server.peer_session_store.clone(),
+        );
+        let (sent, received) = tokio::join!(
+            direct.do_handshake_as_client(),
+            incoming.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        direct.commit_session(&client.context).unwrap();
+        incoming.commit_session(&server.context).unwrap();
+        let key = SessionKey::new("test".into(), 2);
+        let store = &client.peer_session_store;
+        assert!(store.get(&key).is_none());
+        assert!(store.generation(&key).is_none());
+        assert!(store.reject_downgrade(&key).is_ok());
+
+        let active = direct.session_for_test();
+        let responder = incoming.session_for_test();
+        let mut received = ZCPacket::new_with_payload(b"direct reply");
+        received.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        responder.encrypt_payload(2, 1, &mut received).unwrap();
+        let mut replay = received.clone();
+        active.decrypt_payload(2, 1, &mut received).unwrap();
+        assert_eq!(received.payload(), b"direct reply");
+
+        let mut sent = ZCPacket::new_with_payload(b"direct request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        active.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+
+        let relay = client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(active.root_key() == relay.root_key());
+        assert!(Arc::ptr_eq(&active, &relay));
+        assert!(Arc::ptr_eq(&active, &store.get(&key).unwrap()));
+        assert!(store.reject_downgrade(&key).is_err());
+        assert_eq!(
+            relay
+                .decrypt_payload(2, 1, &mut replay)
+                .unwrap_err()
+                .to_string(),
+            "replay rejected"
+        );
+
+        let mut sent = ZCPacket::new_with_payload(b"relay request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relay.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+        assert_eq!(sent.payload(), b"relay request");
+    }
+
+    #[tokio::test]
+    async fn failed_relay_ack_discards_the_candidate_and_allows_retry() {
+        let (client, server, _, transport) = relay_test_pair();
+        let key = SessionKey::new("test".into(), 1);
+        let store = &server.peer_session_store;
+        let public = client.get_local_keypair().unwrap().1.try_into().unwrap();
+        let pending = store
+            .prepare_responder(
+                store.begin().unwrap(),
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                Some(public),
+                false,
+                false,
+            )
+            .unwrap();
+        let previous = store.commit(pending, public, || Ok(None)).unwrap();
+        *transport.remote.lock().unwrap() = None;
+        assert!(
+            client
+                .handshake_session_once(2, NextHopPolicy::LeastCost)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.ack_policies.lock().unwrap().len(), 1);
+        assert!(store.reject_downgrade(&key).is_ok());
+        assert!(Arc::ptr_eq(
+            &previous,
+            &server.cached_session(1).await.unwrap().unwrap()
+        ));
+        transport.set_remote(&client);
+        let session = client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(session.root_key() == server.peer_session_store.get(&key).unwrap().root_key());
+        assert!(store.reject_downgrade(&key).is_err());
+        assert!(!previous.is_valid());
+    }
+
+    #[tokio::test]
+    async fn relay_responder_rechecks_revoked_credentials_before_ack_and_publish() {
+        for (stage, previous_protected) in [
+            (TestSendStage::BeforeAck, true),
+            (TestSendStage::AfterAck, true),
+            (TestSendStage::BeforeAck, false),
+            (TestSendStage::AfterAck, false),
+        ] {
+            let mut credential = relay_test_context(1);
+            credential.0.network_identity = NetworkIdentity::new_credential("test".into());
+            let public: [u8; 32] = credential.1.as_slice().try_into().unwrap();
+            let admin = relay_test_context(2);
+            let trust = admin.0.trusted_credential.clone();
+            *trust.lock().unwrap() = Some(public.to_vec());
+            let (client, server, _, transport) = relay_pair_with_contexts(credential, admin);
+            let store = &server.peer_session_store;
+            let key = SessionKey::new("test".into(), 1);
+
+            if previous_protected {
+                client
+                    .handshake_session_once(2, NextHopPolicy::LeastCost)
+                    .await
+                    .unwrap();
+                client
+                    .peer_session_store
+                    .evict_unused_sessions_idle(Duration::ZERO);
+                let client_key = SessionKey::new("test".into(), 2);
+                assert!(client.peer_session_store.generation(&client_key).is_none());
+            } else {
+                let legacy = store
+                    .prepare_responder(
+                        store.begin().unwrap(),
+                        key.clone(),
+                        None,
+                        "aes-gcm".into(),
+                        "aes-gcm".into(),
+                        Some(public),
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                store.commit(legacy, public, || Ok(None)).unwrap();
+            }
+            let previous = store.get(&key).unwrap();
+            let mut packet = ZCPacket::new_with_payload(b"waiting for admission");
+            packet.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+            server.buffer_pending_packet(1, packet, NextHopPolicy::LeastCost);
+
+            let already_sent = transport.ack_policies.lock().unwrap().len();
+            let (entered, resume) = transport.pause_next_packet(stage);
+            let handshake = tokio::spawn(async move {
+                client
+                    .handshake_session_once(2, NextHopPolicy::LeastCost)
+                    .await
+            });
+            timeout(Duration::from_secs(1), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            *trust.lock().unwrap() = None;
+            resume.send(()).unwrap();
+
+            let error = handshake.await.unwrap().unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "secret key error: relay credential no longer trusted"
+            );
+            assert_eq!(
+                transport.ack_policies.lock().unwrap().len(),
+                already_sent + usize::from(stage == TestSendStage::AfterAck),
+                "unexpected ACK count (previous_protected={previous_protected})"
+            );
+            assert!(previous.is_valid());
+            assert!(Arc::ptr_eq(&previous, &store.get(&key).unwrap()));
+            assert_eq!(store.reject_downgrade(&key).is_err(), previous_protected);
+            assert!(server.pending_packets.contains_key(&1));
+            assert!(transport.packets.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_xx_ik_and_attached_have_independent_capacity() {
+        use crate::peers::{PeerConnectionOrigin, conn::peer_conn::PeerConn, tests::admin_context};
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+        use std::net::Ipv4Addr;
+
+        let (client, server, _, _) = relay_test_pair();
+        let store = client.peer_session_store.clone();
+        let mut public_xx = Vec::new();
+        for source in 1u32..=512 {
+            let source = Some(Ipv4Addr::from(source).into());
+            let Ok(attempt) = store.begin_inbound_xx(store.snapshot(), source) else {
+                break;
+            };
+            public_xx.push(attempt);
+        }
+        assert!(!public_xx.is_empty());
+        assert!(store.begin_inbound_xx(store.snapshot(), None).is_err());
+
+        let (left, right) = create_ring_tunnel_pair();
+        let mut outgoing = PeerConn::new(1, admin_context(1), left, store.clone());
+        let mut incoming = PeerConn::new(
+            3,
+            admin_context(3),
+            right,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (sent, received) = tokio::join!(
+            outgoing.do_handshake_as_client(),
+            incoming.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        outgoing.commit_session(&admin_context(1)).unwrap();
+        incoming.commit_session(&admin_context(3)).unwrap();
+        client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+
+        let mut outbound = Vec::new();
+        while let Ok(attempt) = store.begin() {
+            outbound.push(attempt);
+        }
+        assert!(!outbound.is_empty());
+        server
+            .handshake_session_once(1, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+
+        let (left, right) = create_ring_tunnel_pair();
+        let mut local = PeerConn::new(4, admin_context(4), left, Arc::new(PeerSessionStore::new()));
+        let mut attached = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            admin_context(1),
+            right,
+            None,
+            store.clone(),
+            PeerConnectionOrigin::Attached,
+        );
+        let (sent, received) = tokio::join!(
+            local.do_handshake_as_client(),
+            attached.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        local.commit_session(&admin_context(4)).unwrap();
+        attached.commit_session(&admin_context(1)).unwrap();
+
+        let mut inbound_ik = Vec::new();
+        while let Ok(attempt) = store.begin_inbound_ik(store.snapshot()) {
+            inbound_ik.push(attempt);
+        }
+        assert!(!inbound_ik.is_empty());
+        assert!(
+            server
+                .handshake_session_once(1, NextHopPolicy::LeastCost)
+                .await
+                .is_err()
+        );
+        drop(outbound);
+        client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        drop(public_xx);
+        assert!(store.begin_inbound_xx(store.snapshot(), None).is_ok());
+    }
+
+    #[tokio::test]
     async fn secure_relay_forwards_remote_packets_without_changing_payload() {
         let (context, _) = relay_test_context(2);
         let transport = Arc::new(ForwardedPacketTransport::default());
         let relay = RelayPeerMap::new(
             transport.clone(),
-            context,
+            Arc::new(context),
             2,
             Arc::new(PeerSessionStore::new()),
         );
@@ -1000,6 +1401,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_ik_does_not_mark_upgrade_and_direct_upgrade_retires_its_cache() {
+        use crate::peers::{conn::peer_conn::PeerConn, test_support::NoopPeerContext};
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let (relay_a, relay_b, _, transport_b) = relay_test_pair();
+        let key = SessionKey::new("test".into(), 1);
+        let (private, _) = relay_a.get_local_keypair().unwrap();
+        let (_, public) = relay_b.get_local_keypair().unwrap();
+        let legacy_request = || {
+            let mut initiator =
+                snow::Builder::new("Noise_IK_25519_ChaChaPoly_SHA256".parse().unwrap())
+                    .prologue(RELAY_NOISE_PROLOGUE)
+                    .unwrap()
+                    .local_private_key(&private)
+                    .unwrap()
+                    .remote_public_key(&public)
+                    .unwrap()
+                    .build_initiator()
+                    .unwrap();
+            let request = RelayNoiseMsg1Pb {
+                version: RELAY_NOISE_VERSION,
+                a_conn_id: Some(uuid::Uuid::new_v4().into()),
+                client_encryption_algorithm: "aes-gcm".into(),
+                ..Default::default()
+            };
+            let mut bytes = [0; 4096];
+            let len = initiator
+                .write_message(&request.encode_to_vec(), &mut bytes)
+                .unwrap();
+            let mut packet = ZCPacket::new_with_payload(&bytes[..len]);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::RelayHandshake as u8);
+            packet
+        };
+        relay_b
+            .handle_handshake_packet(legacy_request())
+            .await
+            .unwrap();
+        let store = &relay_b.peer_session_store;
+        assert!(store.reject_downgrade(&key).is_ok());
+        let cached = relay_b.cached_session(1).await.unwrap().unwrap();
+        let old_direct = || {
+            store.prepare_responder(
+                store.begin()?,
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                None,
+                false,
+                false,
+            )
+        };
+        let old = old_direct().unwrap();
+        assert_eq!(old.action, PeerSessionAction::Sync);
+        assert!(old.root_key() == Some(cached.root_key()));
+
+        let context = |relay: &RelayPeerMap| -> ArcPeerContext {
+            Arc::new(
+                NoopPeerContext::new(relay.context.network_identity())
+                    .with_secure_mode(relay.context.secure_mode().unwrap()),
+            )
+        };
+        let client_ctx = context(&relay_a);
+        let server_ctx = context(&relay_b);
+        let (local, remote) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(
+            1,
+            client_ctx.clone(),
+            local,
+            relay_a.peer_session_store.clone(),
+        );
+        let mut server = PeerConn::new(2, server_ctx.clone(), remote, store.clone());
+        let (sent, received) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        assert!(cached.is_valid());
+        assert!(store.reject_downgrade(&key).is_ok());
+        client.commit_session(&client_ctx).unwrap();
+        server.commit_session(&server_ctx).unwrap();
+        assert!(!cached.is_valid());
+        assert!(old_direct().is_err());
+        assert!(store.before_send(&old, |_| Ok(())).is_err());
+        assert!(
+            relay_b
+                .handle_handshake_packet(legacy_request())
+                .await
+                .is_err()
+        );
+        assert_eq!(transport_b.ack_policies.lock().unwrap().len(), 1);
+        let upgraded = relay_b.cached_session(1).await.unwrap().unwrap();
+        assert!(cached.root_key() != upgraded.root_key());
+        assert!(
+            upgraded.root_key() == relay_a.cached_session(2).await.unwrap().unwrap().root_key()
+        );
+        let wrong_route = RelayPeerMap::new(
+            Arc::new(TestRelayTransport::new(vec![42; 32], false)),
+            server_ctx,
+            2,
+            store.clone(),
+        );
+        assert!(wrong_route.cached_session(1).await.is_err());
+    }
+
+    #[tokio::test]
     async fn latency_first_handshake_returns_ack_over_least_cost_route() {
         let (relay_a, relay_b, _, transport_b) = relay_test_pair();
 
@@ -1013,6 +1521,25 @@ mod tests {
 
         assert!(relay_a.has_session_without_touch(2));
         assert!(relay_b.has_session_without_touch(1));
+        for (relay, peer_id) in [(&relay_a, 2), (&relay_b, 1)] {
+            let key = SessionKey::new("test".into(), peer_id);
+            let store = &relay.peer_session_store;
+            assert!(store.reject_downgrade(&key).is_err());
+            assert!(
+                store
+                    .prepare_responder(
+                        store.begin().unwrap(),
+                        key,
+                        None,
+                        "aes-gcm".into(),
+                        "aes-gcm".into(),
+                        None,
+                        false,
+                        false
+                    )
+                    .is_err()
+            );
+        }
         assert!(
             transport_b
                 .ack_policies
@@ -1132,7 +1659,7 @@ mod tests {
             );
             // Pause before queue admission: the whole batch must still have
             // no sequence numbers when another sender reaches the writer.
-            let (entered, resume) = transport_a.pause_next_packet();
+            let (entered, resume) = transport_a.pause_next_packet(TestSendStage::Data);
             let sender = relay_a.clone();
             let sending =
                 tokio::spawn(
@@ -1154,7 +1681,7 @@ mod tests {
                     .unwrap();
                 session.encrypt_payload(1, 2, &mut overtaking).unwrap();
                 transport_a
-                    .send_msg_to_next_hop(overtaking, 2, NextHopPolicy::LeastCost)
+                    .send_msg_to_next_hop(overtaking, 2, NextHopPolicy::LeastCost, None)
                     .await
                     .unwrap();
             } else {
