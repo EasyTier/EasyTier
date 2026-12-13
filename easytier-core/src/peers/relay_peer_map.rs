@@ -723,7 +723,7 @@ impl RelayPeerMap {
             PacketType::RelayHandshakeAck,
             remote_peer_id,
             ack_policy,
-            (pending.action == PeerSessionAction::Sync).then_some(&authorization),
+            msg2_pb.root_key_32.is_some().then_some(&authorization),
         )
         .await?;
 
@@ -1193,6 +1193,7 @@ mod tests {
         for (stage, previous_protected) in [
             (TestSendStage::BeforeAck, true),
             (TestSendStage::AfterAck, true),
+            (TestSendStage::BeforeAck, false),
             (TestSendStage::AfterAck, false),
         ] {
             let mut credential = relay_test_context(1);
@@ -1256,7 +1257,8 @@ mod tests {
             );
             assert_eq!(
                 transport.ack_policies.lock().unwrap().len(),
-                already_sent + usize::from(stage == TestSendStage::AfterAck)
+                already_sent + usize::from(stage == TestSendStage::AfterAck),
+                "unexpected ACK count (previous_protected={previous_protected})"
             );
             assert!(previous.is_valid());
             assert!(Arc::ptr_eq(&previous, &store.get(&key).unwrap()));
