@@ -999,6 +999,14 @@ impl PeerConn {
         let action = PeerConnSessionActionPb::try_from(msg2_pb.action)
             .map_err(|_| Error::WaitRespError("invalid session action".to_owned()))?;
         let remote_network_name = msg2_pb.b_network_name.clone();
+        let protected = msg2_pb
+            .features
+            .iter()
+            .any(|feature| feature == ROOT_FEATURE);
+        let session_key = SessionKey::new(network.network_name.clone(), remote_peer_id);
+        if !protected {
+            self.peer_session_store.reject_downgrade(&session_key)?;
+        }
         let remote_sent_secret_proof = msg2_pb.secret_proof_32.is_some();
 
         if remote_network_name == network.network_name && msg2_pb.role_hint != 1 {
@@ -1070,7 +1078,7 @@ impl PeerConn {
         };
         let mut pending = self.get_peer_session_store().prepare_initiator(
             attempt,
-            SessionKey::new(network.network_name.clone(), remote_peer_id),
+            session_key,
             session_action,
             msg2_pb.b_session_generation,
             root_key,
@@ -1078,6 +1086,7 @@ impl PeerConn {
             algo,
             msg2_pb.server_encryption_algorithm.clone(),
             remote_static_key,
+            protected,
         )?;
         let msg3 = self.encode_noise_msg(
             msg3_pb,
@@ -1244,6 +1253,7 @@ impl PeerConn {
             msg1_pb.client_encryption_algorithm.clone(),
             declared,
             !name_matches && self.foreign_context.is_none(),
+            declared.is_some(),
         )?;
 
         let b_conn_id = uuid::Uuid::new_v4();
@@ -1462,6 +1472,13 @@ impl PeerConn {
 
     pub(crate) fn commit_session(&mut self, admission: &ArcPeerContext) -> Result<(), Error> {
         let Some(noise) = self.noise_handshake_result.as_mut() else {
+            let network = if self.is_client == Some(true) {
+                self.context.network_name()
+            } else {
+                self.get_network_identity().network_name
+            };
+            self.peer_session_store
+                .reject_downgrade(&SessionKey::new(network, self.get_peer_id()))?;
             return Ok(());
         };
         let pending = noise
@@ -1583,6 +1600,8 @@ impl PeerConn {
             self.is_client = Some(false);
         } else if hdr.packet_type == PacketType::HandShake as u8 {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
+            self.peer_session_store
+                .reject_downgrade(&SessionKey::new(rsp.network_name.clone(), rsp.my_peer_id))?;
             handshake_recved(self, &rsp.network_name)?;
             tracing::info!("handshake request: {:?}", rsp);
             self.record_control_rx(&rsp.network_name, first_pkt.buf_len() as u64);
