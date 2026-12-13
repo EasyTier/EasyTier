@@ -1,12 +1,14 @@
 #[cfg(any(mobile, test))]
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::IpAddr};
 
 #[cfg(mobile)]
 use super::{NativeInstanceManager, NativeInstanceRuntimeHost};
 #[cfg(any(mobile, test))]
 use crate::instance::shared_virtual_nic::{
-    SharedIfConfig, SharedIfConfigClaims, SharedIfConfigConflict, SharedIpv4Route,
+    SharedIfConfig, SharedIfConfigClaims, SharedIfConfigConflict,
 };
+#[cfg(any(mobile, test))]
+use easytier_core::config::dns::{DnsConfig, NameServerAddr};
 #[cfg(mobile)]
 use easytier_core::instance::CoreInstanceState;
 
@@ -15,7 +17,8 @@ pub struct MobileTunConfig {
     pub instance_ids: Vec<uuid::Uuid>,
     pub addresses: Vec<String>,
     pub routes: Vec<String>,
-    pub dns: Option<String>,
+    pub dns: Vec<String>,
+    pub search_domains: Vec<String>,
     pub rejected: Vec<MobileTunMemberError>,
 }
 
@@ -30,28 +33,30 @@ struct MobileTunMember {
     instance_id: uuid::Uuid,
     claims: SharedIfConfigClaims,
     current_claims: Option<SharedIfConfigClaims>,
-    dns: bool,
+    /// The member's DNS config, unless its DNS is disabled.
+    dns: Option<DnsConfig>,
 }
 
 #[cfg(any(mobile, test))]
-fn magic_dns_route() -> SharedIpv4Route {
-    SharedIpv4Route::new(
-        crate::instance::dns_server::MAGIC_DNS_FAKE_IP
-            .parse()
-            .unwrap(),
-        32,
-        Some(1),
-    )
+impl MobileTunMember {
+    /// The addresses the member's DNS config serves on.
+    fn dns_endpoints(&self) -> impl Iterator<Item = NameServerAddr> + '_ {
+        self.dns
+            .iter()
+            .flat_map(|dns| dns.addresses.iter())
+            .flat_map(NameServerAddr::endpoints)
+            .filter(|endpoint| !endpoint.ip().is_unspecified())
+    }
+
+    fn dns_ips(&self) -> BTreeSet<IpAddr> {
+        self.dns_endpoints().map(|endpoint| endpoint.ip()).collect()
+    }
 }
 
+// VPN profiles take domains without the root label.
 #[cfg(any(mobile, test))]
-fn comparable_claims(mut claims: SharedIfConfigClaims) -> SharedIfConfigClaims {
-    claims.mtu = None;
-    let magic_dns = magic_dns_route();
-    claims
-        .ipv4_routes
-        .retain(|route| route.address != magic_dns.address || route.prefix != magic_dns.prefix);
-    claims
+fn domain_name(name: &impl std::fmt::Display) -> String {
+    name.to_string().trim_end_matches('.').to_owned()
 }
 
 #[cfg(any(mobile, test))]
@@ -60,26 +65,41 @@ fn select_members(
     mut rejected: Vec<MobileTunMemberError>,
 ) -> (Vec<MobileTunMember>, Vec<MobileTunMemberError>) {
     // Keep unchanged attached members ahead of new or reconfigured members.
+    // Routes a member adds at runtime do not make it reconfigured.
     members.sort_by_key(|member| {
-        !member.current_claims.as_ref().is_some_and(|current| {
-            comparable_claims(current.clone()) == comparable_claims(member.claims.clone())
-        })
+        !member
+            .current_claims
+            .as_ref()
+            .is_some_and(|current| current.is_superset(&member.claims))
     });
     let mut ifcfg = SharedIfConfig::default();
     let mut accepted = Vec::new();
+    // Members may share DNS addresses, but no member may claim one: the TUN
+    // routes them to the elected DNS server.
+    let mut dns_ips = BTreeSet::new();
     for member in members {
-        let mut claims = member.claims.clone();
-        if member.dns {
-            claims.ipv4_routes.insert(magic_dns_route());
-        }
-        if let Err(error) = ifcfg.ensure_disjoint(member.instance_id, &claims) {
+        let member_dns_ips = member.dns_ips();
+        let conflict = if let Err(error) = ifcfg.ensure_disjoint(member.instance_id, &member.claims)
+        {
+            Some(error.to_string())
+        } else if let Some(ip) = dns_ips.iter().find(|&&ip| member.claims.contains(ip)) {
+            Some(format!("destination overlaps DNS address {ip}"))
+        } else {
+            member_dns_ips.iter().find_map(|&ip| {
+                ifcfg
+                    .owner(ip)
+                    .map(|owner| format!("DNS address {ip} overlaps member {owner}"))
+            })
+        };
+        if let Some(error) = conflict {
             rejected.push(MobileTunMemberError {
                 instance_id: member.instance_id,
-                error: error.to_string(),
+                error,
             });
             continue;
         }
-        ifcfg.apply_member_claims(member.instance_id, claims);
+        ifcfg.apply_member_claims(member.instance_id, member.claims.clone());
+        dns_ips.extend(member_dns_ips);
         accepted.push(member);
     }
     (accepted, rejected)
@@ -96,6 +116,12 @@ fn config_for_members(
     };
     let mut addresses = BTreeSet::new();
     let mut routes = BTreeSet::new();
+    let has_ipv4 = members
+        .iter()
+        .any(|member| !member.claims.ipv4_addresses.is_empty());
+    let has_ipv6 = members
+        .iter()
+        .any(|member| !member.claims.ipv6_addresses.is_empty());
     for member in members {
         config.instance_ids.push(member.instance_id);
         for address in &member.claims.ipv4_addresses {
@@ -116,12 +142,44 @@ fn config_for_members(
                 routes.insert(format!("{:#}", route.network()));
             }
         }
-        if member.dns {
-            config.dns = Some(crate::instance::dns_server::MAGIC_DNS_FAKE_IP.to_owned());
-            routes.insert(format!(
-                "{}/32",
-                crate::instance::dns_server::MAGIC_DNS_FAKE_IP
-            ));
+        let mut member_has_dns = false;
+        for ip in member.dns_ips() {
+            match ip {
+                IpAddr::V4(v4) if has_ipv4 => {
+                    routes.insert(format!("{v4}/32"));
+                    member_has_dns = true;
+                }
+                IpAddr::V6(v6) if has_ipv6 => {
+                    routes.insert(format!("{v6}/128"));
+                    member_has_dns = true;
+                }
+                _ => {}
+            }
+        }
+        for endpoint in member.dns_endpoints() {
+            let ip = endpoint.ip();
+            let routable = endpoint.port() == Some(53)
+                && match ip {
+                    IpAddr::V4(_) => has_ipv4,
+                    IpAddr::V6(_) => has_ipv6,
+                };
+            if routable {
+                let server = ip.to_string();
+                if !config.dns.contains(&server) {
+                    config.dns.push(server);
+                }
+                member_has_dns = true;
+            }
+        }
+        if member_has_dns
+            && let Some(domain) = member
+                .dns
+                .as_ref()
+                .and_then(DnsConfig::search_domain)
+                .map(domain_name)
+            && !config.search_domains.contains(&domain)
+        {
+            config.search_domains.push(domain);
         }
     }
     config.instance_ids.sort();
@@ -273,7 +331,20 @@ async fn attach_member(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instance::shared_virtual_nic::SharedIpv6Route;
+    use crate::instance::shared_virtual_nic::{SharedIpv4Route, SharedIpv6Route};
+
+    fn dns_config(addresses: &[&str], domain: &str) -> Option<DnsConfig> {
+        Some(
+            DnsConfig::try_from(easytier_proto::core_config::DnsConfigRaw {
+                domain: Some(domain.to_owned()),
+                addresses: Some(easytier_proto::common::RepeatedString {
+                    items: addresses.iter().map(|addr| (*addr).to_owned()).collect(),
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
 
     fn member(id: u128, address: &str) -> MobileTunMember {
         MobileTunMember {
@@ -283,8 +354,32 @@ mod tests {
                 ..Default::default()
             },
             current_claims: None,
-            dns: false,
+            dns: None,
         }
+    }
+
+    #[test]
+    fn routes_every_dns_address_but_serves_only_port_53() {
+        let mut member = member(1, "10.0.1.1/24");
+        member.dns = dns_config(
+            &[
+                "udp://100.100.100.101:53",
+                "udp://100.100.100.102:5353",
+                "udp://0.0.0.0:53",
+            ],
+            "et.net",
+        );
+        let config = config_for_members(&[member], Vec::new());
+        assert!(config.routes.contains(&"100.100.100.101/32".to_owned()));
+        assert!(config.routes.contains(&"100.100.100.102/32".to_owned()));
+        assert!(
+            !config
+                .routes
+                .iter()
+                .any(|route| route.starts_with("0.0.0.0"))
+        );
+        assert_eq!(config.dns, vec!["100.100.100.101".to_owned()]);
+        assert_eq!(config.search_domains, vec!["et.net".to_owned()]);
     }
 
     #[test]
@@ -297,6 +392,23 @@ mod tests {
         assert_eq!(config.instance_ids, vec![uuid::Uuid::from_u128(2)]);
         assert_eq!(config.addresses, vec!["10.126.126.2/24"]);
         assert_eq!(config.routes, vec!["10.126.126.0/24"]);
+        assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn runtime_routes_do_not_displace_attached_member() {
+        let mut attached = member(2, "10.126.126.2/24");
+        let mut current = attached.claims.clone();
+        current.ipv4_routes.insert(SharedIpv4Route::new(
+            "100.100.100.101".parse().unwrap(),
+            32,
+            None,
+        ));
+        attached.current_claims = Some(current);
+        let (members, rejected) =
+            select_members(vec![member(1, "10.126.126.1/24"), attached], Vec::new());
+        let config = config_for_members(&members, rejected);
+        assert_eq!(config.instance_ids, vec![uuid::Uuid::from_u128(2)]);
         assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(1));
     }
 
@@ -316,7 +428,7 @@ mod tests {
     #[test]
     fn projects_ipv6_and_shared_dns_and_rejects_overlapping_proxy_routes() {
         let mut first = member(1, "10.0.1.1/24");
-        first.dns = true;
+        first.dns = dns_config(&["100.100.100.101", "fd00::53"], "et.net");
         first
             .claims
             .ipv4_addresses
@@ -330,7 +442,7 @@ mod tests {
             .ipv6_routes
             .insert(SharedIpv6Route::new("::".parse().unwrap(), 0, Some(5)));
         let mut second = member(2, "10.0.2.1/24");
-        second.dns = true;
+        second.dns = dns_config(&["100.100.100.101"], "et.net");
         let (members, rejected) = select_members(
             vec![first, second, member(3, "100.100.100.101/32")],
             Vec::new(),
@@ -342,6 +454,7 @@ mod tests {
         assert!(config.addresses.contains(&"2001:db8::1/128".to_owned()));
         assert!(config.routes.contains(&"2001:db8::1/128".to_owned()));
         assert!(config.routes.contains(&"::/0".to_owned()));
+        assert!(config.routes.contains(&"fd00::53/128".to_owned()));
         assert_eq!(
             config
                 .routes
@@ -350,8 +463,29 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(config.dns.as_deref(), Some("100.100.100.101"));
+        assert_eq!(
+            config.dns,
+            vec!["100.100.100.101".to_owned(), "fd00::53".to_owned()]
+        );
+        assert_eq!(config.search_domains, vec!["et.net".to_owned()]);
         assert_eq!(config.rejected[0].instance_id, uuid::Uuid::from_u128(3));
+
+        // An IPv6-only VPN must not project IPv4 DNS servers/routes without an IPv4 interface address.
+        let v6_only = MobileTunMember {
+            instance_id: uuid::Uuid::from_u128(10),
+            claims: SharedIfConfigClaims {
+                ipv6_addresses: BTreeSet::from(["fd12::7/64".parse().unwrap()]),
+                ..Default::default()
+            },
+            current_claims: None,
+            dns: dns_config(&["100.100.100.101", "fd00::53"], "et.net"),
+        };
+        let (members, rejected) = select_members(vec![v6_only], Vec::new());
+        let config = config_for_members(&members, rejected);
+        assert!(!config.routes.contains(&"100.100.100.101/32".to_owned()));
+        assert!(config.routes.contains(&"fd00::53/128".to_owned()));
+        assert_eq!(config.dns, vec!["fd00::53".to_owned()]);
+
         let mut route_owner = member(2, "10.0.2.1/24");
         route_owner.claims.ipv4_routes.insert(SharedIpv4Route::new(
             "10.0.1.0".parse().unwrap(),

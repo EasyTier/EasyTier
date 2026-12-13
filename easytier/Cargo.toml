@@ -44,7 +44,10 @@ log = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = [
     "registry",
 ], optional = true }
-derive_more = { version = "2.1.1", features = ["full"] }
+derive_more = { workspace = true }
+delegate.workspace = true
+educe.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 console-subscriber = { version = "0.5.0", optional = true }
 indoc.workspace = true
 paste = "1.0"
@@ -55,6 +58,7 @@ toml.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 
 guarden.workspace = true
+optionize.workspace = true
 quanta.workspace = true
 
 strum = { workspace = true, features = ["derive"] }
@@ -210,18 +214,16 @@ service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", 
 kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "a83d0952c4b0e9ebf64264f1ea50342141dd71ce", optional = true }
 
 # for dns connector
-hickory-resolver = { version = "0.25.2", optional = true }
-hickory-proto = { version = "0.25.2", optional = true }
+hickory-net = { workspace = true, features = ["tokio", "serde"], optional = true }
+hickory-proto = { workspace = true, features = ["std", "serde"], optional = true }
+hickory-resolver = { workspace = true, features = ["tokio", "system-config", "serde"], optional = true }
 
 # for magic dns
-hickory-client = { version = "0.25.2", optional = true }
-hickory-server = { version = "0.25.2", features = [
+hickory-server = { workspace = true, features = [
     "resolver",
 ], optional = true }
 
 bon.workspace = true
-derive_builder = { version = "0.20.2", optional = true }
-humantime-serde = { version = "1.1.1", optional = true }
 shellexpand = "3.1.2"
 
 # for fake tcp
@@ -403,17 +405,14 @@ jemalloc-prof = [
 tracing = ["tokio/tracing", "dep:console-subscriber", "dep:tracing-subscriber"]
 tracing-log = ["tracing/log", "easytier-core/tracing-log"]
 logging = []
-dns-resolver = ["dep:hickory-proto", "dep:hickory-resolver"]
+dns-resolver = ["dep:hickory-net", "dep:hickory-proto", "dep:hickory-resolver"]
 magic-dns = [
-    "dep:derive_builder",
-    "dep:humantime-serde",
     "dns-resolver",
-    "dep:hickory-client",
+    "smoltcp",
     "dep:hickory-server",
     "dep:resolv-conf",
     "dep:zbus",
     "easytier-core/proxy-packet",
-    "easytier-proto/magic-dns",
 ]
 faketcp = [
     "dep:flume",
@@ -524,7 +523,6 @@ ignored = [
     "globwalk",
     "regex",
     "thunk-rs",
-    # Referenced by serde attributes or enabled for allocator feature unification.
-    "humantime-serde",
+    # Enabled for allocator feature unification.
     "jemalloc-sys",
 ]

@@ -123,7 +123,10 @@ impl CoreInstanceHostConfig {
             flags.enable_exit_node = false;
         }
         if !self.magic_dns_enabled {
-            flags.accept_dns = false;
+            #[allow(deprecated)]
+            {
+                flags.accept_dns = false;
+            }
         }
         if !self.kcp_enabled {
             flags.enable_kcp_proxy = false;
@@ -223,6 +226,14 @@ impl CoreInstanceConfig {
             config.get_proxy_cidrs()
         };
 
+        let mut dns = config.get_dns().unwrap_or_default();
+        if !host.magic_dns_enabled && !dns.disabled {
+            dns = dns.update(easytier_proto::core_config::DnsConfigRaw {
+                disabled: Some(true),
+                ..Default::default()
+            })?;
+        }
+
         let peer_snapshot =
             crate::config::peers::PeerRuntimeSnapshot::from_host_input(PeerRuntimeSnapshotInput {
                 node: NodeConfig {
@@ -278,6 +289,7 @@ impl CoreInstanceConfig {
                 max_direct_conns_per_peer_in_foreign_network:
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
+                dns,
             });
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
@@ -834,7 +846,10 @@ data_compress_algo = "Zstd"
         let flags = &normalized.peer.snapshot.flags;
         assert!(!flags.enable_kcp_proxy);
         assert!(flags.disable_kcp_input);
-        assert!(!flags.accept_dns);
+        #[allow(deprecated)]
+        {
+            assert!(!flags.accept_dns);
+        }
         let expected_encryption = if algorithm_is_available(EncryptionAlgorithm::ChaCha20) {
             EncryptionAlgorithm::ChaCha20
         } else {

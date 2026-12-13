@@ -98,7 +98,10 @@ fn full_dns_patch(
     use easytier_core::config::toml::DEFAULT_ET_DNS_ZONE;
 
     let config = config.gen_config()?;
-    let mut dns = config.get_dns().unwrap_or_default();
+    let mut dns = config
+        .get_dns()
+        .map(|dns| dns.into_raw())
+        .unwrap_or_default();
     let legacy_domain = config.get_flags_patch().tld_dns_zone;
     dns.domain = Some(dns.domain.unwrap_or_else(|| {
         legacy_domain
@@ -776,6 +779,7 @@ mod tests {
         desired.dns = Some(easytier::proto::core_config::DnsConfigRaw {
             domain: Some("legacy.test".to_owned()),
             zone: Some(Default::default()),
+            ..Default::default()
         });
         assert_eq!(
             web_source_runtime_patch(&current, &desired, true, true)

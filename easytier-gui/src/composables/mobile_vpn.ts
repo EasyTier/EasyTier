@@ -15,7 +15,8 @@ interface vpnStatus {
   running: boolean
   ipv4Addrs: string[]
   routes: string[]
-  dns: string | null | undefined
+  dns: string[]
+  searchDomains: string[]
 }
 
 let vpnReconcileTimer: ReturnType<typeof setTimeout> | null = null
@@ -50,7 +51,8 @@ const curVpnStatus: vpnStatus = {
   running: false,
   ipv4Addrs: [],
   routes: [],
-  dns: undefined,
+  dns: [],
+  searchDomains: [],
 }
 
 export function setMobileVpnTileActionHandler(
@@ -164,7 +166,8 @@ function resetVpnConfigStatus() {
   vpnAttachedInstanceIds = []
   curVpnStatus.ipv4Addrs = []
   curVpnStatus.routes = []
-  curVpnStatus.dns = undefined
+  curVpnStatus.dns = []
+  curVpnStatus.searchDomains = []
 }
 
 function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_status>>) {
@@ -176,7 +179,8 @@ function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_statu
 
   curVpnStatus.ipv4Addrs = [...(status?.ipv4Addrs ?? [])]
   curVpnStatus.routes = [...(status?.routes ?? [])]
-  curVpnStatus.dns = status?.dns ?? undefined
+  curVpnStatus.dns = [...(status?.dns ?? [])]
+  curVpnStatus.searchDomains = [...(status?.searchDomains ?? [])]
 }
 
 async function waitVpnStatus(target_status: boolean, timeout_sec: number) {
@@ -218,7 +222,8 @@ async function doStartVpn(
   instanceIds: string[],
   ipv4Addrs: string[],
   routes: string[],
-  dns: string | undefined,
+  dns: string[],
+  searchDomains: string[],
 ) {
   if (curVpnStatus.running) {
     return
@@ -227,11 +232,12 @@ async function doStartVpn(
   vpnStartingInstanceIds = instanceIds
   vpnAttachment = null
 
-  console.log('start vpn service', ipv4Addrs, routes, dns)
+  console.log('start vpn service', ipv4Addrs, routes, dns, searchDomains)
   const request = {
     ipv4Addrs,
     routes,
     dns,
+    searchDomains,
     disallowedApplications: ['com.kkrainbow.easytier'],
     mtu: 1300,
   }
@@ -255,10 +261,12 @@ async function doStartVpn(
   curVpnStatus.ipv4Addrs = [...ipv4Addrs]
   curVpnStatus.routes = routes
   curVpnStatus.dns = dns
+  curVpnStatus.searchDomains = searchDomains
   vpnAttachedInstanceIds = [...actual.instance_ids].sort()
   if (JSON.stringify(actual.addresses) !== JSON.stringify(ipv4Addrs)
     || JSON.stringify(actual.routes) !== JSON.stringify(routes)
-    || (actual.dns ?? undefined) !== dns) {
+    || JSON.stringify(actual.dns) !== JSON.stringify(dns)
+    || JSON.stringify(actual.search_domains) !== JSON.stringify(searchDomains)) {
     scheduleVpnReconcile(vpnReconcileGeneration, 'attachment_configuration_changed')
   }
 }
@@ -432,13 +440,13 @@ async function reconcileNetworkInstance(generation: number) {
   const sortedIpv4Addrs = [...config.addresses].sort()
   const sortedRoutes = [...config.routes].sort()
   const instanceIds = [...config.instance_ids].sort()
-  const dns = config.dns ?? undefined
   // A replacement runtime needs its own attachment even with identical OS routes.
   const membersChanged = JSON.stringify(instanceIds) !== JSON.stringify(vpnAttachedInstanceIds)
   const configChanged
     = JSON.stringify(sortedIpv4Addrs) !== JSON.stringify(curVpnStatus.ipv4Addrs)
       || JSON.stringify(sortedRoutes) !== JSON.stringify(curVpnStatus.routes)
-      || dns !== curVpnStatus.dns
+      || JSON.stringify(config.dns) !== JSON.stringify(curVpnStatus.dns)
+      || JSON.stringify(config.search_domains) !== JSON.stringify(curVpnStatus.searchDomains)
 
   if (!curVpnStatus.running || configChanged || membersChanged) {
     if (curVpnStatus.running) {
@@ -454,7 +462,7 @@ async function reconcileNetworkInstance(generation: number) {
       return
 
     try {
-      await doStartVpn(instanceIds, sortedIpv4Addrs, sortedRoutes, dns)
+      await doStartVpn(instanceIds, sortedIpv4Addrs, sortedRoutes, config.dns, config.search_domains)
       if (!isCurrentVpnReconcile(generation))
         await doStopVpn()
     }

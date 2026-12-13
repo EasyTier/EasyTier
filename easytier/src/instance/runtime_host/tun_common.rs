@@ -1,4 +1,9 @@
+#[cfg(feature = "magic-dns")]
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
+
+#[cfg(all(feature = "magic-dns", not(mobile)))]
+use cidr::{Ipv4Inet, Ipv6Inet};
 
 #[cfg(not(mobile))]
 use easytier_core::instance::CorePacketPlane;
@@ -7,27 +12,24 @@ use easytier_core::{gateway::dhcp::DhcpAddresses, host::packet::HostPacketReceiv
 use futures::FutureExt as _;
 #[cfg(not(mobile))]
 use tokio::sync::Notify;
+#[cfg(feature = "magic-dns")]
+use tokio::sync::watch;
 use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use super::MagicDnsRuntime;
 #[cfg(not(mobile))]
 use crate::instance::shared_virtual_nic::ArcSharedVirtualNicRegistry;
 use crate::{common::global_ctx::ArcGlobalCtx, instance::virtual_nic::NicCtx};
 
 enum NicCtxContainer {
-    Active {
-        nic_ctx: Box<NicCtx>,
-        magic_dns: MagicDnsRuntime,
-    },
+    Active { nic_ctx: Box<NicCtx> },
     PacketDrain(JoinSet<()>),
 }
 
 impl NicCtxContainer {
-    fn new(nic_ctx: NicCtx, magic_dns: MagicDnsRuntime) -> Self {
+    fn new(nic_ctx: NicCtx) -> Self {
         Self::Active {
             nic_ctx: Box::new(nic_ctx),
-            magic_dns,
         }
     }
 
@@ -37,17 +39,87 @@ impl NicCtxContainer {
 }
 
 #[derive(Clone)]
-pub(super) struct TunNicState {
+pub(crate) struct TunNicState {
     nic_ctx: Arc<Mutex<Option<NicCtxContainer>>>,
     receiver: Arc<OnceLock<Arc<Mutex<HostPacketReceiver>>>>,
+    #[cfg(feature = "magic-dns")]
+    installed: watch::Sender<()>,
 }
 
 impl TunNicState {
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             nic_ctx: Arc::new(Mutex::new(None)),
             receiver: Arc::new(OnceLock::new()),
+            #[cfg(feature = "magic-dns")]
+            installed: watch::Sender::new(()),
         }
+    }
+
+    #[cfg(all(feature = "magic-dns", not(mobile)))]
+    pub(crate) async fn ifname(&self) -> Option<String> {
+        let nic = self.nic_ctx.lock().await;
+        match nic.as_ref()? {
+            NicCtxContainer::Active { nic_ctx } => nic_ctx.ifname().await,
+            NicCtxContainer::PacketDrain(_) => None,
+        }
+    }
+
+    /// Makes each host address local to the current TUN device, if any.
+    #[cfg(feature = "magic-dns")]
+    pub(crate) async fn add_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let nic = self.nic_ctx.lock().await;
+        let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() else {
+            return;
+        };
+        let nic = nic_ctx.backend();
+        for ip in ips {
+            // The OS answers an address assigned to a mobile TUN by itself, so
+            // mobile routes it into the TUN for the userspace stack instead.
+            let result = cfg_select! {
+                mobile => match ip {
+                    IpAddr::V4(ip) => nic.add_route(ip, 32).await,
+                    IpAddr::V6(ip) => nic.add_ipv6_route(ip, 128).await,
+                },
+                _ => match ip {
+                    IpAddr::V4(ip) => nic.add_ip(ip, 32).await,
+                    IpAddr::V6(ip) => nic.add_ipv6(ip, 128).await,
+                },
+            };
+            if let Err(error) = result {
+                tracing::error!(?ip, ?error, "failed to add address to TUN device");
+            }
+        }
+    }
+
+    #[cfg(feature = "magic-dns")]
+    pub(crate) async fn remove_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let nic = self.nic_ctx.lock().await;
+        let Some(NicCtxContainer::Active { nic_ctx }) = nic.as_ref() else {
+            return;
+        };
+        let nic = nic_ctx.backend();
+        for ip in ips {
+            let result = cfg_select! {
+                mobile => match ip {
+                    IpAddr::V4(ip) => nic.remove_route(ip, 32).await,
+                    IpAddr::V6(ip) => nic.remove_ipv6_route(ip, 128).await,
+                },
+                _ => match ip {
+                    IpAddr::V4(ip) => nic.remove_ip(Some(Ipv4Inet::new_host(ip))).await,
+                    IpAddr::V6(ip) => nic.remove_ipv6(Some(Ipv6Inet::new_host(ip))).await,
+                },
+            };
+            if let Err(error) = result {
+                tracing::error!(?ip, ?error, "failed to remove address from TUN device");
+            }
+        }
+    }
+
+    #[cfg(feature = "magic-dns")]
+    /// Notifies each time a new TUN device replaces the current one.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
     }
 
     pub(super) fn install_receiver(&self, receiver: HostPacketReceiver) -> anyhow::Result<()> {
@@ -66,11 +138,7 @@ impl TunNicState {
     pub(super) async fn stop(&self) {
         let old = self.nic_ctx.lock().await.take();
         match old {
-            Some(NicCtxContainer::Active {
-                mut nic_ctx,
-                mut magic_dns,
-            }) => {
-                magic_dns.stop().await;
+            Some(NicCtxContainer::Active { mut nic_ctx }) => {
                 nic_ctx.shutdown().await;
             }
             Some(NicCtxContainer::PacketDrain(mut tasks)) => tasks.shutdown().await,
@@ -105,12 +173,11 @@ impl TunNicState {
             .replace(NicCtxContainer::packet_drain(tasks));
     }
 
-    pub(super) async fn install(&self, nic: NicCtx, magic_dns: MagicDnsRuntime) {
+    pub(super) async fn install(&self, nic: NicCtx) {
         self.stop().await;
-        self.nic_ctx
-            .lock()
-            .await
-            .replace(NicCtxContainer::new(nic, magic_dns));
+        self.nic_ctx.lock().await.replace(NicCtxContainer::new(nic));
+        #[cfg(feature = "magic-dns")]
+        self.installed.send_replace(());
     }
 }
 
@@ -173,19 +240,7 @@ impl NativeDhcpHost {
                     _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; DHCP update cancelled"),
                     result = nic.run(addresses.ipv4, addresses.ipv6) => result?,
                 }
-                let magic_dns = if let Some(ip) = addresses.ipv4 {
-                    let shared_route_backend = nic.shared_route_backend_for_dns();
-                    MagicDnsRuntime::start(
-                        self.global_ctx.clone(),
-                        self.packet_plane.clone(),
-                        nic.ifname().await,
-                        ip,
-                        shared_route_backend,
-                    )
-                } else {
-                    MagicDnsRuntime::default()
-                };
-                self.nic.install(nic, magic_dns).await;
+                self.nic.install(nic).await;
             }
         }
         self.set_addresses(next);

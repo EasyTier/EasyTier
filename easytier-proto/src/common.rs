@@ -1,6 +1,6 @@
 use anyhow::Context;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use optionize::Optionizable as _;
+use optionize::Load as _;
 use prost::Message as _;
 use std::time::SystemTime;
 use std::{
@@ -632,12 +632,6 @@ impl SecureModeConfig {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid public key length: {}", len))?;
         Ok(x25519_dalek::PublicKey::from(k))
-    }
-}
-
-impl From<Vec<String>> for RepeatedString {
-    fn from(items: Vec<String>) -> Self {
-        Self { items }
     }
 }
 

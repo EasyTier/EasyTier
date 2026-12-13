@@ -19,7 +19,7 @@ test-group = 'subnet-proxy'
 # Foreign-network listener discovery also enumerates the default namespace.
 # Run exclusive tests first so the parallel pool does not repeatedly drain.
 [[profile.default.overrides]]
-filter = 'test(tests::upnp_test) | test(common::ifcfg::netlink::tests) | test(instance::public_ipv6_provider::platform::tests) | test(instance::dns_server::tests) | test(socket::fake_tcp::netfilter::linux_bpf::tests) | test(tests::three_node::foreign_network_advertises_listeners_for_direct_connect)'
+filter = 'test(tests::upnp_test) | test(common::ifcfg::netlink::tests) | test(instance::public_ipv6_provider::platform::tests) | test(socket::fake_tcp::netfilter::linux_bpf::tests) | test(tests::three_node::foreign_network_advertises_listeners_for_direct_connect)'
 threads-required = 'num-test-threads'
 priority = 100
 
@@ -29,3 +29,10 @@ priority = 100
 filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test)'
 threads-required = 'num-test-threads'
 priority = 100
+
+[test-groups.dns-linux]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(easytier) and test(dns::system::linux::tests::)'
+test-group = 'dns-linux'

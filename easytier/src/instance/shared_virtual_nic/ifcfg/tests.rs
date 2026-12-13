@@ -78,7 +78,7 @@ fn replacing_member_claims_releases_previous_addresses() {
 }
 
 #[test]
-fn only_magic_dns_routes_can_overlap_between_members() {
+fn addresses_and_routes_cannot_overlap_between_members() {
     let address_claims = SharedIfConfigClaims {
         ipv4_addresses: BTreeSet::from(["100.100.100.101/32".parse().unwrap()]),
         ..Default::default()
@@ -88,15 +88,15 @@ fn only_magic_dns_routes_can_overlap_between_members() {
         ..Default::default()
     };
 
-    for (first, second, allowed) in [
-        (&route_claims, &route_claims, true),
-        (&address_claims, &address_claims, false),
-        (&address_claims, &route_claims, false),
-        (&route_claims, &address_claims, false),
+    for (first, second) in [
+        (&route_claims, &route_claims),
+        (&address_claims, &address_claims),
+        (&address_claims, &route_claims),
+        (&route_claims, &address_claims),
     ] {
         let mut ifcfg = SharedIfConfig::default();
         ifcfg.apply_member_claims(member_id(1), first.clone());
-        assert_eq!(ifcfg.ensure_disjoint(member_id(2), second).is_ok(), allowed);
+        assert!(ifcfg.ensure_disjoint(member_id(2), second).is_err());
         assert!(ifcfg.ensure_disjoint(member_id(1), second).is_ok());
     }
 }

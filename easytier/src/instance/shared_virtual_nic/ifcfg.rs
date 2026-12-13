@@ -51,16 +51,32 @@ pub struct SharedIfConfigClaims {
 }
 
 impl SharedIfConfigClaims {
-    fn ipv4_destinations(&self) -> impl Iterator<Item = (Ipv4Cidr, bool)> + '_ {
-        self.ipv4_addresses
-            .iter()
-            .map(|ip| (ip.network(), false))
-            .chain(
-                self.ipv4_routes
-                    .iter()
-                    .filter_map(|route| Ipv4Inet::new(route.address, route.prefix).ok())
-                    .map(|route| (route.network(), true)),
-            )
+    fn ipv4_destinations(&self) -> impl Iterator<Item = Ipv4Cidr> + '_ {
+        self.ipv4_addresses.iter().map(Ipv4Inet::network).chain(
+            self.ipv4_routes
+                .iter()
+                .filter_map(|route| Ipv4Inet::new(route.address, route.prefix).ok())
+                .map(|route| route.network()),
+        )
+    }
+
+    /// Whether a destination of these claims covers `ip`.
+    #[cfg(any(mobile, test))]
+    pub(crate) fn contains(&self, ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(ip) => self.ipv4_destinations().any(|dst| dst.contains(&ip)),
+            std::net::IpAddr::V6(ip) => self.ipv6_destinations().any(|dst| dst.contains(&ip)),
+        }
+    }
+
+    /// Whether these claims hold every address and route of `other`; MTU is
+    /// not compared.
+    #[cfg(any(mobile, test))]
+    pub(crate) fn is_superset(&self, other: &Self) -> bool {
+        self.ipv4_addresses.is_superset(&other.ipv4_addresses)
+            && self.ipv6_addresses.is_superset(&other.ipv6_addresses)
+            && self.ipv4_routes.is_superset(&other.ipv4_routes)
+            && self.ipv6_routes.is_superset(&other.ipv6_routes)
     }
 
     fn ipv6_destinations(&self) -> impl Iterator<Item = Ipv6Cidr> + '_ {
@@ -119,22 +135,14 @@ impl SharedIfConfig {
         member_id: SharedVirtualNicMemberId,
         claims: &SharedIfConfigClaims,
     ) -> anyhow::Result<()> {
-        let magic_dns = Ipv4Cidr::new(crate::instance::dns_server::MAGIC_DNS_FAKE_IP.parse()?, 32)?;
         for (other_id, other) in &self.member_claims {
             if *other_id == member_id {
                 continue;
             }
-            for (requested, requested_is_route) in claims.ipv4_destinations() {
-                if let Some((existing, _)) =
-                    other
-                        .ipv4_destinations()
-                        .find(|(existing, existing_is_route)| {
-                            !(requested_is_route
-                                && *existing_is_route
-                                && requested == magic_dns
-                                && *existing == magic_dns)
-                                && ipv4_cidrs_overlap(requested, *existing)
-                        })
+            for requested in claims.ipv4_destinations() {
+                if let Some(existing) = other
+                    .ipv4_destinations()
+                    .find(|existing| ipv4_cidrs_overlap(requested, *existing))
                 {
                     return Err(SharedIfConfigConflict {
                         requested: requested.to_string(),
@@ -178,6 +186,14 @@ impl SharedIfConfig {
             .values()
             .filter_map(|claims| claims.mtu)
             .min()
+    }
+
+    /// The member whose destinations cover `ip`.
+    #[cfg(any(mobile, test))]
+    pub(crate) fn owner(&self, ip: std::net::IpAddr) -> Option<SharedVirtualNicMemberId> {
+        self.member_claims
+            .iter()
+            .find_map(|(member_id, claims)| claims.contains(ip).then_some(*member_id))
     }
 
     #[cfg(test)]

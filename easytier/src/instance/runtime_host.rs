@@ -16,8 +16,6 @@ mod dhcp;
 mod event_journal;
 mod implementation;
 #[cfg(feature = "tun")]
-mod magic_dns;
-#[cfg(feature = "tun")]
 mod tun_common;
 #[cfg(not(feature = "tun"))]
 #[path = "runtime_host/tun_disabled.rs"]
@@ -31,9 +29,17 @@ mod tun_runtime;
 
 use super::runtime_executor::NativeInstanceExecutor;
 use event_journal::EventJournal;
-#[cfg(feature = "tun")]
-use magic_dns::MagicDnsRuntime;
 use tun_runtime::NativeTunRuntime;
+
+cfg_select! {
+    all(feature = "magic-dns", feature = "tun") => {
+        pub(crate) use tun_common::TunNicState;
+    }
+    feature = "magic-dns" => {
+        pub(crate) use tun_runtime::TunNicState;
+    }
+    _ => {}
+}
 
 pub(crate) struct NativeInstanceRuntimeHost {
     global_ctx: ArcGlobalCtx,
@@ -41,6 +47,8 @@ pub(crate) struct NativeInstanceRuntimeHost {
     cancel: CancellationToken,
     event_journal: EventJournal,
     tun: NativeTunRuntime,
+    #[cfg(feature = "magic-dns")]
+    dns: Mutex<Option<crate::dns::node::DnsNode>>,
     executor: Option<Arc<NativeInstanceExecutor>>,
 }
 
@@ -77,6 +85,8 @@ impl NativeInstanceRuntimeHost {
             operation: Arc::new(Mutex::new(())),
             cancel,
             tun,
+            #[cfg(feature = "magic-dns")]
+            dns: Mutex::new(None),
             executor,
         })
     }
@@ -87,6 +97,16 @@ impl NativeInstanceRuntimeHost {
     ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
         self.event_journal.start(self.cancel.clone()).await;
         self.tun.prepare(packet_plane.clone()).await?;
+        #[cfg(feature = "magic-dns")]
+        {
+            let mut node = crate::dns::node::DnsNode::new(
+                packet_plane.clone(),
+                self.global_ctx.clone(),
+                self.tun.nic(),
+            );
+            node.start();
+            self.dns.lock().await.replace(node);
+        }
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -95,6 +115,12 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        #[cfg(feature = "magic-dns")]
+        if let Some(mut node) = self.dns.lock().await.take()
+            && let Err(error) = node.stop().await
+        {
+            tracing::error!(?error, "failed to stop DnsNode");
+        }
         self.event_journal.stop().await;
         self.tun.shutdown().await;
     }
@@ -140,6 +166,11 @@ impl NativeInstanceRuntimeHost {
         if patch.disable_relay_data.is_some() || patch.prefer_peer_relay.is_some() {
             self.global_ctx.set_flags(config.peer.flags.clone());
         }
+        if patch.dns.is_some() {
+            self.global_ctx
+                .config
+                .set_dns(Some(config.peer.dns.clone()));
+        }
     }
 
     pub(crate) fn subscribe_event(&self) -> crate::common::global_ctx::EventBusSubscriber {
@@ -172,15 +203,20 @@ impl NativeInstanceRuntimeHost {
     ) -> (
         crate::instance::shared_virtual_nic::SharedIfConfigClaims,
         Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
-        bool,
+        Option<easytier_core::config::dns::DnsConfig>,
     ) {
+        let dns: Option<easytier_core::config::dns::DnsConfig> = cfg_select! {
+            feature = "magic-dns" => {
+                Some(self.global_ctx.config.get_dns().unwrap_or_default())
+                    .filter(|dns| !dns.disabled)
+            }
+            _ => { None }
+        };
         (
             crate::instance::virtual_nic::NicCtx::mobile_tun_claims(&self.global_ctx, packet_plane)
                 .await,
             self.tun.current_mobile_tun_claims().await,
-            cfg!(feature = "magic-dns")
-                && self.global_ctx.get_flags().accept_dns
-                && self.global_ctx.get_ipv4().is_some(),
+            dns,
         )
     }
 

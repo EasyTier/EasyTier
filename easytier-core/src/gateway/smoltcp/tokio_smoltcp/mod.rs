@@ -203,6 +203,17 @@ impl Net {
             iface.lock();
         iface.set_any_ip(any_ip);
     }
+
+    /// Add an additional IP CIDR to the underlying smoltcp interface.
+    pub fn add_ip_cidr(&self, cidr: IpCidr) {
+        let iface = self.reactor.iface().clone();
+        let mut iface = iface.lock();
+        iface.update_ip_addrs(|ip_addrs| {
+            ip_addrs
+                .push(cidr)
+                .expect("smoltcp IFACE_MAX_ADDR_COUNT exceeded");
+        });
+    }
 }
 
 fn socket_addr_to_endpoint(addr: SocketAddr) -> smoltcp::wire::IpEndpoint {

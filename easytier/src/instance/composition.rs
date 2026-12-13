@@ -88,6 +88,7 @@ impl CoreEventSink for GlobalCtx {
             CoreEvent::PeerRemoved(peer_id) => GlobalCtxEvent::PeerRemoved(peer_id),
             CoreEvent::PeerConnAdded(info) => GlobalCtxEvent::PeerConnAdded(info.into()),
             CoreEvent::PeerConnRemoved(info) => GlobalCtxEvent::PeerConnRemoved(info.into()),
+            CoreEvent::PeerInfoUpdated(peer_ids) => GlobalCtxEvent::PeerInfoUpdated(peer_ids),
             CoreEvent::CredentialChanged => GlobalCtxEvent::CredentialChanged,
             CoreEvent::ManualConnecting { url } => GlobalCtxEvent::Connecting(url),
             CoreEvent::ManualConnectError {

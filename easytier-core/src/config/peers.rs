@@ -243,6 +243,8 @@ pub struct PeerRuntimeSnapshot {
     pub ospf_update_my_foreign_network_interval_sec: u64,
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
+    #[serde(default)]
+    pub dns: super::dns::DnsConfig,
 }
 
 impl PeerRuntimeSnapshot {
@@ -259,6 +261,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec: 10,
             max_direct_conns_per_peer_in_foreign_network: 3,
             hmac_secret_digest: false,
+            dns: Default::default(),
         }
     }
 }

@@ -404,12 +404,10 @@ pub fn runtime_instance_from_running_info(
     let tun_required =
         info.running && !no_tun_configured && (info.dev_name != "no_tun" || tun_attached);
     let magic_dns_enabled = config.as_ref().is_some_and(|config| {
-        config.enable_magic_dns.unwrap_or(false)
-            || config
-                .dns
-                .as_ref()
-                .and_then(|dns| dns.zone.as_ref())
-                .is_some_and(|z| !z.items.is_empty())
+        config
+            .dns
+            .as_ref()
+            .is_none_or(|dns| !dns.disabled.unwrap_or(false))
     });
     let need_exit_node = config
         .as_ref()
@@ -470,12 +468,10 @@ pub fn runtime_instance_from_config_snapshot(
         running,
         tun_required,
         tun_attached,
-        magic_dns_enabled: config.enable_magic_dns.unwrap_or(false)
-            || config
-                .dns
-                .as_ref()
-                .and_then(|dns| dns.zone.as_ref())
-                .is_some_and(|z| !z.items.is_empty()),
+        magic_dns_enabled: config
+            .dns
+            .as_ref()
+            .is_none_or(|dns| !dns.disabled.unwrap_or(false)),
         need_exit_node: !config.exit_nodes.is_empty(),
         error_message: None,
         my_node_info: Some(my_node_info),

@@ -40,19 +40,6 @@ fn clear_last_error() {
     }
 }
 
-pub fn physical_dns_servers() -> Vec<SocketAddr> {
-    if let Ok(guard) = PHYSICAL_DNS_SERVERS.read()
-        && !guard.is_empty()
-    {
-        return guard.clone();
-    }
-    let _ = refresh_physical_network();
-    PHYSICAL_DNS_SERVERS
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default()
-}
-
 pub fn socket_protect_state() -> SocketProtectState {
     let last_error = LAST_PROTECT_ERROR
         .lock()
@@ -406,19 +393,6 @@ impl NativeSocketProtector for OhosNetConnSocketProtector {
 
 pub fn refresh_physical_network() -> i32 {
     ohos_netconn::query_physical_net_id()
-}
-
-pub fn protect_raw_fd_if_enabled(fd: i32) -> io::Result<()> {
-    if !PROTECT_ENABLED.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    if fd < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "negative socket fd",
-        ));
-    }
-    ohos_netconn::bind_socket_to_physical(fd)
 }
 
 pub fn set_socket_protect_enabled(enabled: bool) -> SocketProtectState {

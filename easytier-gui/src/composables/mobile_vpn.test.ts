@@ -67,7 +67,7 @@ vi.mock('./backend', () => ({
 function makeMobileTunConfig(instanceIds: string[]): MobileTunConfig {
   const addresses: string[] = []
   const routes = new Set<string>()
-  let dns: string | undefined
+  let dns: string[] = []
   for (const id of instanceIds) {
     const config = mocks.configs.get(id)!
     const info = mocks.networkInfo.get(id) as any
@@ -93,10 +93,10 @@ function makeMobileTunConfig(instanceIds: string[]): MobileTunConfig {
     configuredRoutes.forEach((route: string) => routes.add(route.includes('/') ? route : `${route}/32`))
     if (config.enable_magic_dns && ipv4?.address?.addr) {
       routes.add('100.100.100.101/32')
-      dns = '100.100.100.101'
+      dns = ['100.100.100.101']
     }
   }
-  return { instance_ids: [...instanceIds].sort(), addresses: addresses.sort(), routes: [...routes].sort(), dns, rejected: [] }
+  return { instance_ids: [...instanceIds].sort(), addresses: addresses.sort(), routes: [...routes].sort(), dns, search_domains: [], rejected: [] }
 }
 
 function setConfig(instanceId: string, noTun = false, devName?: string) {
@@ -183,7 +183,7 @@ describe('mobile VPN reconciliation', () => {
     expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
       ipv4Addrs: ['fd12::7/64'],
       routes: ['fd12:0:0:0:0:0:0:0/64'],
-      dns: undefined,
+      dns: [],
     }))
     expect(mocks.setTunFd).toHaveBeenCalledWith(1, ['A'])
   })
@@ -777,6 +777,31 @@ describe('mobile VPN reconciliation', () => {
 
     expect(mocks.stopVpn).not.toHaveBeenCalled()
     expect(mocks.startVpn).not.toHaveBeenCalled()
+  })
+
+  it('forwards multiple DNS servers and search domains to VpnService', async () => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    setReadyIpv6('A', 'fd12::7')
+    const configWithMultiDns: MobileTunConfig = {
+      instance_ids: ['A'],
+      addresses: ['10.0.0.1/24', 'fd12::7/64'],
+      routes: ['10.0.0.0/24', '100.100.100.101/32', 'fd00::53/128', 'fd12::/64'],
+      dns: ['100.100.100.101', 'fd00::53'],
+      search_domains: ['et.net'],
+      rejected: [],
+    }
+    mocks.getMobileTunConfig.mockResolvedValue(configWithMultiDns)
+    mocks.setTunFd.mockResolvedValue(configWithMultiDns)
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+
+    expect(mocks.startVpn).toHaveBeenCalledOnce()
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      dns: ['100.100.100.101', 'fd00::53'],
+      searchDomains: ['et.net'],
+    }))
   })
 })
 

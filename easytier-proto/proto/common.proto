@@ -33,8 +33,8 @@ message Flags {
   bool disable_relay_kcp = 20 [(easytier.flag) = { default: "false" }];
   bool proxy_forward_by_system = 21 [(easytier.flag) = { default: "false" }];
 
-  // enable magic dns or not
-  bool accept_dns = 22 [(easytier.flag) = { default: "false", api: { field: "enable_magic_dns" } }];
+  // Ignored. Use the dns configuration instead.
+  bool accept_dns = 22 [deprecated = true, (easytier.flag) = { default: "false", api: { field: "enable_magic_dns" }, deprecated: true }];
   // enable private mode
   bool private_mode = 23 [(easytier.flag) = { default: "false", api: { field: "enable_private_mode" } }];
 
