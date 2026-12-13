@@ -682,6 +682,10 @@ pub(crate) trait PeerContext: Send + Sync {
         false
     }
 
+    fn is_credential_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
+        self.is_pubkey_trusted_with_source(pubkey, network_name, TrustedKeySource::OspfCredential)
+    }
+
     fn is_pubkey_trusted_with_source(
         &self,
         _pubkey: &[u8],
@@ -959,6 +963,16 @@ impl PeerContext for CorePeerContext {
         }
         network_name == self.snapshot().runtime.network_identity.network_name
             && self.credentials.is_pubkey_trusted(pubkey)
+    }
+
+    fn is_credential_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
+        network_name == self.snapshot().runtime.network_identity.network_name
+            && (self.credentials.is_pubkey_trusted(pubkey)
+                || self.is_pubkey_trusted_with_source(
+                    pubkey,
+                    network_name,
+                    TrustedKeySource::OspfCredential,
+                ))
     }
 
     fn is_pubkey_trusted_with_source(
