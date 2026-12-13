@@ -232,4 +232,16 @@ unsafe extern "C" {
 
     /// Closes a host socket or listener handle. Closing an already-closed handle is valid.
     pub(crate) fn close(handle: u64) -> i32;
+
+    /// Pulls the latest versioned environment update for this instance.
+    ///
+    /// Returns 0 when `last_generation` is current, a negative host status on
+    /// error, or the total size of a little-endian u64 generation followed by
+    /// up to 64 KiB of JSON. Intermediate snapshots may be coalesced.
+    pub(crate) fn take_environment_update(
+        handle: u64,
+        last_generation: u64,
+        buffer: u32,
+        buffer_len: u32,
+    ) -> i32;
 }
