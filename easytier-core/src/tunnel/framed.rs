@@ -82,6 +82,11 @@ impl<R> FramedReader<R> {
         }
 
         let packet_buf = buf.split_to(TCP_TUNNEL_HEADER_SIZE + body_len);
+        // Keep read-ahead space across brief gaps until a small frame drains the buffer.
+        if packet_buf.len() <= SMALL_READ_SIZE && buf.is_empty() && buf.capacity() > SMALL_READ_SIZE
+        {
+            *buf = BytesMut::new();
+        }
         Some(Ok(ZCPacket::new_from_buf(packet_buf, ZCPacketType::TCP)))
     }
 }
@@ -127,13 +132,7 @@ where
             }
 
             match poll_read_buf(this.reader.as_mut(), cx, this.buf) {
-                Poll::Pending => {
-                    // A split tail can pin a much larger backing allocation.
-                    if this.buf.is_empty() && this.buf.capacity() > SMALL_READ_SIZE {
-                        *this.buf = BytesMut::new();
-                    }
-                    return Poll::Pending;
-                }
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => return Poll::Ready(None),
                 Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(error)) => {
@@ -383,6 +382,23 @@ mod tests {
         assert!(reader.next().now_or_never().is_none());
         assert!(reader.buf.capacity() <= SMALL_READ_SIZE);
         assert_eq!(first.payload().last(), Some(&42));
+    }
+
+    #[tokio::test]
+    async fn large_tail_survives_pending_until_small_frame_drains_buffer() {
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut reader = FramedReader::new(rx, TCP_MTU_BYTES);
+        tx.write_u32_le(1500).await.unwrap();
+        tx.write_all(&[0; 1500]).await.unwrap();
+        reader.next().await.unwrap().unwrap();
+        assert!(reader.next().now_or_never().is_none());
+        assert!(reader.buf.capacity() > SMALL_READ_SIZE);
+
+        const BODY_SIZE: usize = SMALL_READ_SIZE - TCP_TUNNEL_HEADER_SIZE;
+        tx.write_u32_le(BODY_SIZE as u32).await.unwrap();
+        tx.write_all(&[0; BODY_SIZE]).await.unwrap();
+        reader.next().await.unwrap().unwrap();
+        assert!(reader.buf.capacity() <= SMALL_READ_SIZE);
     }
 
     #[tokio::test]
