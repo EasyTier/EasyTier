@@ -1,25 +1,56 @@
 use cidr::Ipv4Inet;
 use tokio_util::sync::CancellationToken;
 
-use crate::peers::peer_manager::PeerManager;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-use super::{client_instance::MagicDnsClientInstance, server_instance::MagicDnsServerInstance};
+use easytier_core::instance::CorePacketPlane;
 
-static DEFAULT_ET_DNS_ZONE: &str = "et.net.";
+use crate::{common::global_ctx::ArcGlobalCtx, instance::virtual_nic::NicBackend};
+
+use super::{client_instance::MagicDnsClientInstance, server_instance::MagicDnsServerInstance};
 
 pub struct DnsRunner {
     client: Option<MagicDnsClientInstance>,
     server: Option<MagicDnsServerInstance>,
-    peer_mgr: Arc<PeerManager>,
+    packet_plane: Arc<CorePacketPlane>,
+    global_ctx: ArcGlobalCtx,
     tun_dev: Option<String>,
     tun_inet: Ipv4Inet,
     fake_ip: Ipv4Addr,
+    shared_route_backend: Option<NicBackend>,
+    active_fake_ip_route: Option<MagicDnsFakeIpRouteClaim>,
+}
+
+struct MagicDnsFakeIpRouteClaim {
+    fake_ip: Ipv4Addr,
+    route_backend: NicBackend,
+}
+
+impl MagicDnsFakeIpRouteClaim {
+    async fn add(&self) -> anyhow::Result<()> {
+        let cost = if cfg!(target_os = "windows") {
+            Some(4)
+        } else {
+            None
+        };
+
+        self.route_backend
+            .add_route_with_cost(self.fake_ip, 32, cost)
+            .await?;
+        Ok(())
+    }
+
+    async fn remove(&self) {
+        if let Err(err) = self.route_backend.remove_route(self.fake_ip, 32).await {
+            tracing::warn!(?err, fake_ip = ?self.fake_ip, "remove magic dns route failed");
+        }
+    }
 }
 
 impl DnsRunner {
-    pub fn new(
-        peer_mgr: Arc<PeerManager>,
+    pub(crate) fn new(
+        packet_plane: Arc<CorePacketPlane>,
+        global_ctx: ArcGlobalCtx,
         tun_dev: Option<String>,
         tun_inet: Ipv4Inet,
         fake_ip: Ipv4Addr,
@@ -27,32 +58,88 @@ impl DnsRunner {
         Self {
             client: None,
             server: None,
-            peer_mgr,
+            packet_plane,
+            global_ctx,
             tun_dev,
             tun_inet,
             fake_ip,
+            shared_route_backend: None,
+            active_fake_ip_route: None,
         }
+    }
+
+    pub(crate) fn with_shared_route_backend(mut self, route_backend: Option<NicBackend>) -> Self {
+        self.shared_route_backend = route_backend;
+        self
     }
 
     async fn clean_env(&mut self) {
         if let Some(server) = self.server.take() {
             server.clean_env().await;
         }
+        if let Some(claim) = self.active_fake_ip_route.take() {
+            claim.remove().await;
+        }
         self.client.take();
     }
 
-    async fn run_once(&mut self) -> anyhow::Result<()> {
+    fn should_manage_fake_ip_route_externally(&self) -> bool {
+        self.shared_route_backend.is_some() && !self.tun_inet.contains(&self.fake_ip)
+    }
+
+    fn fake_ip_route_claim(&self) -> Option<MagicDnsFakeIpRouteClaim> {
+        if !self.should_manage_fake_ip_route_externally() {
+            return None;
+        }
+
+        Some(MagicDnsFakeIpRouteClaim {
+            fake_ip: self.fake_ip,
+            route_backend: self.shared_route_backend.clone()?,
+        })
+    }
+
+    async fn run_once(&mut self, cancel_token: &CancellationToken) -> anyhow::Result<()> {
+        let local_ipv4_addresses = match &self.shared_route_backend {
+            Some(backend) => backend.shared_ipv4_addresses().await,
+            None => None,
+        };
         // try server first
-        match MagicDnsServerInstance::new(
-            self.peer_mgr.clone(),
-            self.tun_dev.clone(),
-            self.tun_inet,
-            self.fake_ip,
-        )
-        .await
-        {
+        let server_result = if self.should_manage_fake_ip_route_externally() {
+            MagicDnsServerInstance::new_with_external_fake_ip_route(
+                self.packet_plane.clone(),
+                self.global_ctx.clone(),
+                self.tun_dev.clone(),
+                self.tun_inet,
+                self.fake_ip,
+                local_ipv4_addresses,
+            )
+            .await
+        } else {
+            MagicDnsServerInstance::new(
+                self.packet_plane.clone(),
+                self.global_ctx.clone(),
+                self.tun_dev.clone(),
+                self.tun_inet,
+                self.fake_ip,
+                local_ipv4_addresses,
+            )
+            .await
+        };
+
+        match server_result {
             Ok(server) => {
                 self.server = Some(server);
+                // Keep the initialized resolver owned by the runner before adding
+                // its route, so route failure still reaches async server cleanup.
+                self.active_fake_ip_route = self.fake_ip_route_claim();
+                if let Some(claim) = &self.active_fake_ip_route {
+                    claim.add().await.map_err(|err| {
+                        anyhow::anyhow!("failed to add magic dns fake-ip route: {err}")
+                    })?;
+                }
+                if self.should_manage_fake_ip_route_externally() {
+                    self.server.as_ref().unwrap().enable_system_dns().await;
+                }
                 tracing::info!("DnsRunner::run_once: server started");
             }
             Err(e) => {
@@ -60,34 +147,52 @@ impl DnsRunner {
             }
         }
 
-        // every runner must run a client
-        let client = MagicDnsClientInstance::new(self.peer_mgr.clone()).await?;
+        // Every runner must run a client. Do not recreate its publisher when a
+        // maintenance tick fires, or cancel an OS write before cleanup.
+        let client = tokio::select! {
+            _ = cancel_token.cancelled() => return Ok(()),
+            result = MagicDnsClientInstance::new(
+                self.packet_plane.clone(),
+                self.global_ctx.clone(),
+            ) => result?,
+        };
         self.client = Some(client);
-        self.client.as_mut().unwrap().run_and_wait().await;
-
-        Err(anyhow::anyhow!("Client instance exit"))
-    }
-
-    pub async fn run(&mut self, canel_token: CancellationToken) {
+        let waiting = self.client.as_mut().unwrap().run_and_wait();
+        tokio::pin!(waiting);
+        let mut maintenance = tokio::time::interval(Duration::from_secs(30));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        maintenance.tick().await;
         loop {
-            tracing::info!("DnsRunner::run: start");
             tokio::select! {
-                _ = canel_token.cancelled() => {
-                    self.clean_env().await;
-                    tracing::info!("DnsRunner::run: cancelled");
-                    return;
-                }
-
-                ret = self.run_once() => {
-                    self.clean_env().await;
-                    if let Err(e) = ret {
-                        tracing::error!("DnsRunner::run: {:?}", e);
-                    } else {
-                        tracing::info!("DnsRunner::run: unexpected exit, server may be down");
+                _ = cancel_token.cancelled() => return Ok(()),
+                _ = &mut waiting => return Err(anyhow::anyhow!("Client instance exit")),
+                _ = maintenance.tick() => {
+                    if let Some(server) = &self.server {
+                        server.refresh_system_dns().await;
                     }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
+    }
+
+    pub async fn run(&mut self, cancel_token: CancellationToken) {
+        while !cancel_token.is_cancelled() {
+            tracing::info!("DnsRunner::run: start");
+            let ret = self.run_once(&cancel_token).await;
+            self.clean_env().await;
+            if cancel_token.is_cancelled() {
+                break;
+            }
+            if let Err(e) = ret {
+                tracing::error!("DnsRunner::run: {:?}", e);
+            } else {
+                tracing::info!("DnsRunner::run: unexpected exit, server may be down");
+            }
+            tokio::select! {
+                _ = cancel_token.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+        tracing::info!("DnsRunner::run: cancelled");
     }
 }

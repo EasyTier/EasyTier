@@ -1,70 +1,83 @@
+macro_rules! ohrs_log_error {
+    ($($arg:tt)*) => {{
+        if $crate::platform::logging::log_manager::app_log_enabled(5) {
+            $crate::platform::logging::log_manager::record_app_log(
+                5,
+                "RustOhrs",
+                &std::format!($($arg)*),
+            );
+        }
+    }};
+}
+
+macro_rules! ohrs_log_info {
+    ($($arg:tt)*) => {{
+        if $crate::platform::logging::log_manager::app_log_enabled(4) {
+            $crate::platform::logging::log_manager::record_app_log(
+                4,
+                "RustOhrs",
+                &std::format!($($arg)*),
+            );
+        }
+    }};
+}
+
 mod config;
 mod exports;
-mod kernel_bridge;
+mod napi_types;
 mod platform;
 mod runtime;
 
-use config::repository::{
-    create_config_record, delete_config_record, export_config_toml, get_config_field_value,
-    get_default_config_json, import_toml_config, init_config_store as init_repo_store,
-    list_config_meta_json, save_config_record, set_config_field_value, start_kernel_with_config_id,
-};
-use config::services::schema_service::{
-    ConfigFieldMapping, NetworkConfigSchema,
+use config::repository::{cache_runtime_config_snapshot, clear_all_runtime_config_snapshots};
+use config::schema::{
     get_network_config_field_mappings as build_network_config_field_mappings,
-    get_network_config_schema as build_network_config_schema,
+    get_network_config_schema_json as read_network_config_schema_json,
 };
-use config::services::share_link_service::{
-    build_config_share_link as build_config_share_link_inner,
-    import_config_share_link as import_config_share_link_inner,
+use config::share_link::{
+    build_config_share_link_from_json as build_config_share_link_inner,
     parse_config_share_link as parse_config_share_link_inner,
 };
-use config::storage::config_meta::get_config_display_name;
-use config::types::stored_config::{KeyValuePair, SharedConfigLinkPayload};
+use easytier::common::MachineIdOptions;
+use easytier::common::config::ConfigLoader;
 use easytier::common::constants::EASYTIER_VERSION;
-use easytier::common::{
-    MachineIdOptions,
-    config::{ConfigFileControl, ConfigLoader, TomlConfigLoader},
-};
-use easytier::instance_manager::NetworkInstanceManager;
-use easytier::proto::api::manage::NetworkConfig;
-use easytier::proto::api::manage::NetworkingMethod;
+use easytier::proto::api::manage::{NetworkConfig, NetworkingMethod};
 use easytier::web_client::{WebClient, WebClientHooks, run_web_client};
-use kernel_bridge::{
-    aggregate_requested_tun_routes, start_local_socket_server as start_local_socket_server_inner,
-    stop_local_socket_server as stop_local_socket_server_inner,
-};
+use easytier_core::config::api_input::NetworkConfigExt;
+use easytier_core::instance::manager::ConfigFileControl;
+#[cfg(not(test))]
 use napi_derive_ohos::napi;
-use ohos_hilog_binding::{hilog_error, hilog_info};
-use runtime::state::runtime_state::{
-    RuntimeAggregateState, TunAggregateState, clear_tun_attached, mark_tun_attached,
-    runtime_instance_from_running_info,
+use napi_types::{ConfigFieldMapping, KeyValuePair, SharedConfigLinkPayload};
+use runtime::state::RuntimeAggregateState;
+use runtime::{
+    ASYNC_RUNTIME, INSTANCE_MANAGER, flush_runtime_allocators, local_dns, socket_protector,
+    tun_watcher,
 };
 use std::collections::{HashMap, HashSet};
 use std::format;
 use std::sync::{Arc, Mutex};
-use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
-pub(crate) static INSTANCE_MANAGER: once_cell::sync::Lazy<Arc<NetworkInstanceManager>> =
-    once_cell::sync::Lazy::new(|| Arc::new(NetworkInstanceManager::new()));
-static ASYNC_RUNTIME: once_cell::sync::Lazy<Runtime> = once_cell::sync::Lazy::new(|| {
-    Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime for easytier-ohrs")
-});
 static WEB_CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<String, ManagedWebClient>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+const PRO_CONFIG_SERVER_CLIENT_ID: &str = "__easytier_pro_config_server_client__";
 
 #[derive(Default)]
 struct TrackedWebClientHooks {
     instance_ids: Mutex<HashSet<Uuid>>,
+    network_names_by_instance_id: Mutex<HashMap<Uuid, String>>,
+    events: Mutex<Vec<serde_json::Value>>,
 }
 
 struct ManagedWebClient {
     _client: WebClient,
     hooks: Arc<TrackedWebClientHooks>,
+}
+
+fn network_name_for_instance(id: &Uuid) -> Option<String> {
+    INSTANCE_MANAGER
+        .config(*id)
+        .map(|config| config.get_network_identity().network_name)
+        .filter(|name| !name.trim().is_empty())
 }
 
 #[async_trait::async_trait]
@@ -74,14 +87,50 @@ impl WebClientHooks for TrackedWebClientHooks {
             .lock()
             .map_err(|err| err.to_string())?
             .insert(*id);
+        let tun_enabled = INSTANCE_MANAGER
+            .config(*id)
+            .map(|cfg| !cfg.get_flags().no_tun)
+            .unwrap_or(true);
+        tun_watcher::spawn_instance_watcher(*id, tun_enabled);
+        let network_name = network_name_for_instance(id);
+        if let Some(network_name) = &network_name {
+            self.network_names_by_instance_id
+                .lock()
+                .map_err(|err| err.to_string())?
+                .insert(*id, network_name.clone());
+        }
+        self.events
+            .lock()
+            .map_err(|err| err.to_string())?
+            .push(serde_json::json!({
+                "event": "run_network_instance",
+                "success": true,
+                "instance_id": id.to_string(),
+                "instance_name": id.to_string(),
+                "network_name": network_name,
+            }));
         Ok(())
     }
 
     async fn post_remove_network_instances(&self, ids: &[Uuid]) -> Result<(), String> {
         let mut guard = self.instance_ids.lock().map_err(|err| err.to_string())?;
+        let mut events = self.events.lock().map_err(|err| err.to_string())?;
+        let mut network_names_by_instance_id = self
+            .network_names_by_instance_id
+            .lock()
+            .map_err(|err| err.to_string())?;
         for id in ids {
             guard.remove(id);
+            let network_name = network_names_by_instance_id.remove(id);
+            events.push(serde_json::json!({
+                "event": "delete_network_instance",
+                "success": true,
+                "instance_id": id.to_string(),
+                "instance_name": id.to_string(),
+                "network_name": network_name,
+            }));
         }
+        tun_watcher::bump_policy_revision();
         Ok(())
     }
 }
@@ -101,7 +150,7 @@ fn stop_web_client(config_id: &str) -> bool {
     let managed = match WEB_CLIENTS.lock() {
         Ok(mut guard) => guard.remove(config_id),
         Err(err) => {
-            hilog_error!("[Rust] stop_web_client lock failed {}", err);
+            ohrs_log_error!("[Rust] stop_web_client lock failed {}", err);
             return false;
         }
     };
@@ -119,53 +168,30 @@ fn stop_web_client(config_id: &str) -> bool {
     drop(managed);
 
     if tracked_ids.is_empty() {
-        maybe_stop_local_socket_server();
         return true;
     }
 
-    let ret = INSTANCE_MANAGER
-        .delete_network_instance(tracked_ids)
+    ASYNC_RUNTIME
+        .block_on(INSTANCE_MANAGER.delete_network_instances(tracked_ids))
         .map(|_| true)
         .unwrap_or_else(|err| {
-            hilog_error!(
+            ohrs_log_error!(
                 "[Rust] stop config server instances failed {}: {}",
                 config_id,
                 err
             );
             false
-        });
-    maybe_stop_local_socket_server();
-    ret
-}
-
-fn ensure_local_socket_server_started() -> bool {
-    start_local_socket_server_inner()
-}
-
-fn maybe_stop_local_socket_server() {
-    let no_local_instances = INSTANCE_MANAGER.list_network_instance_ids().is_empty();
-    let no_web_clients = WEB_CLIENTS
-        .lock()
-        .map(|guard| guard.is_empty())
-        .unwrap_or(false);
-    if no_local_instances && no_web_clients {
-        let _ = stop_local_socket_server_inner();
-    }
+        })
 }
 
 fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
-    if INSTANCE_MANAGER
-        .list_network_instance_ids()
-        .iter()
-        .next()
-        .is_some()
-    {
-        hilog_error!("[Rust] there is a running instance!");
+    if !INSTANCE_MANAGER.instance_ids().is_empty() {
+        ohrs_log_error!("[Rust] there is a running instance!");
         return false;
     }
 
     let Some(config_server_url) = config.public_server_url.clone() else {
-        hilog_error!("[Rust] public_server_url missing for config server mode");
+        ohrs_log_error!("[Rust] public_server_url missing for config server mode");
         return false;
     };
     let hooks = Arc::new(TrackedWebClientHooks::default());
@@ -175,10 +201,6 @@ fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
         .map(|mode| mode.enabled)
         .unwrap_or(false);
     let hostname = config.hostname.clone();
-
-    if !ensure_local_socket_server_started() {
-        return false;
-    }
 
     let client = ASYNC_RUNTIME.block_on(run_web_client(
         &config_server_url,
@@ -192,7 +214,7 @@ fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
     let client = match client {
         Ok(client) => client,
         Err(err) => {
-            hilog_error!("[Rust] start config server failed {}", err);
+            ohrs_log_error!("[Rust] start config server failed {}", err);
             return false;
         }
     };
@@ -206,27 +228,122 @@ fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
                     hooks,
                 },
             );
+            tun_watcher::bump_policy_revision();
             true
         }
         Err(err) => {
-            hilog_error!("[Rust] store config server client failed {}", err);
+            ohrs_log_error!("[Rust] store config server client failed {}", err);
             false
         }
     }
 }
 
-pub(crate) fn build_default_network_config_json() -> Result<String, String> {
-    let config = NetworkConfig::new_from_config(TomlConfigLoader::default())
-        .map_err(|e| format!("default_network_config failed {}", e))?;
-    serde_json::to_string(&config).map_err(|e| format!("default_network_config failed {}", e))
+fn run_config_server_client(
+    url: &str,
+    hostname: Option<String>,
+    machine_id: Option<String>,
+    secure_mode: bool,
+) -> bool {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
+        ohrs_log_error!("[Rust] config server url missing");
+        return false;
+    }
+
+    let _ = stop_web_client(PRO_CONFIG_SERVER_CLIENT_ID);
+    let hooks = Arc::new(TrackedWebClientHooks::default());
+
+    let machine_id_opts = MachineIdOptions {
+        explicit_machine_id: machine_id.filter(|value| !value.trim().is_empty()),
+        state_dir: None,
+    };
+    let client = ASYNC_RUNTIME.block_on(run_web_client(
+        trimmed_url,
+        machine_id_opts,
+        hostname.filter(|value| !value.trim().is_empty()),
+        secure_mode,
+        INSTANCE_MANAGER.clone(),
+        Some(hooks.clone()),
+    ));
+
+    let client = match client {
+        Ok(client) => client,
+        Err(err) => {
+            ohrs_log_error!("[Rust] start pro config server client failed {}", err);
+            return false;
+        }
+    };
+
+    match WEB_CLIENTS.lock() {
+        Ok(mut guard) => {
+            guard.insert(
+                PRO_CONFIG_SERVER_CLIENT_ID.to_string(),
+                ManagedWebClient {
+                    _client: client,
+                    hooks,
+                },
+            );
+            tun_watcher::bump_policy_revision();
+            true
+        }
+        Err(err) => {
+            ohrs_log_error!("[Rust] store pro config server client failed {}", err);
+            false
+        }
+    }
 }
 
-fn convert_toml_to_network_config_inner(toml_text: &str) -> Result<String, String> {
-    let config = NetworkConfig::new_from_config(
-        TomlConfigLoader::new_from_str(toml_text).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    serde_json::to_string(&config).map_err(|e| e.to_string())
+fn pro_config_server_client_connected() -> bool {
+    WEB_CLIENTS
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .get(PRO_CONFIG_SERVER_CLIENT_ID)
+                .map(|managed| managed._client.is_connected())
+        })
+        .unwrap_or(false)
+}
+
+fn drain_config_server_events_inner() -> Vec<serde_json::Value> {
+    let Ok(guard) = WEB_CLIENTS.lock() else {
+        return Vec::new();
+    };
+    let Some(managed) = guard.get(PRO_CONFIG_SERVER_CLIENT_ID) else {
+        return Vec::new();
+    };
+    let Ok(mut events) = managed.hooks.events.lock() else {
+        return Vec::new();
+    };
+    events.drain(..).collect()
+}
+
+fn stop_runtime_inner() -> bool {
+    let web_keys: Vec<String> = WEB_CLIENTS
+        .lock()
+        .map(|guard| guard.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut ok = true;
+    for key in web_keys {
+        let _ = stop_web_client(&key);
+    }
+    let ids = INSTANCE_MANAGER.instance_ids();
+    if !ids.is_empty() {
+        ok = ASYNC_RUNTIME
+            .block_on(INSTANCE_MANAGER.delete_network_instances(ids))
+            .map(|_| true)
+            .unwrap_or_else(|err| {
+                ohrs_log_error!("[Rust] stop runtime instances failed {}", err);
+                false
+            })
+            && ok;
+    }
+    clear_all_runtime_config_snapshots();
+    local_dns::stop_all_sync();
+    tun_watcher::clear_virtual_tun_fd();
+    tun_watcher::bump_policy_revision();
+    trim_memory_inner();
+    ok
 }
 
 fn parse_network_config_inner(cfg_json: &str) -> bool {
@@ -236,53 +353,62 @@ fn parse_network_config_inner(cfg_json: &str) -> bool {
         .is_some()
 }
 
-pub(crate) fn run_network_instance_from_json(cfg_json: &str) -> bool {
+pub(crate) fn run_network_instance_from_json(cfg_json: &str, display_name: Option<String>) -> bool {
     let config = match serde_json::from_str::<NetworkConfig>(cfg_json) {
         Ok(cfg) => cfg,
         Err(e) => {
-            hilog_error!("[Rust] parse config failed {}", e);
+            ohrs_log_error!("[Rust] parse config failed {}", e);
             return false;
         }
     };
 
     if is_config_server_config(&config) {
         let Some(config_id) = config.instance_id.as_deref() else {
-            hilog_error!("[Rust] config server config missing instance id");
+            ohrs_log_error!("[Rust] config server config missing instance id");
             return false;
         };
-        return run_config_server_instance(config_id, &config);
+        let started = run_config_server_instance(config_id, &config);
+        if started {
+            let label = display_name
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| config_id.to_string());
+            cache_runtime_config_snapshot(config_id.to_string(), label, config);
+        }
+        return started;
     }
 
     let cfg = match config.gen_config() {
         Ok(toml) => toml,
         Err(e) => {
-            hilog_error!("[Rust] parse config failed {}", e);
+            ohrs_log_error!("[Rust] parse config failed {}", e);
             return false;
         }
     };
 
-    if !INSTANCE_MANAGER.list_network_instance_ids().is_empty() {
-        hilog_error!("[Rust] there is a running instance!");
-        return false;
-    }
-
-    if !ensure_local_socket_server_started() {
+    if !INSTANCE_MANAGER.instance_ids().is_empty() {
+        ohrs_log_error!("[Rust] there is a running instance!");
         return false;
     }
 
     let inst_id = cfg.get_id();
-    if INSTANCE_MANAGER
-        .list_network_instance_ids()
-        .contains(&inst_id)
-    {
-        hilog_error!("[Rust] instance {} already exists", inst_id);
+    let tun_enabled = !cfg.get_flags().no_tun;
+    if INSTANCE_MANAGER.instance_ids().contains(&inst_id) {
+        ohrs_log_error!("[Rust] instance {} already exists", inst_id);
         return false;
     }
 
-    match INSTANCE_MANAGER.run_network_instance(cfg, false, ConfigFileControl::STATIC_CONFIG) {
-        Ok(_) => true,
+    match INSTANCE_MANAGER.run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG) {
+        Ok(_) => {
+            let label = display_name
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| inst_id.to_string());
+            cache_runtime_config_snapshot(inst_id.to_string(), label, config);
+            tun_watcher::spawn_instance_watcher(inst_id, tun_enabled);
+            let _ = local_dns::refresh_all_sync();
+            true
+        }
         Err(err) => {
-            hilog_error!("[Rust] start_kernel failed for {}: {}", inst_id, err);
+            ohrs_log_error!("[Rust] start_kernel failed for {}: {}", inst_id, err);
             false
         }
     }
@@ -292,204 +418,189 @@ fn parse_instance_uuid(config_id: &str) -> Option<Uuid> {
     match Uuid::parse_str(config_id) {
         Ok(uuid) => Some(uuid),
         Err(err) => {
-            hilog_error!("[Rust] invalid config_id {}: {}", config_id, err);
+            ohrs_log_error!("[Rust] invalid config_id {}: {}", config_id, err);
             None
         }
     }
 }
 
-#[napi]
-pub fn init_config_store(root_dir: String) -> bool {
-    exports::config_api::init_config_store(root_dir)
+fn trim_memory_inner() -> bool {
+    platform::logging::log_manager::trim_memory_lines();
+    flush_runtime_allocators();
+    true
 }
 
-#[napi]
-pub fn list_configs() -> String {
-    exports::config_api::list_configs()
+#[cfg_attr(not(test), napi)]
+pub fn get_network_config_schema_json() -> String {
+    read_network_config_schema_json().to_string()
 }
 
-#[napi]
-pub fn get_config_display_name_by_id(config_id: String) -> Option<String> {
-    get_config_display_name(&config_id)
-}
-
-#[napi]
-pub fn save_config(config_id: String, display_name: String, config_json: String) -> bool {
-    exports::config_api::save_config(config_id, display_name, config_json)
-}
-
-#[napi]
-pub fn create_config(config_id: String, display_name: String) -> bool {
-    exports::config_api::create_config(config_id, display_name)
-}
-
-#[napi]
-pub fn rename_stored_config(config_id: String, display_name: String) -> bool {
-    config::storage::config_meta::set_config_display_name(config_id, display_name).is_some()
-}
-
-#[napi]
-pub fn delete_stored_config_meta(config_id: String) -> bool {
-    exports::config_api::delete_stored_config_meta(config_id)
-}
-
-#[napi]
-pub fn get_config(config_id: String) -> Option<String> {
-    exports::config_api::get_config(config_id)
-}
-
-#[napi]
-pub fn get_default_config() -> Option<String> {
-    exports::config_api::get_default_config()
-}
-
-#[napi]
-pub fn get_config_field(config_id: String, field: String) -> Option<String> {
-    exports::config_api::get_config_field(config_id, field)
-}
-
-#[napi]
-pub fn set_config_field(config_id: String, field: String, json_value: String) -> bool {
-    exports::config_api::set_config_field(config_id, field, json_value)
-}
-
-#[napi]
-pub fn import_toml(toml_text: String, display_name: Option<String>) -> Option<String> {
-    exports::config_api::import_toml(toml_text, display_name)
-}
-
-#[napi]
-pub fn export_toml(config_id: String) -> Option<String> {
-    exports::config_api::export_toml(config_id)
-}
-
-#[napi]
-pub fn export_config_store_snapshot(target_path: String) -> bool {
-    exports::config_api::export_config_store_snapshot(target_path)
-}
-
-#[napi]
-pub fn import_config_store_snapshot(source_path: String) -> bool {
-    exports::config_api::import_config_store_snapshot(source_path)
-}
-
-#[napi]
-pub fn start_kernel(config_id: String) -> bool {
-    exports::runtime_api::start_kernel(config_id, start_kernel_with_config_id)
-}
-
-#[napi]
-pub fn stop_kernel(config_id: String) -> bool {
-    exports::runtime_api::stop_kernel(
-        config_id,
-        stop_web_client,
-        parse_instance_uuid,
-        maybe_stop_local_socket_server,
-    )
-}
-
-#[napi]
-pub fn stop_network_instance(config_ids: Vec<String>) -> bool {
-    exports::runtime_api::stop_network_instance(config_ids, stop_kernel)
-}
-
-#[napi]
-pub fn easytier_version() -> String {
-    EASYTIER_VERSION.to_string()
-}
-
-#[napi]
-pub fn default_network_config() -> String {
-    get_default_config().unwrap_or_else(|| "{}".to_string())
-}
-
-#[napi]
-pub fn convert_toml_to_network_config(toml_text: String) -> String {
-    convert_toml_to_network_config_inner(&toml_text).unwrap_or_else(|err| format!("ERROR: {err}"))
-}
-
-#[napi]
-pub fn parse_network_config(cfg_json: String) -> bool {
-    parse_network_config_inner(&cfg_json)
-}
-
-#[napi]
-pub fn run_network_instance(cfg_json: String) -> bool {
-    run_network_instance_from_json(&cfg_json)
-}
-
-#[napi]
-pub fn collect_network_infos() -> Vec<KeyValuePair> {
-    exports::runtime_api::collect_network_infos()
-}
-
-#[napi]
-pub fn set_tun_fd(config_id: String, fd: i32) -> bool {
-    exports::runtime_api::set_tun_fd(config_id, fd, parse_instance_uuid)
-}
-
-#[napi]
-pub fn get_network_config_schema() -> NetworkConfigSchema {
-    build_network_config_schema()
-}
-
-#[napi]
+#[cfg_attr(not(test), napi)]
 pub fn get_network_config_field_mappings() -> Vec<ConfigFieldMapping> {
     build_network_config_field_mappings()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exported_plain_object_schema_contains_core_networkconfig_metadata() {
-        let schema = get_network_config_schema();
-        assert_eq!(schema.name, "NetworkConfig");
-        assert_eq!(schema.node_kind, "schema");
-        assert!(
-            schema
-                .children
-                .iter()
-                .any(|field| field.name == "network_name")
-        );
-        let secure_mode = schema
-            .children
-            .iter()
-            .find(|field| field.name == "secure_mode")
-            .expect("secure_mode field");
-        assert!(
-            secure_mode
-                .children
-                .iter()
-                .any(|field| field.name == "enabled")
-        );
-    }
+#[cfg_attr(not(test), napi)]
+pub fn get_default_config() -> Option<String> {
+    exports::config_api::get_default_config()
 }
 
-#[napi]
-pub fn get_runtime_snapshot() -> RuntimeAggregateState {
-    exports::runtime_api::get_runtime_snapshot()
+#[cfg_attr(not(test), napi)]
+pub fn default_network_config() -> String {
+    get_default_config().unwrap_or_else(|| "{}".to_string())
 }
 
-pub(crate) fn get_runtime_snapshot_inner() -> RuntimeAggregateState {
-    exports::runtime_api::get_runtime_snapshot_inner()
+#[cfg_attr(not(test), napi)]
+pub fn normalize_network_config(cfg_json: String, config_id: Option<String>) -> String {
+    exports::config_api::normalize_network_config(&cfg_json, config_id.as_deref())
+        .unwrap_or_else(|err| format!("ERROR: {err}"))
 }
 
-#[napi]
-pub fn build_config_share_link(config_id: String, only_start: Option<bool>) -> Option<String> {
-    build_config_share_link_inner(&config_id, None, only_start.unwrap_or(false))
+#[cfg_attr(not(test), napi)]
+pub fn parse_network_config(cfg_json: String) -> bool {
+    parse_network_config_inner(&cfg_json)
 }
 
-#[napi]
+#[cfg_attr(not(test), napi)]
+pub fn convert_toml_to_network_config(toml_text: String) -> String {
+    exports::config_api::convert_toml_to_network_config(&toml_text)
+        .unwrap_or_else(|err| format!("ERROR: {err}"))
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn convert_network_config_to_toml(cfg_json: String) -> String {
+    exports::config_api::convert_network_config_to_toml(&cfg_json)
+        .unwrap_or_else(|err| format!("ERROR: {err}"))
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn build_config_share_link_from_json(
+    cfg_json: String,
+    display_name: Option<String>,
+    only_start: Option<bool>,
+) -> Option<String> {
+    build_config_share_link_inner(&cfg_json, display_name, only_start.unwrap_or(false))
+}
+
+#[cfg_attr(not(test), napi)]
 pub fn parse_config_share_link(share_link: String) -> Option<SharedConfigLinkPayload> {
     parse_config_share_link_inner(&share_link)
 }
 
-#[napi]
-pub fn import_config_share_link(
-    share_link: String,
-    display_name_override: Option<String>,
-) -> Option<String> {
-    import_config_share_link_inner(&share_link, display_name_override)
+#[cfg_attr(not(test), napi)]
+pub fn run_network_instance(cfg_json: String, display_name: Option<String>) -> bool {
+    run_network_instance_from_json(&cfg_json, display_name)
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn stop_kernel(config_id: String) -> bool {
+    exports::runtime_api::stop_kernel(config_id, stop_web_client, parse_instance_uuid)
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn stop_network_instance(config_ids: Vec<String>) -> bool {
+    exports::runtime_api::stop_network_instance(config_ids, stop_kernel)
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn start_config_server_client(
+    url: String,
+    hostname: Option<String>,
+    machine_id: Option<String>,
+    secure_mode: Option<bool>,
+) -> bool {
+    run_config_server_client(&url, hostname, machine_id, secure_mode.unwrap_or(false))
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn stop_config_server_client() -> bool {
+    stop_web_client(PRO_CONFIG_SERVER_CLIENT_ID)
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn is_config_server_client_connected() -> bool {
+    pro_config_server_client_connected()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn stop_runtime() -> bool {
+    stop_runtime_inner()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn drain_config_server_events() -> String {
+    serde_json::to_string(&drain_config_server_events_inner()).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn collect_runtime_state_json() -> String {
+    serde_json::to_string(&collect_runtime_state_inner()).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn easytier_version() -> String {
+    EASYTIER_VERSION.to_string()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn collect_network_infos() -> Vec<KeyValuePair> {
+    exports::runtime_api::collect_network_infos()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn set_tun_fd(config_id: String, fd: i32) -> bool {
+    exports::runtime_api::set_tun_fd(config_id, fd, parse_instance_uuid)
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn set_virtual_tun_fd(fd: i32) -> bool {
+    tun_watcher::set_virtual_tun_fd(fd);
+    true
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn get_policy_revision() -> i64 {
+    tun_watcher::policy_revision()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn get_topology_revision() -> i64 {
+    tun_watcher::topology_revision()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn trim_memory() -> bool {
+    trim_memory_inner()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn set_socket_protect_enabled(enabled: bool) -> String {
+    let state = socket_protector::set_socket_protect_enabled(enabled);
+    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn get_socket_protect_state_json() -> String {
+    let state = socket_protector::socket_protect_state();
+    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn refresh_physical_network() -> i32 {
+    socket_protector::refresh_physical_network()
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn set_custom_dns_servers(servers: Vec<String>) {
+    local_dns::set_custom_dns_servers(servers);
+}
+
+#[cfg_attr(not(test), napi)]
+pub fn get_local_dns_state_json() -> String {
+    let state = local_dns::local_dns_state();
+    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub(crate) fn collect_runtime_state_inner() -> RuntimeAggregateState {
+    exports::runtime_api::collect_runtime_state()
 }

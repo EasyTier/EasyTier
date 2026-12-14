@@ -16,6 +16,8 @@ RUN ARTIFACT_ARCH=""; \
         ARTIFACT_ARCH="aarch64"; \
     elif [ "$TARGETPLATFORM" = "linux/riscv64" ]; then \
         ARTIFACT_ARCH="riscv64"; \
+    elif [ "$TARGETPLATFORM" = "linux/ppc64le" ]; then \
+        ARTIFACT_ARCH="ppc64le"; \
     else \
         echo "Unsupported architecture: $TARGETPLATFORM"; \
         exit 1; \
@@ -41,5 +43,8 @@ EXPOSE 11011/udp
 EXPOSE 11011/tcp
 # wss
 EXPOSE 11012/tcp
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=5 \
+    CMD ["/usr/local/bin/easytier-cli", "--rpc-portal", "127.0.0.1:15888", "--output", "json", "node", "info"]
 
 ENTRYPOINT ["/sbin/tini", "--", "easytier-core"]

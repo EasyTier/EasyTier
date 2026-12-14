@@ -1,3 +1,4 @@
+use oauth2_reqwest::ReqwestClient;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,9 +8,10 @@ use subtle::ConstantTimeEq;
 use axum::Router;
 use axum::routing::get;
 use openidconnect::core::{
-    CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey,
-    CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
-    CoreRevocableToken, CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
+    CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreIdTokenVerifier,
+    CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata, CoreRevocableToken, CoreRevocationErrorResponse,
+    CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
     Client, ClientId, ClientSecret, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet,
@@ -145,6 +147,14 @@ pub struct OidcOptions {
     )]
     pub oidc_scopes: Vec<String>,
 
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        help = t!("cli.oidc_extra_audiences").to_string()
+    )]
+    pub oidc_extra_audiences: Vec<String>,
+
     #[arg(long, help = t!("cli.oidc_redirect_url").to_string())]
     pub oidc_redirect_url: Option<String>,
 
@@ -164,6 +174,7 @@ impl OidcOptions {
             || self.oidc_frontend_base_url.is_some()
             || self.oidc_username_claim != "preferred_username"
             || self.oidc_scopes != DEFAULT_OIDC_SCOPES
+            || !self.oidc_extra_audiences.is_empty()
             || self.oidc_disable_pkce
     }
 }
@@ -177,9 +188,10 @@ pub struct OidcConfig {
     pub redirect_url: Option<RedirectUrl>,
     pub username_claim: String,
     pub scopes: Vec<String>,
+    extra_audiences: Vec<String>,
     pub pkce_enabled: bool,
     pub frontend_base_url: Option<String>,
-    pub http_client: Option<reqwest::Client>,
+    pub http_client: Option<ReqwestClient>,
     cached_client: Option<Arc<ConfiguredAppClient>>,
 }
 
@@ -196,6 +208,7 @@ impl OidcConfig {
                 .iter()
                 .map(|scope| scope.to_string())
                 .collect(),
+            extra_audiences: Vec::new(),
             pkce_enabled: false,
             frontend_base_url: None,
             http_client: None,
@@ -210,6 +223,7 @@ impl OidcConfig {
             oidc_client_secret,
             oidc_username_claim,
             oidc_scopes,
+            oidc_extra_audiences,
             oidc_redirect_url,
             oidc_disable_pkce,
             oidc_frontend_base_url,
@@ -223,10 +237,14 @@ impl OidcConfig {
         if oidc_username_claim.trim().is_empty() {
             return Err(anyhow::anyhow!("--oidc-username-claim cannot be empty"));
         }
-        let http_client = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        // OIDC configuration can also be created outside the web entry point.
+        easytier::utils::init_crypto_provider();
+        let http_client = ReqwestClient::from(
+            reqwest::ClientBuilder::new()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()?,
+        );
 
         let issuer_url = oidc_issuer_url.ok_or_else(|| {
             anyhow::anyhow!("--oidc-issuer-url is required when using OIDC authentication")
@@ -264,6 +282,7 @@ impl OidcConfig {
             redirect_url: Some(redirect_url),
             username_claim: oidc_username_claim,
             scopes: normalize_oidc_scopes(&oidc_scopes),
+            extra_audiences: oidc_extra_audiences,
             pkce_enabled: !oidc_disable_pkce,
             frontend_base_url: oidc_frontend_base_url,
             http_client: Some(http_client),
@@ -274,6 +293,15 @@ impl OidcConfig {
     pub fn client(&self) -> Option<&ConfiguredAppClient> {
         self.cached_client.as_deref()
     }
+}
+
+fn with_extra_audiences<'a>(
+    verifier: CoreIdTokenVerifier<'a>,
+    extra_audiences: &'a [String],
+) -> CoreIdTokenVerifier<'a> {
+    verifier.set_other_audience_verifier_fn(move |aud| {
+        extra_audiences.iter().any(|id| id == aud.as_str())
+    })
 }
 
 pub fn router() -> Router<AppStateInner> {
@@ -418,7 +446,7 @@ mod route {
         Extension(oidc): Extension<OidcConfig>,
         Query(params): Query<CallbackParams>,
         session: tower_sessions::Session,
-        mut auth_session: AuthSession,
+        auth_session: AuthSession,
     ) -> Response {
         if !oidc.enabled {
             return (
@@ -571,7 +599,9 @@ mod route {
             }
         };
 
-        let claims = match id_token.claims(&client.id_token_verifier(), &Nonce::new(stored_nonce)) {
+        let id_token_verifier =
+            super::with_extra_audiences(client.id_token_verifier(), &oidc.extra_audiences);
+        let claims = match id_token.claims(&id_token_verifier, &Nonce::new(stored_nonce)) {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("Failed to verify ID token: {:?}", e);
@@ -584,7 +614,6 @@ mod route {
         };
 
         if let Some(expected_at_hash) = claims.access_token_hash() {
-            let id_token_verifier = client.id_token_verifier();
             let (Ok(signing_alg), Ok(signing_key)) = (
                 id_token.signing_alg(),
                 id_token.signing_key(&id_token_verifier),
@@ -657,7 +686,7 @@ mod route {
         };
 
         let user = match auth_session
-            .backend
+            .backend()
             .find_or_create_oidc_user(&username)
             .await
         {
@@ -695,6 +724,247 @@ mod route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reqwest_adapter_supports_discovery_and_token_exchange() {
+        use axum::{
+            Form, Json,
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse, Redirect},
+            routing::post,
+        };
+        use openidconnect::{AuthorizationCode, OAuth2TokenResponse, RequestTokenError};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::task::AbortOnDropHandle;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        });
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let hits = redirect_hits.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async move { Json(metadata) }),
+            )
+            .route("/jwks", get(|| async { Json(json!({ "keys": [] })) }))
+            .route(
+                "/token",
+                post(
+                    |headers: HeaderMap, Form(form): Form<HashMap<String, String>>| async move {
+                        assert_eq!(
+                            headers["authorization"],
+                            "Basic dGVzdC1jbGllbnQ6dGVzdC1zZWNyZXQ="
+                        );
+                        assert_eq!(form["grant_type"], "authorization_code");
+                        assert_eq!(form["redirect_uri"], "http://localhost/callback");
+                        match form["code"].as_str() {
+                            "valid" => Json(json!({
+                                "access_token": "test-access-token",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            }))
+                            .into_response(),
+                            "redirect" => Redirect::temporary("/unexpected").into_response(),
+                            _ => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": "invalid_grant" })),
+                            )
+                                .into_response(),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/unexpected",
+                post(move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "access_token": "unexpected", "token_type": "Bearer" }))
+                }),
+            );
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+
+        let config = OidcConfig::from_params(OidcOptions {
+            oidc_issuer_url: Some(issuer),
+            oidc_client_id: Some("test-client".to_owned()),
+            oidc_client_secret: Some("test-secret".to_owned()),
+            oidc_username_claim: "preferred_username".to_owned(),
+            oidc_scopes: vec!["openid".to_owned()],
+            oidc_extra_audiences: vec![],
+            oidc_redirect_url: Some("http://localhost/callback".to_owned()),
+            oidc_disable_pkce: false,
+            oidc_frontend_base_url: None,
+        })
+        .await
+        .unwrap();
+        let client = config.client().unwrap();
+        let http_client = config.http_client.as_ref().unwrap();
+        let token = client
+            .exchange_code(AuthorizationCode::new("valid".to_owned()))
+            .unwrap()
+            .request_async(http_client)
+            .await
+            .unwrap();
+        assert_eq!(token.access_token().secret(), "test-access-token");
+        assert_eq!(token.expires_in(), Some(Duration::from_secs(3600)));
+
+        let error = client
+            .exchange_code(AuthorizationCode::new("invalid".to_owned()))
+            .unwrap()
+            .request_async(http_client)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RequestTokenError::ServerResponse(ref response)
+            if response.error() == &CoreErrorResponseType::InvalidGrant)
+        );
+
+        assert!(
+            client
+                .exchange_code(AuthorizationCode::new("redirect".to_owned()))
+                .unwrap()
+                .request_async(http_client)
+                .await
+                .is_err()
+        );
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rsa_id_tokens_require_valid_signature_nonce_and_audience() {
+        use CoreJwsSigningAlgorithm::{
+            RsaSsaPkcs1V15Sha256, RsaSsaPkcs1V15Sha384, RsaSsaPkcs1V15Sha512,
+        };
+        use chrono::DateTime;
+        use openidconnect::core::{CoreIdToken, CoreJsonWebKeySet};
+        use openidconnect::{ClaimsVerificationError, Nonce, SignatureVerificationError};
+
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            jwks: CoreJsonWebKeySet,
+            tokens: [String; 3],
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../tests/fixtures/rsa-id-tokens.json")).unwrap();
+        let nonce = Nonce::new("test-nonce".into());
+        for (encoded, alg) in fixture.tokens.iter().zip([
+            RsaSsaPkcs1V15Sha256,
+            RsaSsaPkcs1V15Sha384,
+            RsaSsaPkcs1V15Sha512,
+        ]) {
+            let verifier = |client_id: &str| {
+                let verifier = CoreIdTokenVerifier::new_public_client(
+                    ClientId::new(client_id.into()),
+                    IssuerUrl::new("https://issuer.example".into()).unwrap(),
+                    fixture.jwks.clone(),
+                )
+                .set_allowed_algs([alg.clone()])
+                .set_time_fn(|| DateTime::from_timestamp(1_700_000_060, 0).unwrap());
+                with_extra_audiences(verifier, &[])
+            };
+            let client = verifier("client");
+            let token: CoreIdToken = encoded.parse().unwrap();
+            token.claims(&client, &nonce).unwrap();
+            assert!(matches!(
+                token.claims(&client, &Nonce::new("other-nonce".into())),
+                Err(ClaimsVerificationError::InvalidNonce(_))
+            ));
+            assert!(matches!(
+                token.claims(&verifier("other-client"), &nonce),
+                Err(ClaimsVerificationError::InvalidAudience(_))
+            ));
+
+            let (signed_claims, signature) = encoded.rsplit_once('.').unwrap();
+            let first = if signature.starts_with('A') { 'B' } else { 'A' };
+            let tampered: CoreIdToken = format!("{signed_claims}.{first}{}", &signature[1..])
+                .parse()
+                .unwrap();
+            assert!(matches!(
+                tampered.claims(&client, &nonce),
+                Err(ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::CryptoError(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn extra_audiences_require_client_id_and_trust_for_every_other_audience() {
+        use chrono::Utc;
+        use clap::Parser;
+        use openidconnect::core::{CoreHmacKey, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet};
+        use openidconnect::{
+            Audience, ClaimsVerificationError, Nonce, StandardClaims, SubjectIdentifier,
+        };
+
+        let issuer = IssuerUrl::new("https://issuer.example".into()).unwrap();
+        let alg = CoreJwsSigningAlgorithm::HmacSha256;
+        let verifier = CoreIdTokenVerifier::new_confidential_client(
+            ClientId::new("client".into()),
+            ClientSecret::new("test-secret".into()),
+            issuer.clone(),
+            CoreJsonWebKeySet::default(),
+        )
+        .set_allowed_algs([alg.clone()]);
+        let nonce = Nonce::new_random();
+        let now = Utc::now();
+        let default = crate::Cli::try_parse_from(["easytier-web"]).unwrap().oidc;
+        let configured = crate::Cli::try_parse_from([
+            "easytier-web",
+            "--oidc-extra-audiences",
+            "project,other-client",
+        ])
+        .unwrap()
+        .oidc;
+        for (trusted, audiences, accept) in [
+            (&default, vec!["client"], true),
+            (&default, vec!["client", "project"], false),
+            (&configured, vec!["client", "project", "other-client"], true),
+            (&configured, vec!["project"], false),
+            (&configured, vec!["client", "project", "unknown"], false),
+        ] {
+            let token = CoreIdToken::new(
+                CoreIdTokenClaims::new(
+                    issuer.clone(),
+                    audiences
+                        .iter()
+                        .map(|&id| Audience::new(id.into()))
+                        .collect(),
+                    now + chrono::Duration::minutes(5),
+                    now,
+                    StandardClaims::new(SubjectIdentifier::new("user".into())),
+                    Default::default(),
+                )
+                .set_nonce(Some(nonce.clone())),
+                &CoreHmacKey::new("test-secret"),
+                alg.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            let verifier = with_extra_audiences(verifier.clone(), &trusted.oidc_extra_audiences);
+            let result = token.claims(&verifier, &nonce);
+            if accept {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(ClaimsVerificationError::InvalidAudience(_))),
+                    "{audiences:?}: {result:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_dot_path_to_json_pointer() {

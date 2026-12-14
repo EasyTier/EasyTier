@@ -1,46 +1,57 @@
 [package]
 name = "easytier-ohrs"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
-crate-type=["cdylib"]
+crate-type = ["cdylib"]
 
 [dependencies]
-async-trait = "0.1"
-base64 = "0.22"
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+easytier = { workspace = true, default-features = false, features = [
+    "dhcp-ipv4",
+    "endpoint-discovery",
+    "icmp-proxy",
+    "kcp",
+    "logging",
+    "management",
+    "proxy-cidr-monitor",
+    "quic",
+    "ring-crypto",
+    "smoltcp",
+    "tcp-hole-punch",
+    "tun",
+    "web-client",
+    "websocket",
+    "zstd",
+] }
+easytier-core = { workspace = true, features = ["proxy-packet"] }
+easytier-proto = { workspace = true, features = [
+    "api",
+    "core",
+    "json-rpc",
+] }
 flate2 = "1.1"
-gethostname = "1.1"
-ohos-hilog-binding = {version = "*", features = ["redirect"]}
-easytier = { path = "../../easytier" }
+gethostname.workspace = true
+hickory-proto = { version = "0.25.2", default-features = false, features = ["text-parsing"] }
+ipnet = "2.10"
 napi-derive-ohos = "1.1"
 napi-ohos = { version = "1.1", default-features = false, features = [
     "serde-json",
     "latin1",
-    "chrono_date",
-    "object_indexmap",
-    "tokio",
-    "async",
-    "tokio_rt",
-    "tokio_macros",
-    "tokio_io_util",
-    "deferred_trace",
     "napi8",
-    "node_version_detect",
-    "web_stream",
 ] }
-once_cell = "1.21.3"
-ipnet = "2.10"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.125"
-prost-reflect = { version = "0.14.5", default-features = false, features = ["derive"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-tracing-subscriber = "0.3.19"
-tracing-core = "0.1.33"
-tracing = "0.1.41"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-url = "2.5"
-uuid = { version = "1.5.0", features = [
+once_cell.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, default-features = false, features = ["registry"] }
+url.workspace = true
+uuid = { workspace = true, features = [
     "v4",
     "fast-rng",
     "macro-diagnostics",
@@ -48,14 +59,8 @@ uuid = { version = "1.5.0", features = [
 ] }
 
 [build-dependencies]
+easytier-proto = { workspace = true, default-features = false }
 napi-build-ohos = "1.1"
-[profile.dev]
-panic = "unwind"
-debug = true
-
-[profile.release]
-panic = "abort"
-lto = true
-codegen-units = 1
-opt-level = 3
-strip = true
+prost-reflect = "0.16.4"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
