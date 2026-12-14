@@ -10,14 +10,9 @@ type ConnectorEnvironment interface {
 	LocalAddrForRemote(context.Context, *net.UDPAddr, SocketContext) (net.Addr, error)
 }
 
-// EnvironmentSnapshot is the host-observed network state captured when an
-// EasyTier instance is created. Core remains responsible for all policy
-// decisions made from these facts.
-//
-// TODO: Split static declarations from dynamic network facts and add a
-// versioned, event-driven host ABI update path. This snapshot is currently
-// frozen at CreateInstance, so long-lived instances do not observe interface,
-// address, or preferred-source changes.
+// EnvironmentSnapshot is the host-observed network state supplied at instance
+// creation or replaced by Instance.UpdateEnvironment. Core owns the connection
+// policy applied to these facts.
 type EnvironmentSnapshot struct {
 	PublicIPv4           *netip.Addr
 	InterfaceIPv4s       []netip.Addr

@@ -989,6 +989,7 @@ async fn reconcile_desired_runtime_configs(
             }
         };
 
+        let desired_config = config_for_core(desired_config, &round.req);
         let action_result = if should_reconcile_running_web_config {
             reconcile_running_web_config(
                 context,
@@ -1060,6 +1061,17 @@ async fn reconcile_desired_runtime_configs(
     }
 
     outcome
+}
+
+// Only project the runtime copy. The stored Web config retains comments for
+// the editor and for the first reconcile after a core upgrade.
+fn config_for_core(mut config: NetworkConfig, heartbeat: &HeartbeatRequest) -> NetworkConfig {
+    if !heartbeat.support_port_forward_comments {
+        for forward in &mut config.port_forwards {
+            forward.comment = None;
+        }
+    }
+    config
 }
 
 async fn reconcile_running_web_config(
@@ -1691,6 +1703,7 @@ mod tests {
 
     fn port_forward(bind_port: u32, dst_port: u32) -> PortForwardConfig {
         PortForwardConfig {
+            comment: None,
             bind_ip: "127.0.0.1".to_string(),
             bind_port,
             dst_ip: "10.144.0.1".to_string(),
@@ -2224,6 +2237,32 @@ mod tests {
             .expect("prepare action");
 
         assert!(action.is_none());
+    }
+
+    #[test]
+    fn legacy_port_forward_readback_converges_until_core_upgrade() {
+        let observed = config_with_port_forwards(vec![port_forward(8000, 80)]);
+        let mut saved = observed.clone();
+        saved.port_forwards[0].comment = Some("Admin".into());
+        let mut cache = SessionRuntimeConfigCache::default();
+        let legacy = config_for_core(saved.clone(), &HeartbeatRequest::default());
+        remember_if_runtime_matches_desired("managed", &legacy, observed, &mut cache, true)
+            .unwrap();
+        assert!(matches!(
+            cache.plan("managed", legacy, true, true).unwrap(),
+            Some(runtime_reconcile::RuntimeReconcileAction::Unchanged(_))
+        ));
+        let upgraded = config_for_core(
+            saved,
+            &HeartbeatRequest {
+                support_port_forward_comments: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            cache.plan("managed", upgraded, true, true).unwrap(),
+            Some(runtime_reconcile::RuntimeReconcileAction::Patch(_))
+        ));
     }
 
     #[test]
