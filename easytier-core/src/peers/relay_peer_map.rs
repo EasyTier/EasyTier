@@ -828,6 +828,13 @@ mod tests {
             self.flags.clone()
         }
 
+        fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            crate::peers::context::secret_proof_from_secret(
+                self.network_identity.network_secret.as_ref()?,
+                challenge,
+            )
+        }
+
         fn is_credential_trusted(&self, pubkey: &[u8], network: &str) -> bool {
             network == self.network_identity.network_name
                 && self.trusted_credential.lock().unwrap().as_deref() == Some(pubkey)
@@ -1011,6 +1018,80 @@ mod tests {
                 .push((msg, dst_peer_id, policy));
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn credential_direct_and_relay_share_datagram_state() {
+        use crate::peers::conn::peer_conn::PeerConn;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let mut credential = relay_test_context(1);
+        credential.0.network_identity = NetworkIdentity::new_credential("test".into());
+        let admin = relay_test_context(2);
+        *admin.0.trusted_credential.lock().unwrap() = Some(credential.1.clone());
+        let (client, server, _, _) = relay_pair_with_contexts(credential, admin);
+        let (left, right) = create_ring_tunnel_pair();
+        let mut direct = PeerConn::new(
+            1,
+            client.context.clone(),
+            left,
+            client.peer_session_store.clone(),
+        );
+        let mut incoming = PeerConn::new(
+            2,
+            server.context.clone(),
+            right,
+            server.peer_session_store.clone(),
+        );
+        let (sent, received) = tokio::join!(
+            direct.do_handshake_as_client(),
+            incoming.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        direct.commit_session(&client.context).unwrap();
+        incoming.commit_session(&server.context).unwrap();
+        let key = SessionKey::new("test".into(), 2);
+        let store = &client.peer_session_store;
+        assert!(store.get(&key).is_none());
+        assert!(store.generation(&key).is_none());
+        assert!(store.reject_downgrade(&key).is_ok());
+
+        let active = direct.session_for_test();
+        let responder = incoming.session_for_test();
+        let mut received = ZCPacket::new_with_payload(b"direct reply");
+        received.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        responder.encrypt_payload(2, 1, &mut received).unwrap();
+        let mut replay = received.clone();
+        active.decrypt_payload(2, 1, &mut received).unwrap();
+        assert_eq!(received.payload(), b"direct reply");
+
+        let mut sent = ZCPacket::new_with_payload(b"direct request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        active.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+
+        let relay = client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(active.root_key() == relay.root_key());
+        assert!(Arc::ptr_eq(&active, &relay));
+        assert!(Arc::ptr_eq(&active, &store.get(&key).unwrap()));
+        assert!(store.reject_downgrade(&key).is_err());
+        assert_eq!(
+            relay
+                .decrypt_payload(2, 1, &mut replay)
+                .unwrap_err()
+                .to_string(),
+            "replay rejected"
+        );
+
+        let mut sent = ZCPacket::new_with_payload(b"relay request");
+        sent.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relay.encrypt_payload(1, 2, &mut sent).unwrap();
+        responder.decrypt_payload(1, 2, &mut sent).unwrap();
+        assert_eq!(sent.payload(), b"relay request");
     }
 
     #[tokio::test]
