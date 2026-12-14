@@ -278,6 +278,9 @@ core_clap:
   relay_network_blacklist:
     en: "as a shared node, foreign network names that are never served, separated by spaces or commas, wildcards allowed. e.g.: 'bad-net abuse*'"
     zh-CN: "作为共享节点时，禁止接入的非本地网络名称，用空格或逗号分隔，支持通配符，例如：'bad-net abuse*'"
+  foreign_relay_total_bps_limit:
+    en: "as a shared node, the maximum relay rate of all foreign networks together (unlike foreign-relay-bps-limit, which limits each network separately). 0 means no limit. unit: BPS (bytes per second)"
+    zh-CN: "作为共享节点时，所有非本地网络加起来的中转速率上限（与 foreign-relay-bps-limit 对每个网络分别限速不同），0 表示不限制，单位 BPS（字节每秒）"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"

@@ -7,8 +7,10 @@
 //! * a recent rate (averaged over a short sliding window) and the peak rate,
 //! * the bytes relayed in the current quota period.
 //!
-//! On top of that accounting it enforces three kinds of restriction:
+//! On top of that accounting it enforces these restrictions:
 //!
+//! * a total rate limit shared by all foreign networks together, so relaying
+//!   can never use more than a fixed share of the node's bandwidth,
 //! * a manual per-network rate limit set by the operator at runtime,
 //! * a manual ban (optionally time-limited) that disconnects the network and
 //!   rejects its new connections,
@@ -56,6 +58,8 @@ pub(crate) struct TrafficQuotaSettings {
     /// Space/comma separated network name patterns (wildcards allowed) that
     /// are never served.
     pub blacklist: String,
+    /// Configured rate shared by all foreign networks; `None` is unlimited.
+    pub total_bps: Option<u64>,
 }
 
 impl Default for TrafficQuotaSettings {
@@ -65,6 +69,7 @@ impl Default for TrafficQuotaSettings {
             period: DEFAULT_QUOTA_PERIOD,
             exceeded_bps: None,
             blacklist: String::new(),
+            total_bps: None,
         }
     }
 }
@@ -83,11 +88,16 @@ impl TrafficQuotaSettings {
             0 | u64::MAX => None,
             bps => Some(bps),
         };
+        let total_bps = match flags.foreign_relay_total_bps_limit {
+            0 | u64::MAX => None,
+            bps => Some(bps),
+        };
         Self {
             quota_bytes,
             period,
             exceeded_bps,
             blacklist: flags.relay_network_blacklist.clone(),
+            total_bps,
         }
     }
 
@@ -181,6 +191,103 @@ impl RateSampler {
     }
 }
 
+/// Point-in-time view of the limit shared by all foreign networks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TotalRelaySnapshot {
+    /// The limit in force; `None` is unlimited.
+    pub limit_bps: Option<u64>,
+    /// The limit from the node's config (`foreign_relay_total_bps_limit`).
+    pub configured_bps: Option<u64>,
+    /// Whether an operator override replaces the configured limit.
+    pub overridden: bool,
+    /// Sum of the current rate of every foreign network.
+    pub current_bps: u64,
+    /// Traffic dropped because the shared limit was exhausted.
+    pub dropped_bytes: u64,
+    pub dropped_packets: u64,
+}
+
+#[derive(Default)]
+struct TotalLimitControl {
+    configured_bps: Option<u64>,
+    /// `Some(x)` replaces the configured limit with `x` until cleared.
+    override_bps: Option<Option<u64>>,
+    applied_bps: Option<u64>,
+}
+
+impl TotalLimitControl {
+    fn effective(&self) -> Option<u64> {
+        self.override_bps.unwrap_or(self.configured_bps)
+    }
+}
+
+/// One token bucket shared by every foreign network: relay data of all of
+/// them together never exceeds the limit.
+#[derive(Default)]
+pub(crate) struct TotalRelayLimit {
+    limiter: RwLock<Option<Arc<TokenBucket>>>,
+    control: Mutex<TotalLimitControl>,
+    dropped_bytes: AtomicU64,
+    dropped_packets: AtomicU64,
+}
+
+impl TotalRelayLimit {
+    fn try_consume(&self, bytes: u64, packets: u64) -> bool {
+        match self.limiter.read().as_ref() {
+            Some(limiter) if !limiter.try_consume(bytes) => {
+                self.dropped_bytes.fetch_add(bytes, Ordering::Relaxed);
+                self.dropped_packets.fetch_add(packets, Ordering::Relaxed);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Rebuilds the bucket only when the effective limit changed, so a
+    /// steady config does not refill the bucket every tick.
+    fn apply_locked(&self, control: &mut TotalLimitControl) {
+        let effective = control.effective();
+        if effective == control.applied_bps {
+            return;
+        }
+        control.applied_bps = effective;
+        *self.limiter.write() = effective
+            .map(|bps| TokenBucket::new_from_cfg(BucketConfig::with_default_capacity(bps)));
+    }
+
+    /// Follows the node's config; called on every policy tick.
+    pub fn set_configured(&self, bps: Option<u64>) {
+        let mut control = self.control.lock();
+        control.configured_bps = bps.filter(|bps| *bps > 0);
+        self.apply_locked(&mut control);
+    }
+
+    /// Replaces the configured limit at runtime: `Some(Some(bps))` limits,
+    /// `Some(None)` removes the limit, `None` goes back to the config.
+    pub fn set_override(&self, bps: Option<Option<u64>>) {
+        let mut control = self.control.lock();
+        control.override_bps = bps.map(|bps| bps.filter(|bps| *bps > 0));
+        self.apply_locked(&mut control);
+    }
+
+    pub fn reset_counters(&self) {
+        self.dropped_bytes.store(0, Ordering::Relaxed);
+        self.dropped_packets.store(0, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, current_bps: u64) -> TotalRelaySnapshot {
+        let control = self.control.lock();
+        TotalRelaySnapshot {
+            limit_bps: control.applied_bps,
+            configured_bps: control.configured_bps,
+            overridden: control.override_bps.is_some(),
+            current_bps,
+            dropped_bytes: self.dropped_bytes.load(Ordering::Relaxed),
+            dropped_packets: self.dropped_packets.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Accounting and restrictions of one foreign network.
 pub(crate) struct NetworkTrafficState {
     relayed_bytes: AtomicU64,
@@ -193,6 +300,8 @@ pub(crate) struct NetworkTrafficState {
     peak_bps: AtomicU64,
     banned: AtomicBool,
     limiter: RwLock<Option<Arc<TokenBucket>>>,
+    /// The limit shared with every other foreign network.
+    total: Arc<TotalRelayLimit>,
     control: Mutex<ControlState>,
     rate: Mutex<RateSampler>,
 }
@@ -219,8 +328,9 @@ fn effective_limit(control: &ControlState) -> Option<u64> {
 }
 
 impl NetworkTrafficState {
-    fn new(now: SystemTime) -> Self {
+    fn new(now: SystemTime, total: Arc<TotalRelayLimit>) -> Self {
         Self {
+            total,
             relayed_bytes: AtomicU64::new(0),
             relayed_packets: AtomicU64::new(0),
             relayed_data_bytes: AtomicU64::new(0),
@@ -259,6 +369,12 @@ impl NetworkTrafficState {
             && let Some(limiter) = self.limiter.read().as_ref()
             && !limiter.try_consume(bytes)
         {
+            self.record_drop(bytes, packets);
+            return false;
+        }
+        // The shared limit comes last: a packet this network's own limit
+        // drops must not use up the budget of the other networks.
+        if is_data && !self.total.try_consume(bytes, packets) {
             self.record_drop(bytes, packets);
             return false;
         }
@@ -474,11 +590,20 @@ impl NetworkTrafficState {
 #[derive(Default)]
 pub(crate) struct ForeignNetworkTrafficPolicy {
     networks: DashMap<String, Arc<NetworkTrafficState>>,
+    total: Arc<TotalRelayLimit>,
 }
 
 impl ForeignNetworkTrafficPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates the policy with the shared limit already applied, so traffic
+    /// is limited from the first packet instead of from the first tick.
+    pub fn with_settings(settings: &TrafficQuotaSettings) -> Self {
+        let policy = Self::new();
+        policy.total.set_configured(settings.total_bps);
+        policy
     }
 
     /// The state of `network_name`, created on first use.
@@ -488,8 +613,27 @@ impl ForeignNetworkTrafficPolicy {
         }
         self.networks
             .entry(network_name.to_owned())
-            .or_insert_with(|| Arc::new(NetworkTrafficState::new(SystemTime::now())))
+            .or_insert_with(|| {
+                Arc::new(NetworkTrafficState::new(
+                    SystemTime::now(),
+                    self.total.clone(),
+                ))
+            })
             .clone()
+    }
+
+    /// See [`TotalRelayLimit::set_override`].
+    pub fn set_total_limit_override(&self, bps: Option<Option<u64>>) {
+        self.total.set_override(bps);
+    }
+
+    pub fn total_snapshot(&self) -> TotalRelaySnapshot {
+        let current_bps = self
+            .networks
+            .iter()
+            .map(|item| item.value().current_bps.load(Ordering::Relaxed))
+            .fold(0u64, u64::saturating_add);
+        self.total.snapshot(current_bps)
     }
 
     pub fn get(&self, network_name: &str) -> Option<Arc<NetworkTrafficState>> {
@@ -505,6 +649,7 @@ impl ForeignNetworkTrafficPolicy {
     /// Samples rates and evaluates quotas. Returns the networks that became
     /// banned and must be disconnected.
     pub fn tick(&self, settings: &TrafficQuotaSettings) -> Vec<String> {
+        self.total.set_configured(settings.total_bps);
         let now = Instant::now();
         let now_sys = SystemTime::now();
         let mut newly_banned = Vec::new();
@@ -518,6 +663,7 @@ impl ForeignNetworkTrafficPolicy {
 
     /// Resets the counters of every network. Returns how many were reset.
     pub fn reset_all(&self, now: SystemTime) -> usize {
+        self.total.reset_counters();
         let mut count = 0;
         for item in self.networks.iter() {
             item.value().reset_counters(now);
@@ -567,12 +713,20 @@ mod tests {
             period: Duration::from_secs(3600),
             exceeded_bps,
             blacklist: String::new(),
+            total_bps: None,
+        }
+    }
+
+    impl NetworkTrafficState {
+        /// A network that shares its total limit with nobody.
+        fn standalone(now: SystemTime) -> Self {
+            Self::new(now, Arc::default())
         }
     }
 
     #[test]
     fn admit_counts_relayed_and_dropped_traffic() {
-        let state = NetworkTrafficState::new(SystemTime::now());
+        let state = NetworkTrafficState::standalone(SystemTime::now());
         assert!(state.admit(100, 1, true));
         assert!(state.admit(50, 2, false));
         let snap = state.snapshot("n", &TrafficQuotaSettings::default());
@@ -596,7 +750,7 @@ mod tests {
 
     #[test]
     fn manual_limit_throttles_only_data() {
-        let state = NetworkTrafficState::new(SystemTime::now());
+        let state = NetworkTrafficState::standalone(SystemTime::now());
         state.set_manual_limit(Some(10_000));
         // The bucket starts full with one second worth of tokens.
         assert!(state.admit(10_000, 1, true));
@@ -610,7 +764,7 @@ mod tests {
     #[test]
     fn quota_exceeded_bans_until_period_end() {
         let start = SystemTime::now();
-        let state = NetworkTrafficState::new(start);
+        let state = NetworkTrafficState::standalone(start);
         let settings = quota_settings(1, None);
         assert!(state.admit(MIB, 1, true));
         let now = Instant::now();
@@ -629,7 +783,7 @@ mod tests {
     #[test]
     fn quota_exceeded_throttles_when_rate_configured() {
         let start = SystemTime::now();
-        let state = NetworkTrafficState::new(start);
+        let state = NetworkTrafficState::standalone(start);
         let settings = quota_settings(1, Some(10_000));
         assert!(state.admit(MIB, 1, true));
         let now = Instant::now();
@@ -646,7 +800,7 @@ mod tests {
     #[test]
     fn manual_ban_expires() {
         let start = SystemTime::now();
-        let state = NetworkTrafficState::new(start);
+        let state = NetworkTrafficState::standalone(start);
         state.ban(BanInfo {
             source: BanSource::Manual,
             reason: String::new(),
@@ -674,6 +828,120 @@ mod tests {
         assert!(is_blacklisted("abc bad*", "badnet"));
         assert!(is_blacklisted("abc,bad*", "abc"));
         assert!(!is_blacklisted("abc bad*", "good"));
+    }
+
+    fn total_settings(total_bps: Option<u64>) -> TrafficQuotaSettings {
+        TrafficQuotaSettings {
+            total_bps,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn total_limit_is_shared_by_all_networks() {
+        let policy = ForeignNetworkTrafficPolicy::with_settings(&total_settings(Some(10_000)));
+        let a = policy.state("a");
+        let b = policy.state("b");
+        // One second worth of budget for both networks together.
+        assert!(a.admit(6_000, 1, true));
+        assert!(b.admit(4_000, 1, true));
+        assert!(!b.admit(4_000, 1, true));
+        assert!(!a.admit(4_000, 1, true));
+        // Control traffic is never throttled by the shared limit either.
+        assert!(a.admit(4_000, 1, false));
+
+        let total = policy.total_snapshot();
+        assert_eq!(total.limit_bps, Some(10_000));
+        assert_eq!(total.dropped_bytes, 8_000);
+        assert_eq!(total.dropped_packets, 2);
+        // The drops are also charged to the network that sent them.
+        assert_eq!(
+            b.snapshot("b", &TrafficQuotaSettings::default())
+                .dropped_bytes,
+            4_000
+        );
+    }
+
+    #[test]
+    fn per_network_drop_does_not_spend_shared_budget() {
+        let policy = ForeignNetworkTrafficPolicy::with_settings(&total_settings(Some(10_000)));
+        let greedy = policy.state("greedy");
+        greedy.set_manual_limit(Some(10_000));
+        assert!(greedy.admit(5_000, 1, true));
+        assert!(greedy.admit(5_000, 1, true));
+        // Its own limit is exhausted: these must not reach the shared bucket.
+        for _ in 0..5 {
+            assert!(!greedy.admit(5_000, 1, true));
+        }
+        assert_eq!(policy.total_snapshot().dropped_bytes, 0);
+    }
+
+    #[test]
+    fn total_limit_follows_config_and_override() {
+        let policy = ForeignNetworkTrafficPolicy::new();
+        let net = policy.state("n");
+        assert_eq!(policy.total_snapshot().limit_bps, None);
+
+        // A config change applies on the next tick.
+        policy.tick(&total_settings(Some(10_000)));
+        let total = policy.total_snapshot();
+        assert_eq!(total.limit_bps, Some(10_000));
+        assert_eq!(total.configured_bps, Some(10_000));
+        assert!(!total.overridden);
+        assert!(net.admit(10_000, 1, true));
+        assert!(!net.admit(10_000, 1, true));
+
+        // A steady config does not refill the bucket on every tick.
+        policy.tick(&total_settings(Some(10_000)));
+        assert!(!net.admit(10_000, 1, true));
+
+        // An operator override wins over the config, even across ticks.
+        policy.set_total_limit_override(Some(None));
+        policy.tick(&total_settings(Some(10_000)));
+        let total = policy.total_snapshot();
+        assert_eq!(total.limit_bps, None);
+        assert!(total.overridden);
+        assert!(net.admit(1_000_000, 1, true));
+
+        policy.set_total_limit_override(Some(Some(20_000)));
+        assert_eq!(policy.total_snapshot().limit_bps, Some(20_000));
+
+        // Clearing the override goes back to the config.
+        policy.set_total_limit_override(None);
+        let total = policy.total_snapshot();
+        assert_eq!(total.limit_bps, Some(10_000));
+        assert!(!total.overridden);
+
+        policy.tick(&total_settings(None));
+        assert_eq!(policy.total_snapshot().limit_bps, None);
+    }
+
+    #[test]
+    fn total_snapshot_sums_network_rates() {
+        let policy = ForeignNetworkTrafficPolicy::new();
+        policy
+            .state("a")
+            .current_bps
+            .store(1_000, Ordering::Relaxed);
+        policy
+            .state("b")
+            .current_bps
+            .store(2_500, Ordering::Relaxed);
+        assert_eq!(policy.total_snapshot().current_bps, 3_500);
+    }
+
+    #[test]
+    fn total_limit_flag_zero_or_max_is_unlimited() {
+        let mut flags = Flags::default();
+        flags.foreign_relay_total_bps_limit = 0;
+        assert_eq!(TrafficQuotaSettings::from_flags(&flags).total_bps, None);
+        flags.foreign_relay_total_bps_limit = u64::MAX;
+        assert_eq!(TrafficQuotaSettings::from_flags(&flags).total_bps, None);
+        flags.foreign_relay_total_bps_limit = 6_250_000;
+        assert_eq!(
+            TrafficQuotaSettings::from_flags(&flags).total_bps,
+            Some(6_250_000)
+        );
     }
 
     #[test]

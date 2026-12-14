@@ -12,11 +12,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub use traffic_policy::NetworkTrafficSnapshot;
 use traffic_policy::{
     BanInfo, BanSource, ForeignNetworkTrafficPolicy, NetworkTrafficState, POLICY_TICK_INTERVAL,
     TrafficQuotaSettings,
 };
+pub use traffic_policy::{NetworkTrafficSnapshot, TotalRelaySnapshot};
 
 use dashmap::DashMap;
 use easytier_proto::common::Flags;
@@ -80,6 +80,8 @@ pub struct ForeignTrafficPolicySummary {
     pub blacklist: String,
     /// The uniform per-network limit configured by `foreign_relay_bps_limit`.
     pub global_relay_bps_limit: Option<u64>,
+    /// The limit shared by all foreign networks together.
+    pub total: TotalRelaySnapshot,
 }
 
 pub(crate) fn desired_foreign_avoid_relay_data(
@@ -977,7 +979,9 @@ impl ForeignNetworkManager {
             peer_network_map: DashMap::new(),
             network_peer_last_update: DashMap::new(),
             global_peer_map,
-            traffic_policy: Arc::new(ForeignNetworkTrafficPolicy::new()),
+            traffic_policy: Arc::new(ForeignNetworkTrafficPolicy::with_settings(
+                &TrafficQuotaSettings::from_flags(&parent_context.flags()),
+            )),
             lock: std::sync::Mutex::new(()),
         });
 
@@ -1139,7 +1143,16 @@ impl ForeignNetworkManager {
             exceeded_bps: settings.exceeded_bps,
             blacklist: settings.blacklist,
             global_relay_bps_limit: self.parent_context.foreign_relay_bps_limit(),
+            total: self.data.traffic_policy.total_snapshot(),
         }
+    }
+
+    /// Changes the rate limit shared by all foreign networks at runtime:
+    /// `Some(Some(bps))` limits, `Some(None)` removes the limit and `None`
+    /// goes back to `foreign_relay_total_bps_limit` from the config.
+    pub fn set_foreign_relay_total_limit(&self, bps: Option<Option<u64>>) {
+        tracing::info!(?bps, "set foreign relay total rate limit");
+        self.data.traffic_policy.set_total_limit_override(bps);
     }
 
     /// Sets (or with `None` removes) the operator rate limit of a network.

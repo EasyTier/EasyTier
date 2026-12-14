@@ -194,6 +194,12 @@ where
             .reset_foreign_network_traffic(network_name)
     }
 
+    pub fn set_foreign_relay_total_limit(&self, bps: Option<Option<u64>>) {
+        self.peer_manager
+            .foreign_network_manager()
+            .set_foreign_relay_total_limit(bps)
+    }
+
     pub fn acl_stats(&self) -> crate::proto::acl::AclStats {
         self.peer_manager.acl_stats()
     }

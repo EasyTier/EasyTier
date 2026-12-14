@@ -238,6 +238,17 @@ message ForeignNetworkTrafficPolicyInfo {
   optional uint64 exceeded_bps = 3;
   string blacklist = 4;
   optional uint64 global_relay_bps_limit = 5;
+  // Rate limit shared by all foreign networks together, as in force.
+  optional uint64 total_relay_bps_limit = 6;
+  // The same limit as configured by foreign_relay_total_bps_limit.
+  optional uint64 total_relay_bps_limit_configured = 7;
+  // Whether an operator override replaces the configured total limit.
+  bool total_relay_limit_overridden = 8;
+  // Sum of the current rate of every foreign network.
+  uint64 total_current_bps = 9;
+  // Traffic dropped because the total limit was exhausted.
+  uint64 total_dropped_bytes = 10;
+  uint64 total_dropped_packets = 11;
 }
 
 message ListForeignNetworkTrafficRequest { InstanceIdentifier instance = 1; }
@@ -273,6 +284,15 @@ message ResetForeignNetworkTrafficRequest {
   string network_name = 2;
 }
 
+message SetForeignRelayTotalLimitRequest {
+  InstanceIdentifier instance = 1;
+  // Go back to foreign_relay_total_bps_limit from the config; bps_limit is
+  // ignored.
+  bool use_config = 2;
+  // 0 removes the limit until the node restarts. unit: bytes per second
+  uint64 bps_limit = 3;
+}
+
 message ForeignNetworkTrafficControlResponse {
   // Number of networks affected / peers disconnected.
   uint32 affected = 1;
@@ -288,6 +308,8 @@ service ForeignNetworkTrafficRpc {
   rpc UnbanForeignNetwork(UnbanForeignNetworkRequest)
       returns (ForeignNetworkTrafficControlResponse);
   rpc ResetForeignNetworkTraffic(ResetForeignNetworkTrafficRequest)
+      returns (ForeignNetworkTrafficControlResponse);
+  rpc SetForeignRelayTotalLimit(SetForeignRelayTotalLimitRequest)
       returns (ForeignNetworkTrafficControlResponse);
 }
 

@@ -16,9 +16,10 @@ use easytier_proto::{
             ListMappedListenerResponse, ListPortForwardRequest, ListPortForwardResponse,
             MappedListener, MappedListenerManageRpc, MetricSnapshot, PeerManageRpc,
             PortForwardManageRpc, ResetForeignNetworkTrafficRequest, RevokeCredentialRequest,
-            RevokeCredentialResponse, SetForeignNetworkRateLimitRequest, StatsRpc,
-            UnbanForeignNetworkRequest, UpsertCredentialRequest, UpsertCredentialResponse,
-            VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
+            RevokeCredentialResponse, SetForeignNetworkRateLimitRequest,
+            SetForeignRelayTotalLimitRequest, StatsRpc, UnbanForeignNetworkRequest,
+            UpsertCredentialRequest, UpsertCredentialResponse, VpnPortalClientInfo,
+            VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
         },
     },
     common::PortForwardConfigPb,
@@ -460,6 +461,12 @@ where
                 exceeded_bps: policy.exceeded_bps,
                 blacklist: policy.blacklist,
                 global_relay_bps_limit: policy.global_relay_bps_limit,
+                total_relay_bps_limit: policy.total.limit_bps,
+                total_relay_bps_limit_configured: policy.total.configured_bps,
+                total_relay_limit_overridden: policy.total.overridden,
+                total_current_bps: policy.total.current_bps,
+                total_dropped_bytes: policy.total.dropped_bytes,
+                total_dropped_packets: policy.total.dropped_packets,
             }),
         })
     }
@@ -528,6 +535,21 @@ where
         Ok(ForeignNetworkTrafficControlResponse {
             affected: reset as u32,
         })
+    }
+
+    async fn set_foreign_relay_total_limit(
+        &self,
+        _: BaseController,
+        request: SetForeignRelayTotalLimitRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let limit = if request.use_config {
+            None
+        } else {
+            Some((request.bps_limit > 0).then_some(request.bps_limit))
+        };
+        self.instance(request.instance.as_ref())?
+            .set_foreign_relay_total_limit(limit);
+        Ok(ForeignNetworkTrafficControlResponse { affected: 1 })
     }
 }
 

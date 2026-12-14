@@ -23,8 +23,25 @@
 | `--foreign-network-quota-period-secs <S>` | 配额周期，默认 86400（一天） |
 | `--foreign-network-quota-exceeded-bps <B>` | 超出配额后限速到 B 字节/秒，直到周期结束；为 0 时直接断开并封禁到周期结束 |
 | `--relay-network-blacklist <列表>` | 永远拒绝接入的网络名，逗号或空格分隔，支持通配符 |
+| `--foreign-relay-total-bps-limit <B>` | **所有外部网络加起来**的中转速率上限（字节/秒），0 表示不限制 |
 
-原有的 `--foreign-relay-bps-limit` 仍然生效，作为对所有网络统一的限速。
+原有的 `--foreign-relay-bps-limit` 仍然生效，它对**每个网络分别**限速（每个网络各有一个独立的桶）。
+`--foreign-relay-total-bps-limit` 则是所有外部网络**共用一个桶**，用来保证中转总共不超过服务器带宽的某个份额。
+
+所有限制同时生效，一个包要依次通过：原有的按网络限速 → 手动 / 配额限速 → 总量限速。
+被网络自身限制丢弃的包不会消耗总量额度，避免一个超限网络拖累其他网络。
+总量限速和按网络限速一样只作用于数据包，按整个包长度计算；本地自己网络的流量不受影响。
+
+总量限速是"先到先得"的：单靠它，一个大流量网络可以占满整个额度。
+建议同时设置 `--foreign-relay-bps-limit`，让每个网络都只能用到总额度的一小部分。
+
+示例：服务器 100 Mbps，给中转最多留 50 Mbps（≈ 6 MiB/s），单个网络最多 192 KiB/s：
+
+```sh
+easytier-core ... \
+  --foreign-relay-total-bps-limit 6250000 \
+  --foreign-relay-bps-limit 196608
+```
 
 示例：每个网络每天 20 GiB，超出后限速到 256 KiB/s：
 
@@ -47,7 +64,12 @@ easytier-cli relay-traffic unlimit <网络名>      # 取消手动限速
 easytier-cli relay-traffic ban <网络名> -d 12h -r "流量滥用"  # 断开并禁止连接，-d 省略则永久
 easytier-cli relay-traffic unban <网络名>
 easytier-cli relay-traffic reset [网络名]        # 清零统计（并解除配额造成的限制）
+easytier-cli relay-traffic total-limit 6M        # 临时修改总量上限为 6 MiB/s，0 取消总量限制
+easytier-cli relay-traffic total-limit config    # 恢复为启动参数 / 配置文件中的值
 ```
+
+`relay-traffic` 列表顶部的 `total relay:` 一行显示所有外部网络当前的总速率、生效中的总量上限，
+以及因总量上限被丢弃的流量。`total-limit` 的运行时修改在重启后失效，长期设置请用启动参数或配置文件。
 
 说明：
 

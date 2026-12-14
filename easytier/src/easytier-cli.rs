@@ -61,10 +61,10 @@ use easytier::{
                 PeerManageRpc, PeerManageRpcClientFactory, PortForwardManageRpc,
                 PortForwardManageRpcClientFactory, ResetForeignNetworkTrafficRequest,
                 RevokeCredentialRequest, Route as ApiRoute, SetForeignNetworkRateLimitRequest,
-                ShowNodeInfoRequest, StatsRpc, StatsRpcClientFactory, TcpProxyEntryState,
-                TcpProxyEntryTransportType, TcpProxyRpc, TcpProxyRpcClientFactory,
-                TrustedKeySourcePb, UnbanForeignNetworkRequest, VpnPortalInfo, VpnPortalRpc,
-                VpnPortalRpcClientFactory,
+                SetForeignRelayTotalLimitRequest, ShowNodeInfoRequest, StatsRpc,
+                StatsRpcClientFactory, TcpProxyEntryState, TcpProxyEntryTransportType, TcpProxyRpc,
+                TcpProxyRpcClientFactory, TrustedKeySourcePb, UnbanForeignNetworkRequest,
+                VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
                 instance_identifier::{InstanceSelector, Selector},
                 list_global_foreign_network_response, list_peer_route_pair,
             },
@@ -632,6 +632,31 @@ enum RelayTrafficSubCommand {
         #[arg(help = "foreign network name; omit to reset all networks")]
         network: Option<String>,
     },
+    /// Limit the relay rate of all foreign networks together, e.g. `total-limit 6M`
+    TotalLimit {
+        #[arg(
+            help = "bytes per second, suffixes K/M/G (1024 based) allowed; 0 removes the limit; \
+                    `config` goes back to --foreign-relay-total-bps-limit",
+            value_parser = parse_total_limit
+        )]
+        rate: TotalLimitArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TotalLimitArg {
+    /// Follow `foreign_relay_total_bps_limit` from the config.
+    Config,
+    /// Bytes per second; 0 removes the limit.
+    Bps(u64),
+}
+
+fn parse_total_limit(value: &str) -> Result<TotalLimitArg, String> {
+    if value.trim().eq_ignore_ascii_case("config") {
+        Ok(TotalLimitArg::Config)
+    } else {
+        parse_byte_size(value).map(TotalLimitArg::Bps)
+    }
 }
 
 fn parse_byte_size(value: &str) -> Result<u64, String> {
@@ -973,6 +998,21 @@ mod tests {
                 })
             })
         ));
+        for (arg, expected) in [
+            ("6M", TotalLimitArg::Bps(6 * 1024 * 1024)),
+            ("0", TotalLimitArg::Bps(0)),
+            ("config", TotalLimitArg::Config),
+            ("CONFIG", TotalLimitArg::Config),
+        ] {
+            let cli = Cli::try_parse_from(["easytier-cli", "relay", "total-limit", arg]).unwrap();
+            assert!(matches!(
+                cli.sub_command,
+                SubCommand::RelayTraffic(RelayTrafficArgs {
+                    sub_command: Some(RelayTrafficSubCommand::TotalLimit { rate })
+                }) if rate == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["easytier-cli", "relay", "total-limit", "lots"]).is_err());
     }
 
     #[cfg(feature = "websocket")]
@@ -1897,6 +1937,31 @@ impl<'a> CommandHandler<'a> {
                     format!(", blacklist: {}", policy.blacklist)
                 };
                 println!("quota: {quota}{exceeded}{global}{blacklist}");
+                let total_limit = match policy.total_relay_bps_limit {
+                    Some(bps) => format!(
+                        "{} of {}{}",
+                        rate(policy.total_current_bps),
+                        rate(bps),
+                        if policy.total_relay_limit_overridden {
+                            " (runtime override)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => format!(
+                        "{} (unlimited{})",
+                        rate(policy.total_current_bps),
+                        if policy.total_relay_limit_overridden {
+                            ", runtime override"
+                        } else {
+                            ""
+                        }
+                    ),
+                };
+                println!(
+                    "total relay: {total_limit}, dropped by total limit: {}",
+                    size(policy.total_dropped_bytes)
+                );
             }
             if response.networks.is_empty() {
                 println!("No foreign network traffic yet");
@@ -2064,6 +2129,34 @@ impl<'a> CommandHandler<'a> {
                     )
                     .await?;
                 format!("reset traffic counters of {} network(s)", response.affected)
+            }
+            RelayTrafficSubCommand::TotalLimit { rate } => {
+                let (use_config, bps_limit) = match *rate {
+                    TotalLimitArg::Config => (true, 0),
+                    TotalLimitArg::Bps(bps) => (false, bps),
+                };
+                client
+                    .set_foreign_relay_total_limit(
+                        ctrl(),
+                        SetForeignRelayTotalLimitRequest {
+                            instance,
+                            use_config,
+                            bps_limit,
+                        },
+                    )
+                    .await?;
+                match *rate {
+                    TotalLimitArg::Config => {
+                        "total relay rate limit follows the config again".to_string()
+                    }
+                    TotalLimitArg::Bps(0) => {
+                        "removed total relay rate limit (until restart)".to_string()
+                    }
+                    TotalLimitArg::Bps(bps) => format!(
+                        "total relay rate of all foreign networks limited to {}/s (until restart)",
+                        format_size(bps, humansize::BINARY)
+                    ),
+                }
             }
         };
         if *self.output_format == OutputFormat::Json {

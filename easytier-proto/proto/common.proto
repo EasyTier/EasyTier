@@ -104,6 +104,9 @@ message Flags {
   // Shared node only: foreign network name patterns (wildcards allowed,
   // separated by spaces or commas) that are never served.
   string relay_network_blacklist = 51 [(easytier.flag) = { default: "" }];
+  // Shared node only: relay rate (bytes per second) of all foreign networks
+  // together. 0 means unlimited.
+  uint64 foreign_relay_total_bps_limit = 52 [(easytier.flag) = { default: "0" }];
 }
 
 
