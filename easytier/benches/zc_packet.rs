@@ -1,5 +1,5 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use easytier::tunnel::packet_def::{ZCPacket, ZCPacketType};
+use easytier_core::packet::{ZCPacket, ZCPacketType};
 
 fn bench_new_with_payload(c: &mut Criterion) {
     let mut group = c.benchmark_group("zc_new_with_payload");

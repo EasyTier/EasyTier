@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { useTimeAgo } from '@vueuse/core'
-import { NetworkInstance, type TunnelInfo, type NodeInfo, type PeerRoutePair } from '../types/network'
+import { NetworkInstance, type NetworkConfig, type TunnelInfo, type NodeInfo, type PeerRoutePair } from '../types/network'
+import type { RemoteClient } from '../modules/api'
 import { useI18n } from 'vue-i18n';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ipv4InetToString, ipv4ToString, ipv6ToString } from '../modules/utils';
-import { latencyMs, lossRate, numericValue, peerConns } from '../modules/statusDisplay';
-import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, ScrollPanel, Timeline, Divider, Card, } from 'primevue';
+import { latencyMs, lossRate, numericValue, peerConns, trafficCounters, trafficRate, udpNatTypeName, type TrafficCounters } from '../modules/statusDisplay';
+import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
 import NetworkChart from './NetworkChart.vue';
+import VpnPortalDialog from './VpnPortalDialog.vue';
 
 const props = defineProps<{
   curNetworkInst: NetworkInstance | null,
+  api: RemoteClient,
+  readonly?: boolean,
 }>()
 
 const { t } = useI18n()
@@ -140,34 +144,6 @@ interface Chip {
   icon: string
 }
 
-// udp nat type
-enum NatType {
-  // has NAT; but own a single public IP, port is not changed
-  Unknown = 0,
-  OpenInternet = 1,
-  NoPAT = 2,
-  FullCone = 3,
-  Restricted = 4,
-  PortRestricted = 5,
-  Symmetric = 6,
-  SymUdpFirewall = 7,
-  SymmetricEasyInc = 8,
-  SymmetricEasyDec = 9,
-};
-
-const udpNatTypeStrMap = {
-  [NatType.Unknown]: 'Unknown',
-  [NatType.OpenInternet]: 'Open Internet',
-  [NatType.NoPAT]: 'No PAT',
-  [NatType.FullCone]: 'Full Cone',
-  [NatType.Restricted]: 'Restricted',
-  [NatType.PortRestricted]: 'Port Restricted',
-  [NatType.Symmetric]: 'Symmetric',
-  [NatType.SymUdpFirewall]: 'Symmetric UDP Firewall',
-  [NatType.SymmetricEasyInc]: 'Symmetric Easy Inc',
-  [NatType.SymmetricEasyDec]: 'Symmetric Easy Dec',
-}
-
 const myNodeInfoChips = computed(() => {
   if (!props.curNetworkInst)
     return []
@@ -242,10 +218,10 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  const udpNatType: NatType = my_node_info.stun_info?.udp_nat_type
-  if (udpNatType !== undefined) {
+  const udpNatType = udpNatTypeName(my_node_info.stun_info)
+  if (udpNatType) {
     chips.push({
-      label: `UDP NAT Type: ${udpNatTypeStrMap[udpNatType]}`,
+      label: `UDP NAT Type: ${udpNatType}`,
       icon: '',
     } as Chip)
   }
@@ -253,33 +229,8 @@ const myNodeInfoChips = computed(() => {
   return chips
 })
 
-function globalSumCommon(field: string) {
-  let sum = 0
-  if (!peerRouteInfos.value)
-    return sum
-
-  for (const info of peerRouteInfos.value) {
-    const tx = statsCommon(info, field)
-    if (tx)
-      sum += tx
-  }
-  return sum
-}
-
-function txGlobalSum() {
-  return globalSumCommon('stats.tx_bytes')
-}
-
-function rxGlobalSum() {
-  return globalSumCommon('stats.rx_bytes')
-}
-
 function natType(info: PeerRoutePair): string {
-  const udpNatType = info.route?.stun_info?.udp_nat_type;
-  if (udpNatType !== undefined)
-    return udpNatTypeStrMap[udpNatType as NatType]
-
-  return ''
+  return udpNatTypeName(info.route?.stun_info)
 }
 
 function isPublicServerRoute(info: PeerRoutePair): boolean {
@@ -300,24 +251,28 @@ const peerCount = computed(() => {
 // calculate tx/rx rate every 2 seconds
 let rateIntervalId = 0
 const rateInterval = 2000
-let prevTxSum = 0
-let prevRxSum = 0
+let prevCounters: TrafficCounters | undefined
+let prevSampleAt = 0
 const txRate = ref('0')
 const rxRate = ref('0')
 
 // 控制节点详细信息chips的显示/隐藏
 const showNodeDetails = ref(false)
 
-onMounted(() => {
-  rateIntervalId = window.setInterval(() => {
-    const curTxSum = txGlobalSum()
-    txRate.value = humanFileSize((curTxSum - prevTxSum) / (rateInterval / 1000))
-    prevTxSum = curTxSum
+function sampleRate() {
+  const counters = trafficCounters(props.curNetworkInst?.detail?.peer_route_pairs ?? [])
+  const now = Date.now()
+  // the first sample only sets the baseline; timers can fire late, so use the real elapsed time
+  const rate = prevCounters ? trafficRate(prevCounters, counters, (now - prevSampleAt) / 1000) : { tx: 0, rx: 0 }
+  txRate.value = humanFileSize(rate.tx)
+  rxRate.value = humanFileSize(rate.rx)
+  prevCounters = counters
+  prevSampleAt = now
+}
 
-    const curRxSum = rxGlobalSum()
-    rxRate.value = humanFileSize((curRxSum - prevRxSum) / (rateInterval / 1000))
-    prevRxSum = curRxSum
-  }, rateInterval)
+onMounted(() => {
+  sampleRate()
+  rateIntervalId = window.setInterval(sampleRate, rateInterval)
 })
 
 onUnmounted(() => {
@@ -327,17 +282,35 @@ onUnmounted(() => {
 const dialogVisible = ref(false)
 const dialogContent = ref<any>('')
 const dialogHeader = ref('event_log')
+const vpnPortalVisible = ref(false)
+const networkConfig = ref<NetworkConfig>()
+const vpnPortalEnabled = computed(() => props.curNetworkInst?.running
+  && networkConfig.value?.vpn_portal_config !== undefined
+  && networkConfig.value.vpn_portal_config.enabled !== false)
 
-function showVpnPortalConfig() {
-  const my_node_info = myNodeInfo.value
-  if (!my_node_info)
-    return
-
-  const url = 'https://www.wireguardconfig.com/qrcode'
-  dialogContent.value = `${my_node_info.vpn_portal_cfg}\n\n # can generate QR code: ${url}`
-  dialogHeader.value = 'vpn_portal_config'
-  dialogVisible.value = true
-}
+watch(() => props.curNetworkInst?.instance_id, async (instanceId, _, onCleanup) => {
+  let active = true
+  prevCounters = undefined
+  vpnPortalVisible.value = false
+  networkConfig.value = undefined
+  if (!instanceId) return
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => {
+    active = false
+    clearTimeout(refreshTimer)
+  })
+  const refresh = async () => {
+    try {
+      const config = await props.api.get_network_config(instanceId)
+      if (active) networkConfig.value = config
+    } catch (error) {
+      console.error('Failed to load WireGuard settings', error)
+    } finally {
+      if (active) refreshTimer = setTimeout(refresh, 10_000)
+    }
+  }
+  await refresh()
+}, { immediate: true })
 
 function showEventLogs() {
   const detail = props.curNetworkInst?.detail
@@ -354,10 +327,7 @@ function showEventLogs() {
   <div class="frontend-lib">
     <Dialog v-model:visible="dialogVisible" modal :header="t(dialogHeader)" class="w-full h-auto max-h-full"
       :baseZIndex="2000">
-      <ScrollPanel v-if="dialogHeader === 'vpn_portal_config'">
-        <pre>{{ dialogContent }}</pre>
-      </ScrollPanel>
-      <Timeline v-else :value="dialogContent">
+      <Timeline :value="dialogContent">
         <template #opposite="slotProps">
           <small class="text-surface-500 dark:text-surface-400">{{ useTimeAgo(Date.parse(slotProps.item.time))
           }}</small>
@@ -367,6 +337,9 @@ function showEventLogs() {
         </template>
       </Timeline>
     </Dialog>
+
+    <VpnPortalDialog v-if="vpnPortalVisible && curNetworkInst && vpnPortalEnabled" :key="curNetworkInst.instance_id"
+      :instance="curNetworkInst" :api="api" :readonly="readonly" @close="vpnPortalVisible = false" />
 
     <Card v-if="curNetworkInst?.error_msg">
       <template #title>
@@ -410,7 +383,7 @@ function showEventLogs() {
             </div>
 
             <div v-if="myNodeInfo" class="m-0 flex flex-row justify-center gap-x-5 text-sm">
-              <Button severity="info" :label="t('show_vpn_portal_config')" @click="showVpnPortalConfig" />
+              <Button v-if="vpnPortalEnabled" severity="info" :label="t('vpn_portal_devices')" @click="vpnPortalVisible = true" />
               <Button severity="info" :label="t('show_event_log')" @click="showEventLogs" />
             </div>
           </div>

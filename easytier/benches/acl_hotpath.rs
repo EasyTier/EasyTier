@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use easytier::common::acl_processor::{AclProcessor, PacketInfo};
-use easytier::proto::acl::*;
+use easytier_core::peers::{AclProcessor, PacketInfo};
+use easytier_proto::acl::*;
 use std::net::{IpAddr, Ipv4Addr};
 
 fn make_acl_config() -> Acl {

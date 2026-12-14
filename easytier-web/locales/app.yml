@@ -19,6 +19,9 @@ cli:
   config_server_protocol:
     en: "The protocol to listen for the config server, used by the easytier-core to connect to, possible values: udp, tcp, ws"
     zh-CN: "配置服务器的监听协议，用于被 easytier-core 连接, 可能的值：udp, tcp, ws"
+  config_server_host:
+    en: "The address advertised in the device enrollment command shown by the web console, as host, host:port or URL (e.g. udp://et.example.com:22020). Defaults to the host the browser used to reach the console"
+    zh-CN: "web 控制台展示的“设备接入命令”中使用的地址，可写成 host、host:port 或 URL（例如 udp://et.example.com:22020）。默认使用浏览器访问控制台时的地址"
   api_server_port:
     en: "The port to listen for the restful server, acting as ApiHost and used by the web frontend"
     zh-CN: "restful 服务器的监听端口，作为 ApiHost 并被 web 前端使用"
@@ -41,8 +44,11 @@ cli:
     en: "The path to the GeoIP2 database file, used to lookup the location of the client, default is the embedded file (only country information) , recommend https://github.com/P3TERX/GeoLite.mmdb"
     zh-CN: "GeoIP2 数据库文件路径，用于查找客户端的位置，默认为嵌入文件（仅国家信息），推荐 https://github.com/P3TERX/GeoLite.mmdb"
   heartbeat_min_response_ms:
-    en: "Minimum response time for config-server heartbeat RPCs in milliseconds, default is 0"
-    zh-CN: "配置服务心跳 RPC 的最短响应时间，单位毫秒，默认为 0"
+    en: "Config-server heartbeat interval in milliseconds, default is 3500"
+    zh-CN: "配置服务心跳周期，单位毫秒，默认为 3500"
+  heartbeat_timeout_ms:
+    en: "Config-server heartbeat RPC timeout in milliseconds, default is 15000"
+    zh-CN: "配置服务心跳 RPC 超时时间，单位毫秒，默认为 15000"
   disable_registration:
     en: "Disable user registration"
     zh-CN: "禁用用户注册"
@@ -61,6 +67,9 @@ cli:
   oidc_scopes:
     en: "OIDC scopes to request during login. Supports comma-separated values or repeated --oidc-scopes flags, default: openid,profile"
     zh-CN: "登录时请求的 OIDC scopes。支持逗号分隔或多次指定 --oidc-scopes，默认: openid,profile"
+  oidc_extra_audiences:
+    en: "Comma-separated list of trusted extra ID token audiences, such as a ZITADEL project ID. Default: none. The token must still include this application's client ID."
+    zh-CN: "ID Token 中受信任的额外 audience，多个值用逗号分隔，例如 ZITADEL 项目 ID。默认不信任额外 audience；令牌仍须包含本应用的客户端 ID。"
   oidc_redirect_url:
     en: "The OIDC redirect URL (callback URL), must match exactly what is registered with your Identity Provider. Required when using OIDC. Example: http://your-domain.com:11211/api/v1/auth/oidc/callback"
     zh-CN: "OIDC 重定向 URL（回调 URL），必须与身份提供商注册的地址完全一致。使用 OIDC 时必须提供。示例: http://your-domain.com:11211/api/v1/auth/oidc/callback"
