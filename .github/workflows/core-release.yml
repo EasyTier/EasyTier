@@ -1,0 +1,229 @@
+name: EasyTier Core Release
+
+# Publishes the packages built by the "EasyTier Core" workflow as a GitHub
+# release. Only full builds (a manual "Run workflow" of EasyTier Core, or a
+# push to releases/**) produce packages; a push to main only runs checks.
+#
+# - Automatically: whenever a full EasyTier Core build of this repository
+#   succeeds.
+# - Manually: Actions -> EasyTier Core Release -> Run workflow. Leave the run id
+#   empty to use the latest successful full build of the branch you select.
+
+on:
+  workflow_run:
+    workflows: [EasyTier Core]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      core_run_id:
+        description: 'Run id of an EasyTier Core run (empty: latest successful full build of the selected branch)'
+        type: string
+        required: false
+        default: ''
+      tag:
+        description: 'Release tag (empty: v<version>-<short commit>, e.g. v2.7.1-e2995cfe)'
+        type: string
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark the release as a pre-release'
+        type: boolean
+        default: false
+      make_latest:
+        description: 'Mark the release as latest'
+        type: boolean
+        default: true
+      allow_incomplete:
+        description: 'Also publish a run in which some targets failed'
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: easytier-core-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'workflow_dispatch' ||
+        startsWith(github.event.workflow_run.head_branch, 'releases/')) &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Select the EasyTier Core run
+        id: run
+        uses: actions/github-script@v8
+        env:
+          INPUT_RUN_ID: ${{ inputs.core_run_id }}
+          ALLOW_INCOMPLETE: ${{ inputs.allow_incomplete }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            let run;
+            if (context.eventName === 'workflow_run') {
+              run = context.payload.workflow_run;
+            } else if (process.env.INPUT_RUN_ID.trim()) {
+              const run_id = Number(process.env.INPUT_RUN_ID.trim());
+              if (!Number.isInteger(run_id) || run_id <= 0) {
+                core.setFailed(`"${process.env.INPUT_RUN_ID}" is not a run id`);
+                return;
+              }
+              run = (await github.rest.actions.getWorkflowRun({ owner, repo, run_id })).data;
+            } else {
+              const branch = context.ref.replace(/^refs\/heads\//, '');
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner, repo, workflow_id: 'core.yml', branch, status: 'success', per_page: 100,
+              }, (response, done) => {
+                const full = response.data.filter(r =>
+                  r.event === 'workflow_dispatch' || r.head_branch.startsWith('releases/'));
+                if (full.length) done();
+                return full;
+              });
+              run = runs[0];
+              if (!run) {
+                core.setFailed(`No successful full EasyTier Core build found on branch ${branch}`);
+                return;
+              }
+            }
+
+            if (!/(^|\/)core\.yml(@.*)?$/.test(run.path)) {
+              core.setFailed(`Run ${run.id} is "${run.name}", not an EasyTier Core run`);
+              return;
+            }
+            if (run.status !== 'completed') {
+              core.setFailed(`Run ${run.id} has not finished yet`);
+              return;
+            }
+            if (run.conclusion !== 'success' && process.env.ALLOW_INCOMPLETE !== 'true') {
+              core.setFailed(
+                `Run ${run.id} ended with "${run.conclusion}". ` +
+                'Re-run its failed jobs, or set "allow_incomplete" to publish what was built.');
+              return;
+            }
+
+            const artifacts = await github.paginate(
+              github.rest.actions.listWorkflowRunArtifacts,
+              { owner, repo, run_id: run.id, per_page: 100 });
+            const packages = artifacts.filter(a =>
+              !a.expired && (/^easytier-(linux|windows|macos|freebsd)-/.test(a.name) ||
+                             a.name === 'Easytier-Magisk'));
+            if (!packages.length) {
+              core.setFailed(
+                `Run ${run.id} has no packages. Only a manual "Run workflow" of EasyTier Core ` +
+                '(or a push to releases/**) builds them, and they expire after 90 days.');
+              return;
+            }
+
+            core.info(`Using run ${run.id} (${run.head_branch} @ ${run.head_sha})`);
+            core.info(`Packages: ${packages.map(a => a.name).join(', ')}`);
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('sha', run.head_sha);
+            core.setOutput('branch', run.head_branch);
+            core.setOutput('url', run.html_url);
+            core.setOutput('conclusion', run.conclusion);
+            core.setOutput('artifact_ids', packages.map(a => a.id).join(','));
+            // download-artifact extracts a single artifact straight into its
+            // path instead of a folder named after it.
+            core.setOutput('download_path',
+              packages.length === 1 ? `packages/${packages[0].name}` : 'packages');
+
+      - name: Checkout the built commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.run.outputs.sha }}
+
+      - name: Work out the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' easytier/Cargo.toml | head -n1)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read the version from easytier/Cargo.toml"
+            exit 1
+          fi
+          tag="${INPUT_TAG:-v${version}-${SHA:0:8}}"
+          if ! git check-ref-format "refs/tags/${tag}"; then
+            echo "::error::\"${tag}\" is not a valid tag name"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag}"
+
+      - name: Download the packages
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.run.outputs.run_id }}
+          artifact-ids: ${{ steps.run.outputs.artifact_ids }}
+          path: ${{ steps.run.outputs.download_path }}
+
+      - name: Zip the packages
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir release_assets
+          cd packages
+          chmod -R 755 .
+          for name in *; do
+            if [ "$name" = "Easytier-Magisk" ]; then
+              # Magisk expects the module files at the root of the zip.
+              (cd "$name" && zip -qr "../../release_assets/${name}-${TAG}.zip" .)
+            else
+              zip -qr "../release_assets/${name}-${TAG}.zip" "$name"
+            fi
+          done
+          cd ../release_assets
+          sha256sum *.zip > SHA256SUMS.txt
+          ls -l
+          cat SHA256SUMS.txt
+
+      - name: Write the release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          SHA: ${{ steps.run.outputs.sha }}
+          BRANCH: ${{ steps.run.outputs.branch }}
+          RUN_URL: ${{ steps.run.outputs.url }}
+          CONCLUSION: ${{ steps.run.outputs.conclusion }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          {
+            echo "EasyTier ${VERSION} built from branch \`${BRANCH}\`, commit [\`${SHA:0:8}\`](${REPO_URL}/commit/${SHA})."
+            echo
+            echo "\`easytier-core --version\` prints \`${VERSION}-${SHA:0:8}-<commit date>\`."
+            echo
+            echo "Built by [EasyTier Core run](${RUN_URL}). Checksums are in \`SHA256SUMS.txt\`."
+            if [ "$CONCLUSION" != "success" ]; then
+              echo
+              echo "> **Note:** some targets failed in that run, so their packages are missing."
+            fi
+            echo
+            echo "## Packages"
+            echo
+            for f in release_assets/*.zip; do echo "- \`$(basename "$f")\`"; done
+          } > release_notes.md
+          cat release_notes.md
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ steps.run.outputs.sha }}
+          name: ${{ steps.tag.outputs.tag }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
+          make_latest: ${{ github.event_name != 'workflow_dispatch' || inputs.make_latest }}
+          overwrite_files: true
+          files: |
+            release_assets/*
+          token: ${{ github.token }}
