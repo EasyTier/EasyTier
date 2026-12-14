@@ -2891,6 +2891,7 @@ dependencies = [
  "strum",
  "stun_codec",
  "thiserror 2.0.21",
+ "thread_local",
  "tokio",
  "tokio-rustls",
  "tokio-util",

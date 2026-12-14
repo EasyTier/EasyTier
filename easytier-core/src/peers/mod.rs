@@ -1,4 +1,7 @@
 pub(crate) mod acl;
+#[cfg(feature = "acl-bench")]
+#[doc(hidden)]
+pub use acl::processor::{AclProcessor, PacketInfo};
 pub(crate) mod admission;
 pub(crate) mod attached;
 pub(crate) mod conn;

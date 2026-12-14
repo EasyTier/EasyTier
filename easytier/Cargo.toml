@@ -31,6 +31,15 @@ name = "easytier"
 path = "src/lib.rs"
 
 [[bench]]
+name = "acl_hotpath"
+harness = false
+required-features = ["acl-bench"]
+
+[[bench]]
+name = "zc_packet"
+harness = false
+
+[[bench]]
 name = "packet_bytes_extraction"
 harness = false
 
@@ -325,6 +334,7 @@ tokio-socks = "0.5.3"
 
 
 [features]
+acl-bench = ["easytier-core/acl-bench"]
 default = [
     "cli",
     "wireguard",

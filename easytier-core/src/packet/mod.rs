@@ -681,8 +681,8 @@ impl ZCPacket {
         let payload_off = ret.packet_type.get_packet_offsets().payload_offset;
         let total_len = payload_off + payload.len();
         ret.inner.reserve(total_len);
-        unsafe { ret.inner.set_len(total_len) };
-        ret.mut_payload().copy_from_slice(payload);
+        ret.inner.resize(payload_off, 0);
+        ret.inner.extend_from_slice(payload);
         ret
     }
 
@@ -690,12 +690,12 @@ impl ZCPacket {
         let mut ret = Self::new_nic_packet();
         ret.inner.reserve(cap);
         let total_len = ret.packet_type.get_packet_offsets().payload_offset - packet_info_len;
-        unsafe { ret.inner.set_len(total_len) };
+        ret.inner.resize(total_len, 0);
         ret
     }
 
     pub fn new_for_foreign_network(
-        network_name: &String,
+        network_name: &str,
         dst_peer_id: u32,
         foreign_zc_packet: &ZCPacket,
     ) -> Self {
@@ -706,18 +706,11 @@ impl ZCPacket {
         let mut ret = Self::new_nic_packet();
         let payload_off = ret.packet_type.get_packet_offsets().payload_offset;
         ret.inner.reserve(payload_off + total_payload_len);
-        unsafe { ret.inner.set_len(payload_off + total_payload_len) };
-
-        let fixed_hdr_len = std::mem::size_of::<ForeignNetworkPacketHeader>();
-        ret.mut_payload()[..fixed_hdr_len].copy_from_slice(foreign_network_hdr.as_bytes());
-
-        let name_offset = foreign_network_hdr.network_name_offset.get() as usize;
-        let name_len = foreign_network_hdr.network_name_len.get() as usize;
-        ret.mut_payload()[name_offset..name_offset + name_len]
-            .copy_from_slice(network_name.as_bytes());
-
-        ret.mut_payload()[foreign_network_hdr.get_header_len()..]
-            .copy_from_slice(foreign_zc_packet.tunnel_payload());
+        ret.inner.resize(payload_off, 0);
+        ret.inner.extend_from_slice(foreign_network_hdr.as_bytes());
+        ret.inner.extend_from_slice(network_name.as_bytes());
+        ret.inner
+            .extend_from_slice(foreign_zc_packet.tunnel_payload());
 
         ret.fill_peer_manager_hdr(0, 0, PacketType::ForeignNetworkPacket as u8);
         ret.flow_key = foreign_zc_packet.flow_key;
@@ -903,7 +896,7 @@ impl ZCPacket {
                 .get_packet_offsets()
                 .peer_manager_header_offset;
             let mut buf = BytesMut::with_capacity(new_pm_offset + tunnel_payload.len());
-            unsafe { buf.set_len(new_pm_offset) };
+            buf.resize(new_pm_offset, 0);
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.flow_key = self.flow_key;
@@ -1051,7 +1044,7 @@ mod tests {
         batch
             .try_for_each_packet_mut(|packet| encryptor.encrypt(packet))
             .unwrap();
-        let mut wrapped = ZCPacket::new_for_foreign_network(&"foreign".to_owned(), 2, &batch);
+        let mut wrapped = ZCPacket::new_for_foreign_network("foreign", 2, &batch);
         wrapped.fill_peer_manager_hdr(10, 20, PacketType::ForeignNetworkPacket as u8);
         assert_eq!(wrapped.batch_len(), 207);
         for packet in wrapped.clone().into_batch() {

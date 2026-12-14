@@ -125,7 +125,7 @@ mod tests {
         }
         let received = ZCPacket::new_from_buf(converted.inner(), ZCPacketType::TCP);
         assert!(received.flow_key.is_none());
-        let wrapped = ZCPacket::new_for_foreign_network(&"network".to_owned(), 2, &original);
+        let wrapped = ZCPacket::new_for_foreign_network("network", 2, &original);
         assert_eq!(wrapped.flow_key, key);
         let unwrapped = wrapped.foreign_network_packet();
         assert_eq!(unwrapped.flow_key, key);
