@@ -679,6 +679,8 @@ impl RelayPeerMap {
                 msg1_pb.protected_session,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
+        self.peer_session_store
+            .reserve_relay_responder(&mut pending, &remote_static_key)?;
         let msg2_pb = RelayNoiseMsg2Pb {
             protected_session: msg1_pb.protected_session,
             action: match pending.action {
@@ -699,7 +701,6 @@ impl RelayPeerMap {
             .write_message(&payload, &mut out)
             .map_err(|e| Error::RouteError(Some(format!("noise write msg2 failed: {e:?}"))))?;
 
-        self.peer_session_store.reserve(&mut pending)?;
         self.resolve_handshake_race(remote_peer_id)?;
         self.send_handshake_packet(
             out[..out_len].to_vec(),
@@ -802,7 +803,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        peers::conn::peer_conn::PeerSessionTunnelFilter,
+        peers::conn::peer_conn::{PeerConn, PeerSessionTunnelFilter},
         peers::context::{ArcPeerContext, NetworkIdentity, PeerContext},
         proto::common::{Flags, PeerFeatureFlag, SecureModeConfig},
         tunnel::filter::TunnelFilter,
@@ -897,14 +898,14 @@ mod tests {
             policy: NextHopPolicy,
         ) -> Result<(), Error> {
             let packet_type = msg.peer_manager_header().unwrap().packet_type;
+            let gate = self.packet_gate.lock().unwrap().take();
+            if let Some((entered, resume)) = gate {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
             if packet_type != PacketType::RelayHandshake as u8
                 && packet_type != PacketType::RelayHandshakeAck as u8
             {
-                let gate = self.packet_gate.lock().unwrap().take();
-                if let Some((entered, resume)) = gate {
-                    entered.send(()).unwrap();
-                    resume.await.unwrap();
-                }
                 self.batch_lengths.lock().unwrap().push(msg.batch_len());
                 let filter = PeerSessionTunnelFilter::new_with_peer(0, false);
                 for packet in msg.into_batch() {
@@ -1020,17 +1021,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn credential_direct_and_relay_share_datagram_state() {
-        use crate::peers::conn::peer_conn::PeerConn;
-        use crate::tunnel::ring::create_ring_tunnel_pair;
-
+    fn credential_relay_pair() -> RelayTestPair {
         let mut credential = relay_test_context(1);
         credential.0.network_identity = NetworkIdentity::new_credential("test".into());
         let admin = relay_test_context(2);
         *admin.0.trusted_credential.lock().unwrap() = Some(credential.1.clone());
-        let (client, server, _, _) = relay_pair_with_contexts(credential, admin);
-        let (left, right) = create_ring_tunnel_pair();
+        relay_pair_with_contexts(credential, admin)
+    }
+
+    async fn connect_credential(
+        client: &RelayPeerMap,
+        server: &RelayPeerMap,
+    ) -> (PeerConn, PeerConn) {
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
         let mut direct = PeerConn::new(
             1,
             client.context.clone(),
@@ -1056,7 +1059,67 @@ mod tests {
         assert!(store.get(&key).is_none());
         assert!(store.generation(&key).is_none());
         assert!(store.reject_downgrade(&key).is_ok());
+        (direct, incoming)
+    }
 
+    #[tokio::test]
+    async fn delayed_relay_request_preserves_credential_direct_session() {
+        let (credential, admin, credential_transport, admin_transport) = credential_relay_pair();
+        let (entered, resume) = admin_transport.pause_next_packet();
+        let initiator = admin.clone();
+        let first = tokio::spawn(async move {
+            initiator
+                .handshake_session_once(1, NextHopPolicy::LeastCost)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let (direct, incoming) = connect_credential(&credential, &admin).await;
+        let active = direct.session_for_test();
+        let original = incoming.session_for_test();
+        resume.send(()).unwrap();
+        let error = first.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, Error::RouteError(Some(reason)) if reason == "stale session attempt")
+        );
+        assert!(active.is_valid());
+        let published = credential.cached_session(2).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&active, &published));
+
+        let retry = admin
+            .handshake_session_once(1, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &retry));
+        assert!(active.root_key() == retry.root_key());
+        for (sender, receiver, transport) in [
+            (&credential, &admin, credential_transport),
+            (&admin, &credential, admin_transport),
+        ] {
+            let mut packet = ZCPacket::new_with_payload(b"after retry");
+            packet.fill_peer_manager_hdr(
+                sender.my_peer_id,
+                receiver.my_peer_id,
+                PacketType::Data as u8,
+            );
+            sender
+                .send_msg(packet, receiver.my_peer_id, NextHopPolicy::LeastCost)
+                .await
+                .unwrap();
+            let mut packet = transport.packets.lock().unwrap().pop().unwrap();
+            assert!(receiver.decrypt_if_needed(&mut packet).await.unwrap());
+            assert_eq!(packet.payload(), b"after retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_direct_and_relay_share_datagram_state() {
+        let (client, server, _, _) = credential_relay_pair();
+        let (direct, incoming) = connect_credential(&client, &server).await;
+        let key = SessionKey::new("test".into(), 2);
+        let store = &client.peer_session_store;
         let active = direct.session_for_test();
         let responder = incoming.session_for_test();
         let mut received = ZCPacket::new_with_payload(b"direct reply");

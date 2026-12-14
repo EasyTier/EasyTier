@@ -416,6 +416,30 @@ impl PeerSessionStore {
         Ok(())
     }
 
+    pub(crate) fn reserve_relay_responder(
+        &self,
+        pending: &mut PendingSession,
+        pubkey: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        self.reserve(pending)?;
+        if pending.attempt.replacing.is_some()
+            && let Entry::Vacant(_slot) = self.sessions.entry(pending.key.clone())
+            && let Some((active, protected)) = self.connection_session(pending, pubkey)?
+            && active.is_valid()
+            && protected == pending.protected
+            && active.check_binding(pubkey).is_ok()
+            && active
+                .datagram
+                .check_session_algorithms(&pending.session.datagram)
+                .is_ok()
+        {
+            pending.initial_epoch = active.next_sync_epoch();
+            pending.action = PeerSessionAction::Sync;
+            pending.session = active;
+        }
+        Ok(())
+    }
+
     pub(crate) fn before_send<T>(
         &self,
         pending: &PendingSession,
@@ -794,6 +818,75 @@ mod tests {
             .unwrap();
         store.reserve(&mut pending).unwrap();
         store.connection_only(pending, public).unwrap()
+    }
+
+    #[test]
+    fn relay_reservation_sees_private_session_admitted_after_prepare() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let mut pending = candidate(&store, &key, public).unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        let active = admit_private(&store, &key, public, [2; 32]);
+        store
+            .reserve_relay_responder(&mut pending, &public)
+            .unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Sync);
+        assert!(Arc::ptr_eq(&pending.session, &active));
+        assert!(pending.root_key() == Some(active.root_key()));
+        assert_eq!(pending.initial_epoch, active.next_sync_epoch());
+        let published = store.commit(pending, public, || Ok(None)).unwrap();
+        assert!(Arc::ptr_eq(&published, &active));
+        assert!(active.is_valid());
+    }
+
+    #[test]
+    fn relay_reservation_skips_incompatible_private_sessions() {
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        for (remote, protected, send, recv, expired) in [
+            ([8; 32], true, "aes-gcm", "aes-gcm", false),
+            (public, false, "aes-gcm", "aes-gcm", false),
+            (public, true, "aes-256-gcm", "aes-gcm", false),
+            (public, true, "aes-gcm", "aes-256-gcm", false),
+            (public, true, "aes-gcm", "aes-gcm", true),
+        ] {
+            let store = PeerSessionStore::new();
+            let active = admit_private(&store, &key, public, [2; 32]);
+            if expired {
+                active.invalidate();
+            }
+            let mut pending = store
+                .prepare_responder(
+                    store.begin().unwrap(),
+                    key.clone(),
+                    None,
+                    send.into(),
+                    recv.into(),
+                    Some(remote),
+                    false,
+                    protected,
+                )
+                .unwrap();
+            let candidate = pending.session.clone();
+            store
+                .reserve_relay_responder(&mut pending, &remote)
+                .unwrap();
+            assert_eq!(pending.action, PeerSessionAction::Create);
+            assert!(Arc::ptr_eq(&pending.session, &candidate));
+        }
+    }
+
+    #[test]
+    fn direct_responder_does_not_select_a_private_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let active = admit_private(&store, &key, public, [2; 32]);
+        let mut pending = candidate(&store, &key, public).unwrap();
+        store.reserve(&mut pending).unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        assert!(pending.root_key() != Some(active.root_key()));
     }
 
     #[test]
