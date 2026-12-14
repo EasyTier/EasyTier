@@ -22,11 +22,13 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+// 32-bit MIPS has no native 64-bit atomics; the shim falls back to a lock.
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use easytier_proto::common::Flags;
 use parking_lot::{Mutex, RwLock};
@@ -361,7 +363,11 @@ impl NetworkTrafficState {
         let total = self.relayed_bytes.load(Ordering::Relaxed);
         let bps = self.rate.lock().sample(now, total);
         self.current_bps.store(bps, Ordering::Relaxed);
-        self.peak_bps.fetch_max(bps, Ordering::Relaxed);
+        // Only the policy task updates the peak, so load + store cannot race
+        // with another writer (atomic_shim has no fetch_max).
+        if bps > self.peak_bps.load(Ordering::Relaxed) {
+            self.peak_bps.store(bps, Ordering::Relaxed);
+        }
 
         let mut outcome = TickOutcome::default();
         let mut control = self.control.lock();
