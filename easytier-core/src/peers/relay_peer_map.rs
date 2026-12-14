@@ -804,7 +804,7 @@ mod tests {
     use crate::{
         peers::conn::peer_conn::PeerSessionTunnelFilter,
         peers::context::{ArcPeerContext, NetworkIdentity, PeerContext},
-        proto::common::{Flags, SecureModeConfig},
+        proto::common::{Flags, PeerFeatureFlag, SecureModeConfig},
         tunnel::filter::TunnelFilter,
     };
 
@@ -812,6 +812,7 @@ mod tests {
         network_identity: NetworkIdentity,
         secure_mode: SecureModeConfig,
         flags: Flags,
+        trusted_credential: Arc<StdMutex<Option<Vec<u8>>>>,
     }
 
     impl PeerContext for RelayTestContext {
@@ -826,11 +827,17 @@ mod tests {
         fn flags(&self) -> Flags {
             self.flags.clone()
         }
+
+        fn is_credential_trusted(&self, pubkey: &[u8], network: &str) -> bool {
+            network == self.network_identity.network_name
+                && self.trusted_credential.lock().unwrap().as_deref() == Some(pubkey)
+        }
     }
 
     struct TestRelayTransport {
         remote: StdMutex<Option<Weak<RelayPeerMap>>>,
         remote_pubkey: Vec<u8>,
+        remote_is_credential: bool,
         ack_policies: StdMutex<Vec<NextHopPolicy>>,
         packets: StdMutex<Vec<ZCPacket>>,
         batch_lengths: StdMutex<Vec<usize>>,
@@ -838,10 +845,11 @@ mod tests {
     }
 
     impl TestRelayTransport {
-        fn new(remote_pubkey: Vec<u8>) -> Self {
+        fn new(remote_pubkey: Vec<u8>, remote_is_credential: bool) -> Self {
             Self {
                 remote: StdMutex::new(None),
                 remote_pubkey,
+                remote_is_credential,
                 ack_policies: StdMutex::new(Vec::new()),
                 packets: StdMutex::new(Vec::new()),
                 batch_lengths: StdMutex::new(Vec::new()),
@@ -867,6 +875,10 @@ mod tests {
             Some(RoutePeerInfo {
                 peer_id,
                 noise_static_pubkey: self.remote_pubkey.clone(),
+                feature_flag: self.remote_is_credential.then(|| PeerFeatureFlag {
+                    is_credential_peer: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
         }
@@ -913,7 +925,7 @@ mod tests {
         }
     }
 
-    fn relay_test_context(seed: u8) -> (ArcPeerContext, Vec<u8>) {
+    fn relay_test_context(seed: u8) -> (RelayTestContext, Vec<u8>) {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
         let context = RelayTestContext {
@@ -931,29 +943,43 @@ mod tests {
                 encryption_algorithm: "aes-gcm".to_owned(),
                 ..Default::default()
             },
+            trusted_credential: Arc::default(),
         };
-        (Arc::new(context), public.as_bytes().to_vec())
+        (context, public.as_bytes().to_vec())
     }
 
-    fn relay_test_pair() -> (
+    type RelayTestPair = (
         Arc<RelayPeerMap>,
         Arc<RelayPeerMap>,
         Arc<TestRelayTransport>,
         Arc<TestRelayTransport>,
-    ) {
-        let (context_a, pubkey_a) = relay_test_context(1);
-        let (context_b, pubkey_b) = relay_test_context(2);
-        let transport_a = Arc::new(TestRelayTransport::new(pubkey_b));
-        let transport_b = Arc::new(TestRelayTransport::new(pubkey_a));
+    );
+
+    fn relay_test_pair() -> RelayTestPair {
+        relay_pair_with_contexts(relay_test_context(1), relay_test_context(2))
+    }
+
+    fn relay_pair_with_contexts(
+        (context_a, pubkey_a): (RelayTestContext, Vec<u8>),
+        (context_b, pubkey_b): (RelayTestContext, Vec<u8>),
+    ) -> RelayTestPair {
+        let transport_a = Arc::new(TestRelayTransport::new(
+            pubkey_b,
+            context_b.network_identity.network_secret.is_none(),
+        ));
+        let transport_b = Arc::new(TestRelayTransport::new(
+            pubkey_a,
+            context_a.network_identity.network_secret.is_none(),
+        ));
         let relay_a = RelayPeerMap::new(
             transport_a.clone(),
-            context_a,
+            Arc::new(context_a),
             1,
             Arc::new(PeerSessionStore::new()),
         );
         let relay_b = RelayPeerMap::new(
             transport_b.clone(),
-            context_b,
+            Arc::new(context_b),
             2,
             Arc::new(PeerSessionStore::new()),
         );
@@ -1070,7 +1096,7 @@ mod tests {
         let transport = Arc::new(ForwardedPacketTransport::default());
         let relay = RelayPeerMap::new(
             transport.clone(),
-            context,
+            Arc::new(context),
             2,
             Arc::new(PeerSessionStore::new()),
         );
@@ -1206,12 +1232,72 @@ mod tests {
             upgraded.root_key() == relay_a.cached_session(2).await.unwrap().unwrap().root_key()
         );
         let wrong_route = RelayPeerMap::new(
-            Arc::new(TestRelayTransport::new(vec![42; 32])),
+            Arc::new(TestRelayTransport::new(vec![42; 32], false)),
             server_ctx,
             2,
             store.clone(),
         );
         assert!(wrong_route.cached_session(1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_relay_session_rejects_revoked_credential() {
+        let mut credential = relay_test_context(1);
+        credential.0.network_identity = NetworkIdentity::new_credential("test".into());
+        let admin = relay_test_context(2);
+        let trust = admin.0.trusted_credential.clone();
+        *trust.lock().unwrap() = Some(credential.1.clone());
+        let (client, server, client_transport, server_transport) =
+            relay_pair_with_contexts(credential, admin);
+        let policy = NextHopPolicy::LeastCost;
+        client
+            .handshake_session(2, policy.clone(), None)
+            .await
+            .unwrap();
+        let key = SessionKey::new("test".into(), 1);
+        let session = server.peer_session_store.get(&key).unwrap();
+
+        let packet = |from, to| {
+            let mut packet = ZCPacket::new_with_payload(b"relay data");
+            packet.fill_peer_manager_hdr(from, to, PacketType::Data as u8);
+            packet
+        };
+        server
+            .send_msg(packet(2, 1), 1, policy.clone())
+            .await
+            .unwrap();
+        assert_eq!(server_transport.packets.lock().unwrap().len(), 1);
+        for _ in 0..2 {
+            client
+                .send_msg(packet(1, 2), 2, policy.clone())
+                .await
+                .unwrap();
+        }
+        let mut incoming =
+            std::mem::take(&mut *client_transport.packets.lock().unwrap()).into_iter();
+        let mut accepted = incoming.next().unwrap();
+        let mut in_flight = incoming.next().unwrap();
+        assert!(in_flight.peer_manager_header().unwrap().is_encrypted());
+        assert!(server.decrypt_if_needed(&mut accepted).await.unwrap());
+        assert_eq!(accepted.payload(), b"relay data");
+
+        // Withdraw authorization while leaving the route and cached session intact.
+        *trust.lock().unwrap() = None;
+        let send = server.send_msg(packet(2, 1), 1, policy).await;
+        let receive = server.decrypt_if_needed(&mut in_flight).await;
+        for result in [send, receive.map(|_| ())] {
+            assert!(
+                matches!(&result, Err(Error::SecretKeyError(message))
+                    if message == "relay credential no longer trusted"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(server_transport.packets.lock().unwrap().len(), 1);
+        assert!(in_flight.peer_manager_header().unwrap().is_encrypted());
+        assert!(Arc::ptr_eq(
+            &session,
+            &server.peer_session_store.get(&key).unwrap()
+        ));
     }
 
     #[tokio::test]

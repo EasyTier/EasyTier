@@ -428,9 +428,9 @@ impl PeerContext for SecretDigestPeerContext {
 }
 
 /// Test-only Noise endpoint that speaks the PeerConn handshake over one end of
-/// a memory tunnel. It lets tests send msg3 fields a current PeerConn never
-/// sends, and read the msg3 a real PeerConn puts on the wire.
-struct NoiseTestPeer {
+/// a memory tunnel. Tests can send custom messages and inspect the real peer's
+/// responses.
+pub(super) struct NoiseTestPeer {
     peer_id: PeerId,
     hs: snow::HandshakeState,
     stream: Pin<Box<dyn ZCPacketStream>>,
@@ -438,11 +438,13 @@ struct NoiseTestPeer {
 }
 
 impl NoiseTestPeer {
-    fn new(peer_id: PeerId, tunnel: Box<dyn Tunnel>, initiator: bool) -> Self {
+    const PRIVATE_KEY: [u8; 32] = [0x11; 32];
+
+    pub(super) fn new(peer_id: PeerId, tunnel: Box<dyn Tunnel>, initiator: bool) -> Self {
         let builder = snow::Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap())
             .prologue(b"easytier-peerconn-noise")
             .unwrap()
-            .local_private_key(&[0x11; 32])
+            .local_private_key(&Self::PRIVATE_KEY)
             .unwrap();
         let hs = if initiator {
             builder.build_initiator()
@@ -459,7 +461,20 @@ impl NoiseTestPeer {
         }
     }
 
-    async fn send(&mut self, msg: impl prost::Message, packet_type: PacketType, dst: PeerId) {
+    pub(super) fn public_key() -> [u8; 32] {
+        PublicKey::from(&StaticSecret::from(Self::PRIVATE_KEY)).to_bytes()
+    }
+
+    pub(super) fn handshake_hash(&self) -> &[u8] {
+        self.hs.get_handshake_hash()
+    }
+
+    pub(super) async fn send(
+        &mut self,
+        msg: impl prost::Message,
+        packet_type: PacketType,
+        dst: PeerId,
+    ) {
         let mut noise_msg = vec![0u8; 4096];
         let len = self
             .hs
@@ -471,7 +486,7 @@ impl NoiseTestPeer {
     }
 
     /// Returns the decoded message and the sender's peer ID.
-    async fn recv<Msg: prost::Message + Default>(
+    pub(super) async fn recv<Msg: prost::Message + Default>(
         &mut self,
         packet_type: PacketType,
     ) -> (Msg, PeerId) {

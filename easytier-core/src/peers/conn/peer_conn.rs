@@ -1999,10 +1999,83 @@ mod tests {
     use super::*;
     use crate::{
         foundation::stats::{LabelSet, MetricName, StatsManager},
-        peers::test_support::NoopPeerContext,
+        peers::{
+            test_support::NoopPeerContext,
+            tests::{NoiseTestPeer, admin_context},
+        },
         tunnel::ring::create_ring_tunnel_pair,
     };
     use futures::FutureExt;
+
+    #[tokio::test]
+    async fn encrypted_root_only_peer_cannot_sync_a_legacy_root() {
+        let context = admin_context(1);
+        let store = Arc::new(PeerSessionStore::new());
+        let key = SessionKey::new(context.network_name(), 2);
+        let server_key = NoiseTestPeer::public_key();
+        let algorithm = context.flags().encryption_algorithm;
+        let pending = store
+            .prepare_responder(
+                store.begin().unwrap(),
+                key.clone(),
+                None,
+                algorithm.clone(),
+                algorithm.clone(),
+                Some(server_key),
+                false,
+                false,
+            )
+            .unwrap();
+        let existing = store.commit(pending, server_key, || Ok(None)).unwrap();
+        let (local, remote) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, context.clone(), local, store.clone());
+        let mut server = NoiseTestPeer::new(2, remote, false);
+
+        let (result, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(client.do_handshake_as_client(), async {
+                let (request, client_id) = server
+                    .recv::<PeerConnNoiseMsg1Pb>(PacketType::NoiseHandshakeMsg1)
+                    .await;
+                let msg1_hash = server.handshake_hash();
+                let proof = context.secret_proof(msg1_hash).unwrap().finalize();
+                let mut response = PeerConnNoiseMsg2Pb {
+                    b_network_name: request.a_network_name.clone(),
+                    role_hint: 1,
+                    action: PeerConnSessionActionPb::Sync.into(),
+                    b_session_generation: existing.session_generation(),
+                    b_conn_id: Some(uuid::Uuid::new_v4().into()),
+                    a_conn_id_echo: request.a_conn_id,
+                    secret_proof_32: Some(proof.into_bytes().to_vec()),
+                    server_encryption_algorithm: algorithm,
+                    features: vec![ROOT_FEATURE.into()],
+                    ..Default::default()
+                };
+                response.encrypted_root_key = Some(
+                    RootContext {
+                        msg1_hash,
+                        network: &request.a_network_name,
+                        client_id,
+                        server_id: 2,
+                        client_key: request.client_static_pubkey.as_deref().unwrap(),
+                    }
+                    .encrypt(&response, &existing.root_key())
+                    .unwrap(),
+                );
+                server
+                    .send(response, PacketType::NoiseHandshakeMsg2, client_id)
+                    .await;
+            })
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("upgrade requires a new root"),
+            "{error:?}"
+        );
+        assert!(Arc::ptr_eq(&existing, &store.get(&key).unwrap()));
+        assert!(store.reject_downgrade(&key).is_ok());
+    }
 
     #[test]
     fn root_envelope_authenticates_receiver_and_handshake_context() {
