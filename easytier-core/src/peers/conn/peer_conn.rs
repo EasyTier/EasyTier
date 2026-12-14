@@ -1434,35 +1434,6 @@ impl PeerConn {
         Ok(())
     }
 
-    pub(super) fn admit_session(
-        &mut self,
-        admission: &ArcPeerContext,
-        previous: Option<Arc<PeerSession>>,
-    ) -> Result<Option<std::sync::Weak<PeerSession>>, Error> {
-        if let Some(active) = &previous
-            && let Some(pending) = self
-                .noise_handshake_result
-                .as_mut()
-                .and_then(|noise| noise.pending.as_mut())
-        {
-            pending.reuse_counters(active)?;
-        }
-        self.commit_session(admission)?;
-        let session = self.session_filter.session.load();
-        if let Some(previous) = previous
-            && session
-                .as_ref()
-                .is_some_and(|current| !Arc::ptr_eq(current, &previous))
-        {
-            previous.invalidate();
-        }
-        Ok(if self.is_unverified_client() {
-            session.as_ref().map(Arc::downgrade)
-        } else {
-            None
-        })
-    }
-
     fn is_unverified_client(&self) -> bool {
         self.is_client == Some(true)
             && self.noise_handshake_result.as_ref().is_some_and(|noise| {
@@ -1493,7 +1464,7 @@ impl PeerConn {
         let foreign = self.foreign_context.take();
         let noise = self.noise_handshake_result.as_ref().unwrap();
         if self.is_unverified_client() {
-            let session = self.peer_session_store.connection_only(pending)?;
+            let session = self.peer_session_store.connection_only(pending, key)?;
             self.session_filter.set_peer_id(noise.peer_id);
             self.session_filter.set_session(session);
             return Ok(());
@@ -1907,6 +1878,11 @@ impl PeerConn {
 
     pub fn get_close_notifier(&self) -> Arc<PeerConnCloseNotify> {
         self.close_event_notifier.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_for_test(&self) -> Arc<PeerSession> {
+        self.session_filter.session.load_full().unwrap()
     }
 
     #[cfg(test)]
