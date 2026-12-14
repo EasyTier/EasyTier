@@ -421,8 +421,14 @@ configuration, or connectivity state.
 ### Native shared TUN ownership
 
 The native composition owns `SharedVirtualNicRegistry`. Named desktop TUNs
-are shared within a network namespace; mobile instances attach to one supplied
-TUN descriptor. Members own address, route, and MTU claims, not the physical
+are shared within a network namespace by default. For a single instance,
+`--dev-name et0 --dedicated-tun` (TOML: `dev_name = "et0"` and
+`dedicated_tun = true` under `[flags]`) keeps the interface name but bypasses
+the shared dispatcher and its bounded flow table. Use a distinct name for
+each dedicated device. Unnamed desktop TUNs are already dedicated.
+
+Mobile instances always attach to one supplied TUN descriptor. Shared TUN
+members own address, route, and MTU claims, not the physical
 device. Bootstrap route cleanup runs only when that device is created. Mobile
 IPv6 claims are initialized before forwarding and follow public IPv6 updates.
 Mobile VPN configuration is projected from admitted members' native claims.

@@ -144,6 +144,9 @@ core_clap:
   dev_name:
     en: "optional tun interface name"
     zh-CN: "可选的TUN接口名称"
+  dedicated_tun:
+    en: "use the named TUN exclusively instead of sharing it with other instances; ignored on mobile"
+    zh-CN: "独占指定名称的 TUN 网卡，不与其他实例共享。移动端忽略此选项。"
   mtu:
     en: "mtu of the TUN device, default is 1380 for non-encryption, 1360 for encryption"
     zh-CN: "TUN设备的MTU，默认为非加密时为1380，加密时为1360"
