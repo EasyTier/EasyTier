@@ -802,6 +802,9 @@ impl ForeignNetworkManagerData {
         let Some(expected_entry) = expected_entry.upgrade() else {
             return;
         };
+        let Ok(_admission) = expected_entry.lock.try_lock() else {
+            return;
+        };
         if self
             .network_peer_maps
             .remove_if(network_name, |_, entry| {
@@ -861,7 +864,11 @@ impl ForeignNetworkManagerData {
         drop(l);
 
         if new_added {
+            defer!(rollback => sync [data = self, name = network_identity.network_name.clone(), weak = Arc::downgrade(&entry)] {
+                data.remove_empty_network_if_current(&name, &weak);
+            });
             entry.prepare(self.global_peer_map.clone()).await;
+            let _ = rollback.defuse();
         }
 
         Some((entry, new_added))
@@ -1002,6 +1009,30 @@ impl ForeignNetworkManager {
             .map(|v| v.my_peer_id)
     }
 
+    fn relay_data_allowed(&self, network_name: &str) -> Result<bool, Error> {
+        let flags = self.parent_context.flags();
+        let allowed =
+            check_network_in_relay_whitelist(&flags.relay_network_whitelist, network_name);
+        if !flags.relay_all_peer_rpc {
+            allowed?;
+            return Ok(true);
+        }
+        Ok(allowed.is_ok())
+    }
+
+    pub fn handshake_context(
+        &self,
+        network_name: &str,
+    ) -> Result<Option<(PeerId, ArcPeerContext)>, Error> {
+        self.relay_data_allowed(network_name)?;
+        Ok(self.data.get_network_entry(network_name).map(|entry| {
+            (
+                entry.my_peer_id,
+                entry.peer_context.clone() as ArcPeerContext,
+            )
+        }))
+    }
+
     pub fn is_existing_credential_pubkey_trusted(
         &self,
         network_name: &str,
@@ -1020,14 +1051,7 @@ impl ForeignNetworkManager {
         let conn_id = peer_conn.get_conn_id();
         tracing::info!(peer_conn = ?conn_info, network = ?peer_network, "add new peer conn in foreign network manager");
 
-        let parent_flags = self.parent_context.flags();
-        let ret = check_network_in_relay_whitelist(
-            &parent_flags.relay_network_whitelist,
-            &peer_network.network_name,
-        );
-        if ret.is_err() && !parent_flags.relay_all_peer_rpc {
-            return ret.map_err(Error::Other);
-        }
+        let relay_data = self.relay_data_allowed(&peer_network.network_name)?;
 
         let peer_digest_empty = Self::network_secret_digest_is_empty(&peer_network);
         let Some((entry, new_added)) = self
@@ -1036,7 +1060,7 @@ impl ForeignNetworkManager {
                 &peer_network,
                 !peer_digest_empty,
                 peer_conn.get_my_peer_id(),
-                ret.is_ok(),
+                relay_data,
                 self.rpc_registrar.clone(),
                 self.parent_context.clone(),
                 self.foreign_context_default_flags.clone(),
@@ -1069,14 +1093,13 @@ impl ForeignNetworkManager {
 
         self.ensure_event_handler_started(&entry);
 
+        let _g = entry.lock.lock().await;
         let same_identity = entry.network == peer_network;
         let peer_identity_type = peer_conn.get_peer_identity_type();
         let credential_peer_trusted = peer_digest_empty
             && Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
         let credential_identity_mismatch = credential_peer_trusted
             && Self::should_reject_credential_trust_path(peer_identity_type);
-
-        let _g = entry.lock.lock().await;
 
         if !self
             .data
@@ -1164,6 +1187,8 @@ impl ForeignNetworkManager {
                     Ok(e) => {
                         match &e {
                             PeerContextEvent::PeerRemoved(peer_id) => {
+                                let Some(current) = entry_for_cleanup.upgrade() else { break };
+                                let _admission = current.lock.lock().await;
                                 tracing::info!(?e, "remove peer from foreign network manager");
                                 if let Some(traffic_metrics) = traffic_metrics.upgrade() {
                                     traffic_metrics.remove_peer(*peer_id);
