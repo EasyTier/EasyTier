@@ -4,6 +4,7 @@ mod hole_punch;
 pub(crate) mod ip;
 pub mod stun;
 
+pub(crate) use flow::FlowHash;
 pub use flow::FlowKey;
 
 pub(crate) use hole_punch::{
@@ -566,7 +567,7 @@ pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
     /// Local scheduling metadata; never serialized into a tunnel packet.
-    pub(crate) flow_key: Option<FlowKey>,
+    pub(crate) flow_hash: Option<FlowHash>,
     /// Remaining RPC fragments, kept together only until the connection writer.
     /// Box the Vec header so ordinary packets only carry one extra pointer.
     #[allow(clippy::box_collection)]
@@ -580,7 +581,7 @@ impl std::fmt::Debug for ZCPacket {
         f.debug_struct("ZCPacket")
             .field("inner", &self.inner)
             .field("packet_type", &self.packet_type)
-            .field("flow_key", &self.flow_key)
+            .field("flow_hash", &self.flow_hash)
             .field("batch", &self.batch)
             .field("peer_session", &self.peer_session.is_some())
             .finish()
@@ -660,7 +661,7 @@ impl ZCPacket {
         Self {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
-            flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -670,7 +671,7 @@ impl ZCPacket {
         Self {
             inner: buf,
             packet_type,
-            flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -720,7 +721,7 @@ impl ZCPacket {
             .copy_from_slice(foreign_zc_packet.tunnel_payload());
 
         ret.fill_peer_manager_hdr(0, 0, PacketType::ForeignNetworkPacket as u8);
-        ret.flow_key = foreign_zc_packet.flow_key;
+        ret.flow_hash = foreign_zc_packet.flow_hash;
         ret.batch = foreign_zc_packet.batch.as_ref().map(|rest| {
             Box::new(
                 rest.iter()
@@ -906,7 +907,7 @@ impl ZCPacket {
             unsafe { buf.set_len(new_pm_offset) };
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
-            packet.flow_key = self.flow_key;
+            packet.flow_hash = self.flow_hash;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
             return packet;
@@ -985,7 +986,7 @@ impl ZCPacket {
             },
             ZCPacketType::DummyTunnel,
         );
-        packet.flow_key = self.flow_key;
+        packet.flow_hash = self.flow_hash;
         packet.batch = batch.map(|rest| {
             Box::new(
                 (*rest)

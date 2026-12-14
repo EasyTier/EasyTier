@@ -1,6 +1,11 @@
 //! Local IP flow metadata for unfragmented TCP and UDP packets.
 
-use std::net::SocketAddr;
+use std::{
+    hash::{BuildHasher, RandomState},
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::LazyLock,
+};
 
 use super::{
     ZCPacket,
@@ -14,7 +19,27 @@ pub struct FlowKey {
     pub protocol: u8,
 }
 
-pub(crate) fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
+/// Process-local correlation token, not a unique identifier or a wire field.
+/// Each peer independently hashes this token into its binding table.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct FlowHash(NonZeroU64);
+
+impl From<FlowKey> for FlowHash {
+    fn from(key: FlowKey) -> Self {
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        Self(NonZeroU64::new(HASHER.hash_one(key)).unwrap_or(NonZeroU64::MIN))
+    }
+}
+
+pub(crate) fn parse_flow_hash(packet: &ZCPacket) -> Option<FlowHash> {
+    let key = parse_flow_key(packet)?;
+    let flow_hash = FlowHash::from(key);
+    tracing::trace!(target: "easytier_core::flow", ?flow_hash, src = %key.src,
+        dst = %key.dst, protocol = key.protocol, "parsed flow");
+    Some(flow_hash)
+}
+
+fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
     let parsed = parse_ip_packet(packet.payload())?;
     // Skip every actual fragment, including the first one with ports.
     if parsed.is_fragment || !parsed.has_valid_length {
@@ -107,11 +132,13 @@ mod tests {
     }
 
     #[test]
-    fn flow_key_survives_local_conversions_but_is_not_on_the_wire() {
+    fn flow_hash_survives_local_conversions_but_is_not_on_the_wire() {
         let mut original = ipv4(17, 0, 0);
-        original.flow_key = parse_flow_key(&original);
-        let key = original.flow_key;
+        original.flow_hash = parse_flow_hash(&original);
+        let key = original.flow_hash;
         assert!(key.is_some());
+        assert_eq!(key, parse_flow_hash(&ipv4(17, 0x4000, 99)));
+        assert_ne!(key, parse_flow_hash(&ipv4(6, 0, 0)));
         let mut converted = original.clone();
         for kind in [
             ZCPacketType::TCP,
@@ -120,15 +147,15 @@ mod tests {
             ZCPacketType::TCP,
         ] {
             converted = converted.convert_type(kind);
-            assert_eq!(converted.flow_key, key);
+            assert_eq!(converted.flow_hash, key);
             assert_eq!(converted.payload(), original.payload());
         }
         let received = ZCPacket::new_from_buf(converted.inner(), ZCPacketType::TCP);
-        assert!(received.flow_key.is_none());
+        assert!(received.flow_hash.is_none());
         let wrapped = ZCPacket::new_for_foreign_network(&"network".to_owned(), 2, &original);
-        assert_eq!(wrapped.flow_key, key);
+        assert_eq!(wrapped.flow_hash, key);
         let unwrapped = wrapped.foreign_network_packet();
-        assert_eq!(unwrapped.flow_key, key);
+        assert_eq!(unwrapped.flow_hash, key);
         assert_eq!(unwrapped.payload(), original.payload());
     }
 
@@ -183,8 +210,8 @@ mod tests {
         original.mut_payload()[2..4].copy_from_slice(&1024u16.to_be_bytes());
         original.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
         let mut packet = original.clone();
-        packet.flow_key = parse_flow_key(&packet);
-        let key = packet.flow_key;
+        packet.flow_hash = parse_flow_hash(&packet);
+        let key = packet.flow_hash;
         assert!(key.is_some());
         let compressor = DefaultCompressor::new();
         compressor
@@ -194,11 +221,11 @@ mod tests {
         assert!(packet.peer_manager_header().unwrap().is_compressed());
         let encryptor = crate::tunnel::encrypt::create_encryptor("aes-gcm", [1; 16], [2; 32]);
         encryptor.encrypt(&mut packet).unwrap();
-        assert_eq!(packet.flow_key, key);
+        assert_eq!(packet.flow_hash, key);
         let mut packet = packet.convert_type(ZCPacketType::UDP);
         encryptor.decrypt(&mut packet).unwrap();
         compressor.decompress(&mut packet).await.unwrap();
-        assert_eq!(packet.flow_key, key);
+        assert_eq!(packet.flow_hash, key);
         assert_eq!(packet.payload(), original.payload());
     }
 }
