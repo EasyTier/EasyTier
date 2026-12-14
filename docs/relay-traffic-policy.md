@@ -1,41 +1,114 @@
-# 共享节点：按网络统计与限制中转流量
+# Relay traffic accounting and limits on a shared node
 
-作为公共共享节点（public server）为其他网络提供打洞与中转服务时，
-节点会对每个接入的外部网络（foreign network）单独统计中转流量，
-并支持限速、封禁与自动配额。
+When you run EasyTier as a public shared node, other networks (called
+*foreign networks* below) use your node for hole punching and, when a direct
+connection can't be made, for relaying their traffic. Relayed traffic costs
+you bandwidth, so the node keeps separate traffic statistics for each foreign
+network and lets you limit, throttle or ban networks that use too much.
 
-## 统计内容
+Everything described here applies only to foreign networks. Traffic of the
+network your node itself belongs to is never counted or limited by these
+features.
 
-每个外部网络记录：
+## Units
 
-- 累计中转流量（数据 + 控制）与包数、其中的数据流量；
-- 被策略丢弃的流量（限速 / 封禁 / `foreign_relay_bps_limit`）；
-- 最近 5 秒平均速率与峰值速率；
-- 当前配额周期内已用流量。
+All rates are in **bytes per second**, not bits. To convert from bandwidth,
+divide by 8: 10 Mbps is 1,250,000 bytes per second. Traffic quotas are in
+**MiB** (1 MiB = 1,048,576 bytes).
 
-统计在进程内存中保存，节点重启后清零；离线且无手动设置的网络在空闲一段时间后会被清理。
+On the command line of `easytier-core` and in the config file, rates are
+plain numbers. Only `easytier-cli` accepts suffixes (see
+[Managing networks at runtime](#managing-networks-at-runtime)).
 
-## 启动参数
+## What is measured
 
-| 参数 | 说明 |
-|------|------|
-| `--foreign-network-traffic-quota-mb <N>` | 每个外部网络每个周期允许中转的流量（MiB），0 表示不限制 |
-| `--foreign-network-quota-period-secs <S>` | 配额周期，默认 86400（一天） |
-| `--foreign-network-quota-exceeded-bps <B>` | 超出配额后限速到 B 字节/秒，直到周期结束；为 0 时直接断开并封禁到周期结束 |
-| `--relay-network-blacklist <列表>` | 永远拒绝接入的网络名，逗号或空格分隔，支持通配符 |
-| `--foreign-relay-total-bps-limit <B>` | **所有外部网络加起来**的中转速率上限（字节/秒），0 表示不限制 |
+For each foreign network the node records:
 
-原有的 `--foreign-relay-bps-limit` 仍然生效，它对**每个网络分别**限速（每个网络各有一个独立的桶）。
-`--foreign-relay-total-bps-limit` 则是所有外部网络**共用一个桶**，用来保证中转总共不超过服务器带宽的某个份额。
+- the total traffic it relayed for the network, in bytes and packets, and how
+  much of that was data (the rest is control traffic such as routing and RPC);
+- the traffic it dropped because of a limit or a ban;
+- the current rate, averaged over the last 5 seconds, and the highest rate
+  seen so far;
+- the traffic relayed in the network's current quota period.
 
-所有限制同时生效，一个包要依次通过：原有的按网络限速 → 手动 / 配额限速 → 总量限速。
-被网络自身限制丢弃的包不会消耗总量额度，避免一个超限网络拖累其他网络。
-总量限速和按网络限速一样只作用于数据包，按整个包长度计算；本地自己网络的流量不受影响。
+Traffic of the network that reaches your node through another shared node is
+counted too, and the bans, quotas, manual limits and combined limit described
+below apply to it as well.
 
-总量限速是"先到先得"的：单靠它，一个大流量网络可以占满整个额度。
-建议同时设置 `--foreign-relay-bps-limit`，让每个网络都只能用到总额度的一小部分。
+The statistics live in memory only and start from zero when the node
+restarts. A network is removed from the list once it is offline, is not
+banned, has no manual limit, and has been idle for longer than its quota
+period or one hour, whichever is longer.
 
-示例：服务器 100 Mbps，给中转最多留 50 Mbps（≈ 6 MiB/s），单个网络最多 192 KiB/s：
+## Startup options
+
+| Option | Meaning |
+|--------|---------|
+| `--foreign-relay-bps-limit <bytes/s>` | Rate limit applied to **each** foreign network separately. Every network gets its own limit of this size. Default: no limit. This option existed before these features. |
+| `--foreign-relay-total-bps-limit <bytes/s>` | Rate limit for **all** foreign networks **combined**. `0` (the default) means no limit. |
+| `--foreign-network-traffic-quota-mb <MiB>` | How much traffic each foreign network may relay per quota period. `0` (the default) means no quota. |
+| `--foreign-network-quota-period-secs <seconds>` | Length of the quota period. Default: `86400` (one day). |
+| `--foreign-network-quota-exceeded-bps <bytes/s>` | What happens when a network uses up its quota. A non-zero value throttles the network to this rate until its period ends. `0` (the default) disconnects the network and bans it until its period ends. |
+| `--relay-network-blacklist <names>` | Networks that are never served. Separate names with spaces or commas. `*` matches any sequence of characters and `?` matches one character; matching is case-sensitive. Example: `bad-net,abuse*`. |
+
+Each option can also be set in the `[flags]` section of the config file,
+using the option name with underscores, for example:
+
+```toml
+[flags]
+foreign_relay_total_bps_limit = "6250000"
+foreign_relay_bps_limit = "196608"
+```
+
+### How the limits work together
+
+Every limit is enforced at the same time, so the strictest one decides. A
+data packet that the node relays between two peers of a foreign network
+passes these checks in order:
+
+1. the per-network limit from `--foreign-relay-bps-limit`;
+2. the network's manual limit or quota throttle, if it has one;
+3. the combined limit from `--foreign-relay-total-bps-limit`.
+
+A packet dropped by one of the network's own limits (steps 1 and 2) never
+reaches step 3, so a network that is over its own limit doesn't use up the
+combined budget that the other networks share. Traffic arriving from another
+shared node skips step 1 and goes through steps 2 and 3.
+
+Two details differ between the old and the new limits:
+
+- `--foreign-relay-bps-limit` counts only the payload of each packet, and it
+  is applied both when the node receives the network's traffic and when it
+  forwards it.
+- The new limits (manual limit, quota throttle and combined limit) count the
+  whole packet, including EasyTier's own header, and are applied when the
+  node forwards the traffic.
+
+Rate limits only ever drop **data** packets. Control packets are always
+forwarded, though they are still counted, so a limited network stays
+connected and manageable. Quotas count both data and control traffic.
+
+Each limit allows a burst of up to one second's worth of traffic. Any limit
+below 8,196 bytes per second behaves as 8,196 bytes per second.
+
+### Quota periods
+
+Each network has its own quota period. It starts when the node first sees the
+network, not at a fixed time of day, and a new period begins every
+`--foreign-network-quota-period-secs` after that. When a new period starts,
+the network's period traffic goes back to zero and any throttle or ban caused
+by the quota is lifted.
+
+### Choosing values
+
+The combined limit is first come, first served: on its own, a few busy
+networks can take all of it and leave nothing for the rest. Set
+`--foreign-relay-bps-limit` as well, so that no single network can use more
+than a small share of the combined limit.
+
+For example, on a server with 100 Mbps of bandwidth where you want to keep
+50 Mbps for yourself, you could allow foreign networks 50 Mbps in total and
+each network about 1.5 Mbps:
 
 ```sh
 easytier-core ... \
@@ -43,39 +116,91 @@ easytier-core ... \
   --foreign-relay-bps-limit 196608
 ```
 
-示例：每个网络每天 20 GiB，超出后限速到 256 KiB/s：
+To also give each network 20 GiB per day and slow it down to 256 KiB per
+second once it has used that much:
 
 ```sh
-easytier-core --network-name pub --network-secret xxx -l tcp://0.0.0.0:11010 \
+easytier-core ... \
   --foreign-network-traffic-quota-mb 20480 \
   --foreign-network-quota-exceeded-bps 262144
 ```
 
-这些参数同样可以写在配置文件的 `[flags]` 中。
+## Managing networks at runtime
 
-## 运行时管理（easytier-cli）
+Use `easytier-cli relay-traffic` (or its short form `easytier-cli relay`).
+Add `-p <host:port>` if your node's RPC portal doesn't use the default
+address.
 
 ```sh
-easytier-cli relay-traffic                 # 查看在线网络的流量（别名：relay）
-easytier-cli relay-traffic list --all      # 包括已离线的网络
-easytier-cli -o json relay-traffic         # JSON 输出，便于脚本 / 监控采集
-easytier-cli relay-traffic limit <网络名> 2M     # 限速 2 MiB/s，支持 K/M/G 后缀，0 取消
-easytier-cli relay-traffic unlimit <网络名>      # 取消手动限速
-easytier-cli relay-traffic ban <网络名> -d 12h -r "流量滥用"  # 断开并禁止连接，-d 省略则永久
-easytier-cli relay-traffic unban <网络名>
-easytier-cli relay-traffic reset [网络名]        # 清零统计（并解除配额造成的限制）
-easytier-cli relay-traffic total-limit 6M        # 临时修改总量上限为 6 MiB/s，0 取消总量限制
-easytier-cli relay-traffic total-limit config    # 恢复为启动参数 / 配置文件中的值
+# Show online and banned networks, busiest first
+easytier-cli relay-traffic
+
+# Also show networks that are currently offline
+easytier-cli relay-traffic list --all
+
+# The same information as JSON, for scripts and monitoring
+easytier-cli -o json relay-traffic
+
+# Limit one network to 2 MiB per second (0 removes the limit)
+easytier-cli relay-traffic limit <network> 2M
+
+# Remove that network's manual limit
+easytier-cli relay-traffic unlimit <network>
+
+# Disconnect a network and refuse its connections for 12 hours
+easytier-cli relay-traffic ban <network> -d 12h -r "excessive traffic"
+
+# Lift a ban
+easytier-cli relay-traffic unban <network>
+
+# Reset the statistics of one network, or of all networks if no name is given
+easytier-cli relay-traffic reset [network]
+
+# Change the combined limit to 6 MiB per second (0 removes it)
+easytier-cli relay-traffic total-limit 6M
+
+# Go back to the combined limit from the startup options or config file
+easytier-cli relay-traffic total-limit config
 ```
 
-`relay-traffic` 列表顶部的 `total relay:` 一行显示所有外部网络当前的总速率、生效中的总量上限，
-以及因总量上限被丢弃的流量。`total-limit` 的运行时修改在重启后失效，长期设置请用启动参数或配置文件。
+Rates in `limit` and `total-limit` accept the suffixes `K`, `M` and `G`,
+which mean multiples of 1,024 (so `2M` is 2,097,152 bytes per second).
+Decimals such as `1.5M` are allowed. Durations in `ban -d` accept `s`, `m`,
+`h` and `d`; a plain number means seconds. Without `-d`, the ban lasts until
+you lift it.
 
-说明：
+The two lines above the table show the node-wide settings:
 
-- 限速只作用于数据包；路由、RPC 等控制包始终放行（但计入统计），保证网络可管理。
-- 封禁会立即断开该网络在本节点上的所有连接，并在握手阶段拒绝其重连；封禁期间所有包都会被丢弃。
-- 手动限速与封禁仅保存在内存中，重启后需要重新设置；需要长期生效的封禁请使用 `--relay-network-blacklist`。
-- 同一网络从其他共享节点转发过来的流量（ForeignNetworkPacket）同样计入该网络的统计与限制。
+```
+quota: 20 GiB per 86400s, then throttle to 256 KiB/s, global per-network limit 192 KiB/s
+total relay: 3.1 MiB/s of 5.96 MiB/s, dropped by total limit: 120 MiB
+```
 
-对应的管理 RPC 为 `api.instance.ForeignNetworkTrafficRpc`（见 `easytier-proto/proto/api_instance.proto`）。
+The second line is the combined rate of all foreign networks right now, the
+combined limit currently in force, and how much traffic the combined limit
+has dropped. It says `runtime override` when the limit was changed with
+`total-limit`.
+
+### Things to keep in mind
+
+- A ban disconnects every connection the network has to your node, and new
+  connections from it are refused during the handshake. While it is banned,
+  all of its traffic is dropped.
+- `reset` sets the network's statistics back to zero, starts a new quota
+  period and lifts any throttle or ban caused by the quota. It doesn't remove
+  manual limits or manual bans.
+- To end a ban caused by the quota early, use `reset`, not `unban`. `unban`
+  doesn't clear the traffic already used in the period, so the quota bans
+  the network again within a second.
+- Manual limits, manual bans and `total-limit` changes are kept in memory
+  only and are lost when the node restarts. Use the startup options or the
+  config file for settings that should last, and `--relay-network-blacklist`
+  for permanent bans.
+- Packets that `--foreign-relay-bps-limit` drops while the node is receiving
+  them are not included in the `dropped` column. Packets dropped while
+  forwarding are.
+
+## Management API
+
+The commands above use the `api.instance.ForeignNetworkTrafficRpc` service.
+Its messages are defined in `easytier-proto/proto/api_instance.proto`.
