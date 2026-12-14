@@ -266,6 +266,18 @@ core_clap:
   foreign_relay_bps_limit:
     en: "the maximum bps limit for foreign network relay, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "作为共享节点时，限制非本地网络的流量转发速率，默认无限制，单位 BPS （字节每秒）"
+  foreign_network_traffic_quota_mb:
+    en: "as a shared node, the relay traffic quota of each foreign network per quota period, 0 means unlimited. unit: MiB"
+    zh-CN: "作为共享节点时，每个非本地网络在一个配额周期内允许中转的流量，0 表示不限制，单位 MiB"
+  foreign_network_quota_period_secs:
+    en: "length of the foreign network relay quota period in seconds, default is 86400 (one day)"
+    zh-CN: "非本地网络中转流量配额的统计周期，单位秒，默认 86400（一天）"
+  foreign_network_quota_exceeded_bps:
+    en: "relay rate applied to a foreign network that exceeded its quota until the period ends. 0 disconnects and bans the network until the period ends. unit: BPS (bytes per second)"
+    zh-CN: "非本地网络超出配额后、直到周期结束前的中转限速；为 0 时直接断开并禁止该网络连接直到周期结束。单位 BPS（字节每秒）"
+  relay_network_blacklist:
+    en: "as a shared node, foreign network names that are never served, separated by spaces or commas, wildcards allowed. e.g.: 'bad-net abuse*'"
+    zh-CN: "作为共享节点时，禁止接入的非本地网络名称，用空格或逗号分隔，支持通配符，例如：'bad-net abuse*'"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"

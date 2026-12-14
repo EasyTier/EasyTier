@@ -1331,6 +1331,10 @@ impl PeerManagerCore {
             .await
     }
 
+    pub(crate) fn foreign_network_manager(&self) -> &ForeignNetworkManager {
+        &self.foreign_network_manager
+    }
+
     pub async fn foreign_network_route_summary(&self) -> RouteForeignNetworkSummary {
         self.get_route().get_foreign_network_summary().await
     }

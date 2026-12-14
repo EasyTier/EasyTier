@@ -92,6 +92,18 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Shared node only: relay quota of each foreign network, in MiB per quota
+  // period. 0 disables quotas.
+  uint64 foreign_network_traffic_quota_mb = 48 [(easytier.flag) = { default: "0" }];
+  // Length of one quota period in seconds.
+  uint64 foreign_network_quota_period_secs = 49 [(easytier.flag) = { default: "86400" }];
+  // Relay rate (bytes per second) applied to a foreign network that exceeded
+  // its quota until the period ends. 0 disconnects and bans it instead.
+  uint64 foreign_network_quota_exceeded_bps = 50 [(easytier.flag) = { default: "0" }];
+  // Shared node only: foreign network name patterns (wildcards allowed,
+  // separated by spaces or commas) that are never served.
+  string relay_network_blacklist = 51 [(easytier.flag) = { default: "" }];
 }
 
 

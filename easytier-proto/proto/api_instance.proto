@@ -201,6 +201,96 @@ service PeerManageRpc {
       returns (GetForeignNetworkSummaryResponse);
 }
 
+// Relay traffic of one foreign network served by this (shared) node.
+message ForeignNetworkTrafficInfo {
+  string network_name = 1;
+  // Whether the network currently has peers connected to this node.
+  bool online = 2;
+  uint32 peer_count = 3;
+  // Cumulative relayed traffic (data + control) since tracking started.
+  uint64 relayed_bytes = 4;
+  uint64 relayed_packets = 5;
+  uint64 relayed_data_bytes = 6;
+  // Traffic dropped by rate limits or bans.
+  uint64 dropped_bytes = 7;
+  uint64 dropped_packets = 8;
+  // Rate averaged over the last few seconds, and the highest rate seen.
+  uint64 current_bps = 9;
+  uint64 peak_bps = 10;
+  // Traffic relayed in the current quota period.
+  uint64 period_bytes = 11;
+  int64 period_start_unix = 12;
+  optional uint64 quota_bytes = 13;
+  // Rate limit set by the operator.
+  optional uint64 manual_limit_bps = 14;
+  // Rate limit applied because the quota was exceeded.
+  optional uint64 quota_limit_bps = 15;
+  bool banned = 16;
+  bool ban_by_quota = 17;
+  optional int64 ban_until_unix = 18;
+  string ban_reason = 19;
+  int64 last_active_unix = 20;
+}
+
+message ForeignNetworkTrafficPolicyInfo {
+  optional uint64 quota_bytes = 1;
+  uint64 period_secs = 2;
+  optional uint64 exceeded_bps = 3;
+  string blacklist = 4;
+  optional uint64 global_relay_bps_limit = 5;
+}
+
+message ListForeignNetworkTrafficRequest { InstanceIdentifier instance = 1; }
+
+message ListForeignNetworkTrafficResponse {
+  repeated ForeignNetworkTrafficInfo networks = 1;
+  ForeignNetworkTrafficPolicyInfo policy = 2;
+}
+
+message SetForeignNetworkRateLimitRequest {
+  InstanceIdentifier instance = 1;
+  string network_name = 2;
+  // 0 removes the limit. unit: bytes per second
+  uint64 bps_limit = 3;
+}
+
+message BanForeignNetworkRequest {
+  InstanceIdentifier instance = 1;
+  string network_name = 2;
+  // 0 bans until lifted.
+  uint64 duration_secs = 3;
+  string reason = 4;
+}
+
+message UnbanForeignNetworkRequest {
+  InstanceIdentifier instance = 1;
+  string network_name = 2;
+}
+
+message ResetForeignNetworkTrafficRequest {
+  InstanceIdentifier instance = 1;
+  // Empty resets every network.
+  string network_name = 2;
+}
+
+message ForeignNetworkTrafficControlResponse {
+  // Number of networks affected / peers disconnected.
+  uint32 affected = 1;
+}
+
+service ForeignNetworkTrafficRpc {
+  rpc ListForeignNetworkTraffic(ListForeignNetworkTrafficRequest)
+      returns (ListForeignNetworkTrafficResponse);
+  rpc SetForeignNetworkRateLimit(SetForeignNetworkRateLimitRequest)
+      returns (ForeignNetworkTrafficControlResponse);
+  rpc BanForeignNetwork(BanForeignNetworkRequest)
+      returns (ForeignNetworkTrafficControlResponse);
+  rpc UnbanForeignNetwork(UnbanForeignNetworkRequest)
+      returns (ForeignNetworkTrafficControlResponse);
+  rpc ResetForeignNetworkTraffic(ResetForeignNetworkTrafficRequest)
+      returns (ForeignNetworkTrafficControlResponse);
+}
+
 enum ConnectorStatus {
   CONNECTED = 0;
   DISCONNECTED = 1;

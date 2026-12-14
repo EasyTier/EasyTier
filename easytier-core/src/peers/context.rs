@@ -338,6 +338,11 @@ impl CorePeerContext {
         self.config.clone()
     }
 
+    /// The uniform per-network relay limit (`foreign_relay_bps_limit`), if any.
+    pub(crate) fn foreign_relay_bps_limit(&self) -> Option<u64> {
+        self.snapshot().traffic_limits().foreign_relay_bps
+    }
+
     pub fn stats_manager(&self) -> Arc<StatsManager> {
         self.stats_manager.clone()
     }
