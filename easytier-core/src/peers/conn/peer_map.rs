@@ -620,7 +620,7 @@ mod tests {
                 for p2p_only in [true, false] {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-                    packet.flow_key = flow_key;
+                    packet.flow_hash = flow_key.map(Into::into);
                     let result =
                         send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
                             .await;

@@ -2669,7 +2669,7 @@ impl PeerOutboundPacketRouter {
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
         if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
-            msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+            msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
         }
 
         self.counters
@@ -2842,7 +2842,7 @@ impl PeerOutboundPacketRouter {
             ip_addr = meta.destination;
         }
 
-        msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+        msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
 
         let packet_policy = self.context.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
@@ -4061,7 +4061,7 @@ mod tests {
             let mut packet = ZCPacket::new_with_payload(&bytes);
             packet.fill_peer_manager_hdr(core.my_peer_id(), core.my_peer_id(), packet_type as u8);
             packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
-            assert!(packet.flow_key.is_none());
+            assert!(packet.flow_hash.is_none());
             core.send_msg_for_proxy(packet, core.my_peer_id())
                 .await
                 .unwrap();
@@ -4069,7 +4069,11 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(received.flow_key, key, "{packet_type:?}/{fragment_flags}");
+            assert_eq!(
+                received.flow_hash,
+                key.map(Into::into),
+                "{packet_type:?}/{fragment_flags}"
+            );
             assert_eq!(received.payload(), bytes);
         }
         core.clear_resources().await;
