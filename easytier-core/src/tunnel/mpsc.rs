@@ -69,6 +69,17 @@ struct ConnectionSender {
 }
 
 impl MpscTunnelSender {
+    pub(crate) fn control_channel(capacity: usize) -> (Self, Receiver<Box<ZCPacket>>) {
+        let (control, rx) = channel(capacity);
+        (
+            Self {
+                control,
+                connection: None,
+            },
+            rx,
+        )
+    }
+
     pub(crate) fn set_network_slots(&mut self, slots: Arc<Semaphore>) {
         if let Some(connection) = &mut self.connection {
             connection.network_slots = Some(slots);
@@ -157,7 +168,7 @@ fn try_send<T>(sender: &Sender<T>, item: T) -> Result<(), TunnelError> {
 /// Only connection writers expand batches. Internal RPC rings keep one entry
 /// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
 pub(crate) struct MpscTunnelReceiver {
-    // Internal RPC uses this queue exclusively. Connections use it for
+    // Non-connection tunnels use this queue exclusively. Connections use it for
     // Ping/Pong only, with priority over the ordinary packet queue.
     control: Receiver<Box<ZCPacket>>,
     connection: Option<ConnectionReceiver>,
@@ -171,7 +182,7 @@ struct ConnectionReceiver {
 
 impl MpscTunnelReceiver {
     pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
-        let (tx, rx) = channel(if connection {
+        let (mut tx, rx) = MpscTunnelSender::control_channel(if connection {
             8
         } else {
             ORDINARY_QUEUE_CAPACITY
@@ -195,11 +206,9 @@ impl MpscTunnelReceiver {
         } else {
             (None, None)
         };
+        tx.connection = sender;
         (
-            MpscTunnelSender {
-                control: tx,
-                connection: sender,
-            },
+            tx,
             Self {
                 control: rx,
                 connection: receiver,
