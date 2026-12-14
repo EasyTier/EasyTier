@@ -23,14 +23,11 @@ use crate::{
         rpc_types::error::Result,
     },
     rpc::packet::BuildRpcPacketArgs,
-    tunnel::{
-        Tunnel, ZCPacketStream,
-        mpsc::{MpscTunnel, MpscTunnelSender},
-    },
+    tunnel::{ZCPacketStream, mpsc::MpscTunnelSender},
 };
 
 use super::{
-    Transport, create_rpc_tunnel_pair,
+    Endpoint,
     dispatch::dispatch_request,
     packet::{
         PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
@@ -47,8 +44,8 @@ struct PacketMergerKey {
 
 pub struct Server {
     registry: Arc<ServiceRegistry>,
-    mpsc: Mutex<Option<MpscTunnel<Box<dyn Tunnel>>>>,
-    transport: Mutex<Transport>,
+    mpsc: Mutex<Option<Endpoint>>,
+    transport: Mutex<Endpoint>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     stopped: Arc<AtomicBool>,
@@ -68,12 +65,12 @@ impl Server {
     }
 
     pub fn new_with_registry(registry: Arc<ServiceRegistry>) -> Self {
-        let (ring_a, ring_b) = create_rpc_tunnel_pair();
+        let (mpsc, transport) = Endpoint::pair();
 
         Self {
             registry,
-            mpsc: Mutex::new(Some(MpscTunnel::new(ring_a, None))),
-            transport: Mutex::new(MpscTunnel::new(ring_b, None)),
+            mpsc: Mutex::new(Some(mpsc)),
+            transport: Mutex::new(transport),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -131,7 +128,6 @@ impl Server {
 
         let packet_merges = self.packet_mergers.clone();
         let reg = self.registry.clone();
-        let tunnel_info = tunnel_info.or_else(|| mpsc.tunnel_info());
         let metrics = self.metrics.clone();
         let handler_tasks_weak = Arc::downgrade(&handler_tasks);
         let stopped = self.stopped.clone();
