@@ -16,6 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use easytier_core::{
+    gateway::hedge::hedge,
     gateway::proxy::traits::TcpProxyStream,
     gateway::proxy::wrapped_transport::{
         WrappedTransportAcceptedStream, WrappedTransportConnect, WrappedTransportDatagram,
@@ -24,7 +25,6 @@ use easytier_core::{
     },
 };
 
-use super::hedge::HedgeExt;
 use crate::proto::peer_rpc::KcpConnData;
 
 fn create_kcp_endpoint() -> KcpEndpoint {
@@ -75,23 +75,22 @@ async fn connect_kcp_source(
         dst: Some(dst.into()),
     };
 
-    (0..5)
-        .map(|_| {
-            let kcp_endpoint = kcp_endpoint.clone();
-            async move {
-                let conn_id = kcp_endpoint
-                    .connect(
-                        Duration::from_secs(10),
-                        my_peer_id,
-                        dst_peer_id,
-                        Bytes::from(conn_data.encode_to_vec()),
-                    )
-                    .await?;
+    let attempts = (0..5).map(|_| {
+        let kcp_endpoint = kcp_endpoint.clone();
+        async move {
+            let conn_id = kcp_endpoint
+                .connect(
+                    Duration::from_secs(10),
+                    my_peer_id,
+                    dst_peer_id,
+                    Bytes::from(conn_data.encode_to_vec()),
+                )
+                .await?;
 
-                KcpStream::new(&kcp_endpoint, conn_id).context("failed to create kcp stream")
-            }
-        })
-        .hedge(Duration::from_millis(200))
+            KcpStream::new(&kcp_endpoint, conn_id).context("failed to create kcp stream")
+        }
+    });
+    hedge(attempts, Duration::from_millis(200))
         .await
         .context("failed to connect to peer")
 }
