@@ -535,6 +535,7 @@ mod tests {
             secure_mode: false,
             members: Vec::new(),
             credentials: Vec::new(),
+            dns: None,
             acl_policy: None,
         }
     }

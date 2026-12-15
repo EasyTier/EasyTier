@@ -353,6 +353,38 @@ event:
   UdpBroadcastRelayStartResult: UDP Broadcast Relay Start Result
 
 web:
+  dns:
+    title: "Network DNS"
+    description: "Distribute DNS to members that allow Magic DNS. Turning it off in a node's advanced settings keeps that node disabled. Offline devices receive changes on reconnection; clients must support Magic DNS."
+    enabled: "Enable Magic DNS"
+    domain: "Node domain suffix"
+    domain_help: "Generates hostname.suffix for each node. Leave empty to use et.net."
+    import_title: "Import IP addresses and hostnames"
+    import_help: "Enter IP hostname on each line. Multiple hostnames, IPv4, IPv6 and # comments are supported."
+    import_action: "Add to records"
+    import_scope: "Each full hostname gets its own zone, preserving other sibling names. Save and distribute after importing."
+    import_address: "Invalid IP address on line {line}. No records were imported."
+    import_hostname: "Missing or invalid full hostname on line {line}. No records were imported."
+    imported: "Added {count} records"
+    zone_help: "Missing names inside a configured zone return not found. To override only one hostname, use its full name as the zone and {'@'} as the record name."
+    origin: "DNS zone"
+    zone_ttl: "Zone TTL (seconds)"
+    default_zero: "Default 0"
+    name: "Record name"
+    type: "Type"
+    value: "Record value"
+    record_ttl: "Record TTL (seconds)"
+    inherit: "Inherit zone"
+    remove_zone: "Remove zone {zone}"
+    remove_record: "Remove record {name}"
+    add_record: "Add record"
+    add_zone: "Add DNS zone"
+    save: "Save and distribute"
+    release: "Restore individual member settings"
+    unsaved: "Unsaved changes"
+    saved: "DNS settings saved; waiting for clients to sync"
+    load_failed: "Could not load DNS settings. Please retry."
+    save_failed: "Could not save DNS settings. Changes have not been distributed."
   console:
     theme_mode: Theme (light / dark / system)
     location: "Location"

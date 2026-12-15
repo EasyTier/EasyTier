@@ -353,6 +353,38 @@ event:
   UdpBroadcastRelayStartResult: UDP广播中继启动结果
 
 web:
+  dns:
+    title: "网络 DNS"
+    description: "统一下发给允许 Magic DNS 的成员；节点高级配置中关闭 Magic DNS 后，该节点不会启用。离线设备上线后接收配置，客户端需支持 Magic DNS。"
+    enabled: "启用 Magic DNS"
+    domain: "节点域名后缀"
+    domain_help: "自动生成「设备主机名.后缀」，留空使用 et.net。"
+    import_title: "批量导入 IP 与域名"
+    import_help: "每行填写 IP 域名，可填写多个域名，支持 IPv4、IPv6 和 # 注释。"
+    import_action: "添加到记录列表"
+    import_scope: "每个完整域名单独建立区域，保留同级其他域名的原有解析。导入后点击「保存并下发」生效。"
+    import_address: "第 {line} 行的 IP 地址无效，未导入任何记录。"
+    import_hostname: "第 {line} 行缺少有效的完整域名，未导入任何记录。"
+    imported: "已添加 {count} 条记录"
+    zone_help: "DNS 区域内未配置的名字会返回不存在。只需覆盖某个域名时，将区域填为完整域名、记录名填为 {'@'}。"
+    origin: "DNS 区域"
+    zone_ttl: "区域 TTL（秒）"
+    default_zero: "默认 0"
+    name: "记录名"
+    type: "类型"
+    value: "记录值"
+    record_ttl: "记录 TTL（秒）"
+    inherit: "继承区域"
+    remove_zone: "删除区域 {zone}"
+    remove_record: "删除记录 {name}"
+    add_record: "添加记录"
+    add_zone: "添加 DNS 区域"
+    save: "保存并下发"
+    release: "恢复成员单独配置"
+    unsaved: "有尚未保存的更改"
+    saved: "DNS 配置已保存，等待客户端同步"
+    load_failed: "无法加载 DNS 配置，请重试。"
+    save_failed: "DNS 配置保存失败，更改尚未下发。"
   console:
     theme_mode: 主题（浅色 / 深色 / 跟随系统）
     location: "位置"

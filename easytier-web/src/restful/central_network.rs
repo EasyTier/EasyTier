@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{AppStateInner, Error, HttpHandleError, authed_user_id, users::AuthSession};
 use crate::central_network::{
-    model::AclPolicy,
+    model::{AclPolicy, NetworkDnsSettings},
     service::{
         AddMembersReq, CentralNetworkService, CentralNetworkServiceError, GenerateCredentialReq,
         MemberInfo, MembersView, NetworkCredentialInfo, NetworkDetail, NetworkSettings,
@@ -78,6 +78,43 @@ struct GatewayInfoJsonResp {
 pub struct CentralNetworkApi;
 
 impl CentralNetworkApi {
+    async fn get_dns(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+    ) -> Result<Json<Option<NetworkDnsSettings>>, HttpHandleError> {
+        service
+            .get_network_dns(user_id(&auth)?, network_id)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn put_dns(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+        Json(policy): Json<NetworkDnsSettings>,
+    ) -> Result<Json<Option<NetworkDnsSettings>>, HttpHandleError> {
+        service
+            .update_network_dns(user_id(&auth)?, network_id, Some(policy))
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn delete_dns(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+    ) -> Result<StatusCode, HttpHandleError> {
+        service
+            .update_network_dns(user_id(&auth)?, network_id, None)
+            .await
+            .map_err(convert_error)?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
     async fn list_networks(
         auth: AuthSession,
         Extension(service): Service,
@@ -303,6 +340,12 @@ impl CentralNetworkApi {
                 get(Self::list_networks).post(Self::create_network),
             )
             .route("/api/v1/networks/gateway-info", get(Self::gateway_info))
+            .route(
+                "/api/v1/networks/{network-id}/dns",
+                get(Self::get_dns)
+                    .put(Self::put_dns)
+                    .delete(Self::delete_dns),
+            )
             .route(
                 "/api/v1/networks/{network-id}",
                 get(Self::get_network)
