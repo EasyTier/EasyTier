@@ -2,12 +2,21 @@
  *  Copyright (c) Luis Liu. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
-
 use super::Command;
 use anyhow::{Result, anyhow};
 use std::env;
 use std::ffi::OsStr;
 use std::process::{Command as StdCommand, Output};
+
+// pkexec clears the environment. On Wayland, DISPLAY must be omitted so GDK does
+// not fall back to an X server the elevated process cannot authenticate to.
+const WAYLAND_ENV: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+const X11_ENV: &[&str] = &["DISPLAY", "XAUTHORITY"];
 
 /// The implementation of state check and elevated executing varies on each platform
 impl Command {
@@ -28,32 +37,40 @@ impl Command {
     /// Build the elevated command so callers can configure its standard streams.
     pub fn elevated_command(&self) -> Result<StdCommand> {
         let mut command = StdCommand::new("pkexec");
-        let display = env::var("DISPLAY");
-        let xauthority = env::var("XAUTHORITY");
-        let home = env::var("HOME");
+        let on_wayland = env::var_os("WAYLAND_DISPLAY").is_some()
+            && env::var("XDG_SESSION_TYPE").map(|v| v != "x11").unwrap_or(true);
+        let display_keys: &[&str] = if on_wayland { WAYLAND_ENV } else { X11_ENV };
+        let mut passthrough: Vec<(String, String)> = Vec::new();
+        if let Some(home) = env::var_os("HOME")
+            && let Some(home) = home.to_str()
+        {
+            passthrough.push(("HOME".to_string(), home.to_string()));
+        }
+        for key in display_keys {
+            if let Some(value) = env::var_os(key)
+                && let Some(value) = value.to_str()
+            {
+                passthrough.push(((*key).to_string(), value.to_string()));
+            }
+        }
+        if on_wayland {
+            passthrough.push(("GDK_BACKEND".to_string(), "wayland".to_string()));
+        }
 
         command.arg("--disable-internal-agent");
-        if display.is_ok() || xauthority.is_ok() || home.is_ok() {
+        if !passthrough.is_empty() || self.cmd.get_envs().any(|(_, v)| v.is_some()) {
             command.arg("env");
-            if let Ok(display) = display {
-                command.arg(format!("DISPLAY={}", display));
+            for (key, value) in &passthrough {
+                command.arg(format!("{}={}", key, value));
             }
-            if let Ok(xauthority) = xauthority {
-                command.arg(format!("XAUTHORITY={}", xauthority));
-            }
-            if let Ok(home) = home {
-                command.arg(format!("HOME={}", home));
-            }
-        } else if self.cmd.get_envs().any(|(_, v)| v.is_some()) {
-            command.arg("env");
-        }
-        for (k, v) in self.cmd.get_envs() {
-            if let Some(value) = v {
-                command.arg(format!(
-                    "{}={}",
-                    k.to_str().ok_or(anyhow!("invalid key"))?,
-                    value.to_str().ok_or(anyhow!("invalid value"))?
-                ));
+            for (k, v) in self.cmd.get_envs() {
+                if let Some(value) = v {
+                    command.arg(format!(
+                        "{}={}",
+                        k.to_str().ok_or(anyhow!("invalid key"))?,
+                        value.to_str().ok_or(anyhow!("invalid value"))?
+                    ));
+                }
             }
         }
 
