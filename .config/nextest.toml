@@ -29,3 +29,12 @@ priority = 100
 filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test)'
 threads-required = 'num-test-threads'
 priority = 100
+
+# Relay traffic policy tests measure throughput through a shared node, and
+# each runs one or two 10 s transfers plus reconnects, so they need the
+# machine to themselves and more than the default minute.
+[[profile.default.overrides]]
+filter = 'test(tests::three_node::relay_traffic_)'
+threads-required = 'num-test-threads'
+priority = 100
+slow-timeout = { period = "150s", terminate-after = 1 }
