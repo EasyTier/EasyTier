@@ -932,16 +932,16 @@ mod tests {
 
     #[test]
     fn total_limit_flag_zero_or_max_is_unlimited() {
-        let mut flags = Flags::default();
-        flags.foreign_relay_total_bps_limit = 0;
-        assert_eq!(TrafficQuotaSettings::from_flags(&flags).total_bps, None);
-        flags.foreign_relay_total_bps_limit = u64::MAX;
-        assert_eq!(TrafficQuotaSettings::from_flags(&flags).total_bps, None);
-        flags.foreign_relay_total_bps_limit = 6_250_000;
-        assert_eq!(
-            TrafficQuotaSettings::from_flags(&flags).total_bps,
-            Some(6_250_000)
-        );
+        let total_bps = |limit: u64| {
+            let flags = Flags {
+                foreign_relay_total_bps_limit: limit,
+                ..Default::default()
+            };
+            TrafficQuotaSettings::from_flags(&flags).total_bps
+        };
+        assert_eq!(total_bps(0), None);
+        assert_eq!(total_bps(u64::MAX), None);
+        assert_eq!(total_bps(6_250_000), Some(6_250_000));
     }
 
     #[test]

@@ -3625,7 +3625,11 @@ async fn bench_relay(
 /// Pushes bulk data from inst1 to inst3 until `done` holds, for at most the
 /// benchmark's 10 s. Returns whether `done` became true. The transfer may
 /// fail once the policy disconnects the network, which is expected here.
-async fn relay_load_until(network: &TestNetwork, port: u16, mut done: impl FnMut() -> bool) -> bool {
+async fn relay_load_until(
+    network: &TestNetwork,
+    port: u16,
+    mut done: impl FnMut() -> bool,
+) -> bool {
     use futures::FutureExt as _;
     let load = std::panic::AssertUnwindSafe(_tunnel_bench_netns(
         core_tcp_listener(format!("tcp://0.0.0.0:{port}").parse().unwrap()),
@@ -3658,6 +3662,23 @@ async fn wait_until(mut done: impl FnMut() -> bool, timeout: Duration) -> bool {
     done()
 }
 
+/// Whether a TCP connection from inst1 to inst3 (only reachable through the
+/// shared node) can exchange data within a few seconds.
+async fn relay_reachable(network: &TestNetwork, port: u16) -> bool {
+    let mut buf = vec![0; 64];
+    rand::thread_rng().fill(&mut buf[..]);
+    _tunnel_pingpong_netns_with_timeout(
+        core_tcp_listener(format!("tcp://0.0.0.0:{port}").parse().unwrap()),
+        core_tcp_dialer(format!("tcp://10.144.144.3:{port}").parse().unwrap()),
+        NetNS::new(Some(network.namespace("net_c").into())),
+        NetNS::new(Some(network.namespace("net_a").into())),
+        buf,
+        Duration::from_secs(3),
+    )
+    .await
+    .is_ok()
+}
+
 async fn foreign_network_connected(shared: &Instance, network_name: &str) -> bool {
     shared
         .get_core_instance()
@@ -3677,7 +3698,10 @@ pub async fn relay_traffic_manual_limit_test(#[values(100, 400)] bps_limit: u64)
         .set_foreign_network_rate_limit(&net, Some(bps_limit * 1024));
 
     let (bps, metered) = bench_relay(&network, &insts[1], &net, 22223).await;
-    println!("payload bps: {bps}, metered: {} over {:?}", metered.0, metered.1);
+    println!(
+        "payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
     assert_limited_bps(metered, bps, bps_limit);
 
     let traffic = relay_traffic(&insts[1], &net);
@@ -3710,18 +3734,27 @@ pub async fn relay_traffic_total_limit_test() {
 
     // The limit from the flags applies from the first packet.
     let (bps, metered) = bench_relay(&network, &insts[1], &net, 22223).await;
-    println!("configured: payload bps: {bps}, metered: {} over {:?}", metered.0, metered.1);
+    println!(
+        "configured: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
     assert_limited_bps(metered, bps, CONFIGURED_KIB);
     let total = core.foreign_network_traffic_policy().total;
     println!("total after configured phase: {total:?}");
     assert_eq!(total.limit_bps, Some(CONFIGURED_KIB * 1024));
     assert!(!total.overridden);
-    assert!(total.dropped_bytes > 0, "a saturated total limit should drop traffic");
+    assert!(
+        total.dropped_bytes > 0,
+        "a saturated total limit should drop traffic"
+    );
 
     // A runtime override replaces it without a restart.
     core.set_foreign_relay_total_limit(Some(Some(OVERRIDE_KIB * 1024)));
     let (bps, metered) = bench_relay(&network, &insts[1], &net, 22224).await;
-    println!("override: payload bps: {bps}, metered: {} over {:?}", metered.0, metered.1);
+    println!(
+        "override: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
     assert_limited_bps(metered, bps, OVERRIDE_KIB);
     let total = core.foreign_network_traffic_policy().total;
     assert_eq!(total.limit_bps, Some(OVERRIDE_KIB * 1024));
@@ -3753,11 +3786,17 @@ pub async fn relay_traffic_quota_throttle_test() {
     assert!(throttled, "the quota should throttle the network");
     assert_eq!(traffic.quota_limit_bps, Some(EXCEEDED_KIB * 1024));
     assert!(traffic.period_bytes >= QUOTA_MIB * 1024 * 1024);
-    assert!(!traffic.banned, "a configured exceeded rate throttles instead of banning");
+    assert!(
+        !traffic.banned,
+        "a configured exceeded rate throttles instead of banning"
+    );
 
     // From now on the network is held to the exceeded rate.
     let (bps, metered) = bench_relay(&network, &insts[1], &net, 22224).await;
-    println!("throttled: payload bps: {bps}, metered: {} over {:?}", metered.0, metered.1);
+    println!(
+        "throttled: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
     assert_limited_bps(metered, bps, EXCEEDED_KIB);
     assert!(foreign_network_connected(&insts[1], &net).await);
 
@@ -3791,8 +3830,13 @@ pub async fn relay_traffic_quota_ban_test() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let until = traffic.ban_until_unix.expect("a quota ban ends with its period");
-    assert!(until > now + 3600, "the default period lasts a day, ban until {until}");
+    let until = traffic
+        .ban_until_unix
+        .expect("a quota ban ends with its period");
+    assert!(
+        until > now + 3600,
+        "the default period lasts a day, ban until {until}"
+    );
 
     // Its peers are disconnected ...
     wait_for_condition_named(
@@ -3807,8 +3851,10 @@ pub async fn relay_traffic_quota_ban_test() {
         !foreign_network_connected(&insts[1], &net).await,
         "a banned network must not reconnect"
     );
+    // Route entries outlive the disconnect for a while, so check that data
+    // really can't get through rather than looking at the route table.
     assert!(
-        insts[0].get_core_instance().route_snapshots().await.len() < 2,
+        !relay_reachable(&network, 22224).await,
         "inst1 must not reach inst3 while the network is banned"
     );
 
@@ -3830,12 +3876,15 @@ pub async fn relay_traffic_quota_ban_test() {
         "network to reconnect after reset",
     )
     .await;
-    wait_for_condition_named(
-        || async { insts[0].get_core_instance().route_snapshots().await.len() == 2 },
-        Duration::from_secs(30),
-        "inst1 to reach inst3 again after reset",
-    )
-    .await;
+    let mut reachable = false;
+    for port in 22225..22235 {
+        if relay_reachable(&network, port).await {
+            reachable = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(reachable, "inst1 should reach inst3 again after reset");
 
     drop_insts(insts).await;
 }

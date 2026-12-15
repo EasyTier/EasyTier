@@ -99,6 +99,10 @@ network, not at a fixed time of day, and a new period begins every
 the network's period traffic goes back to zero and any throttle or ban caused
 by the quota is lifted.
 
+Quotas are checked once a second, so a network can go over its quota by up to
+about one second's worth of traffic before it is throttled or banned. Rate
+limits are not affected by this: they apply to every packet.
+
 ### Choosing values
 
 The combined limit is first come, first served: on its own, a few busy
