@@ -332,7 +332,11 @@ impl CoreInstanceConfig {
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
-                    config.get_port_forwards()
+                    config
+                        .get_port_forwards()
+                        .into_iter()
+                        .map(|forward| forward.rule)
+                        .collect()
                 },
             },
             manual_routes: config

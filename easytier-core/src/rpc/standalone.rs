@@ -43,6 +43,8 @@ struct BoundListener<L, G> {
 pub struct StandAloneServer<L> {
     registry: Arc<ServiceRegistry>,
     listener: Option<L>,
+    #[cfg(feature = "test-utils")]
+    bound_url: Option<url::Url>,
     inflight_server: Arc<AtomicU32>,
     tasks: JoinSet<()>,
     hook: Option<Arc<dyn RpcServerHook>>,
@@ -57,6 +59,8 @@ where
         Self {
             registry: Arc::new(ServiceRegistry::new()),
             listener: Some(listener),
+            #[cfg(feature = "test-utils")]
+            bound_url: None,
             inflight_server: Arc::new(AtomicU32::new(0)),
             tasks: JoinSet::new(),
             hook: None,
@@ -157,6 +161,12 @@ where
         self.serve_with_bound_listener((), |_| Ok(())).await
     }
 
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn bound_url(&self) -> Option<&url::Url> {
+        self.bound_url.as_ref()
+    }
+
     #[cfg(feature = "management-rpc")]
     pub(crate) fn listener_url(&self) -> url::Url {
         self.listener
@@ -192,6 +202,10 @@ where
             }
         };
         drop(binding_guard);
+        #[cfg(feature = "test-utils")]
+        {
+            self.bound_url = Some(listener.local_url());
+        }
         let bound_listener = BoundListener {
             listener,
             _guard: guard,

@@ -97,6 +97,27 @@ func (core *Core) Create(
 	return nil
 }
 
+// Handle returns the guest instance handle created by Create.
+func (core *Core) Handle() uint64 {
+	return core.handle
+}
+
+func (core *Core) ValidateEnvironmentUpdate(ctx context.Context, payload []byte) (err error) {
+	pointer, err := core.writeInput(ctx, payload)
+	if err != nil {
+		return err
+	}
+	defer core.cleanupBuffer(ctx, pointer, &err)
+	result, err := core.callOne(ctx, "easytier_validate_environment_update", uint64(pointer), uint64(len(payload)))
+	if err != nil {
+		return err
+	}
+	if status := int32(result); status != 0 {
+		return fmt.Errorf("invalid EasyTier environment update: guest status=%d", status)
+	}
+	return nil
+}
+
 func (core *Core) Start(ctx context.Context) error {
 	return core.callStatus(ctx, "easytier_instance_start")
 }

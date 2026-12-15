@@ -31,6 +31,10 @@ const INTERFACE_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 struct CachedInterfaceAddrs {
     collected_at: Instant,
+    /// Environment snapshot epoch the response was collected under. A new
+    /// host environment update bumps the epoch and invalidates the entry
+    /// immediately instead of waiting for the TTL.
+    epoch: u64,
     response: GetIpListResponse,
 }
 
@@ -52,7 +56,12 @@ impl InterfaceAddrCache {
         }
     }
 
-    async fn get_or_collect<F, Fut>(&self, context: &SocketContext, collect: F) -> GetIpListResponse
+    async fn get_or_collect<F, Fut>(
+        &self,
+        context: &SocketContext,
+        epoch: u64,
+        collect: F,
+    ) -> GetIpListResponse
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = GetIpListResponse>,
@@ -84,16 +93,18 @@ impl InterfaceAddrCache {
         // Only collectors for the same socket context share this lock. A slow
         // namespace observation cannot block fresh hits or refreshes elsewhere.
         let mut cached = value.lock().await;
-        if let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.collected_at.elapsed() < self.ttl)
-        {
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            // A new environment snapshot invalidates immediately; the TTL is
+            // only the fallback for hosts that cannot report an epoch.
+            cached.epoch == epoch && cached.collected_at.elapsed() < self.ttl
+        }) {
             return cached.response.clone();
         }
 
         let response = collect().await;
         *cached = Some(CachedInterfaceAddrs {
             collected_at: Instant::now(),
+            epoch,
             response: response.clone(),
         });
         response
@@ -126,6 +137,13 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
     ) -> anyhow::Result<SocketAddr>;
 
     async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse;
+
+    /// Monotonic epoch of the host environment snapshot consumed by
+    /// `collect_ip_addrs`. Runtimes that do not have dynamic environment
+    /// updates keep the default `0`.
+    fn environment_epoch(&self) -> u64 {
+        0
+    }
 
     async fn preferred_ipv6_source(
         &self,
@@ -168,7 +186,9 @@ where
 {
     async fn cached_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
         self.interface_addrs
-            .get_or_collect(context, || self.sockets.collect_ip_addrs(context))
+            .get_or_collect(context, self.sockets.environment_epoch(), || {
+                self.sockets.collect_ip_addrs(context)
+            })
             .await
     }
 }
@@ -342,7 +362,7 @@ mod tests {
             let calls = calls.clone();
             async move {
                 cache
-                    .get_or_collect(&context, || async move {
+                    .get_or_collect(&context, 0, || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let _ = started_tx.send(());
                         let _ = release_rx.await;
@@ -361,7 +381,7 @@ mod tests {
             async move {
                 let _ = second_started_tx.send(());
                 cache
-                    .get_or_collect(&context, || async move {
+                    .get_or_collect(&context, 0, || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         GetIpListResponse::default()
                     })
@@ -390,14 +410,14 @@ mod tests {
 
         for context in &contexts {
             cache
-                .get_or_collect(context, || async {
+                .get_or_collect(context, 0, || async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     GetIpListResponse::default()
                 })
                 .await;
         }
         cache
-            .get_or_collect(&contexts[0], || async {
+            .get_or_collect(&contexts[0], 0, || async {
                 calls.fetch_add(1, Ordering::SeqCst);
                 GetIpListResponse::default()
             })
@@ -417,7 +437,7 @@ mod tests {
             let cache = cache.clone();
             async move {
                 cache
-                    .get_or_collect(&slow_context, || async move {
+                    .get_or_collect(&slow_context, 0, || async move {
                         let _ = started_tx.send(());
                         let _ = release_rx.await;
                         GetIpListResponse::default()
@@ -429,7 +449,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_millis(100),
-            cache.get_or_collect(&other_context, || async { GetIpListResponse::default() }),
+            cache.get_or_collect(&other_context, 0, || async { GetIpListResponse::default() }),
         )
         .await
         .expect("different socket contexts must collect independently");
@@ -444,7 +464,9 @@ mod tests {
         let cached_context = SocketContext::default().with_socket_mark(Some(1));
         let slow_context = SocketContext::default().with_socket_mark(Some(2));
         cache
-            .get_or_collect(&cached_context, || async { GetIpListResponse::default() })
+            .get_or_collect(&cached_context, 0, || async {
+                GetIpListResponse::default()
+            })
             .await;
 
         let (started_tx, started_rx) = oneshot::channel();
@@ -453,7 +475,7 @@ mod tests {
             let cache = cache.clone();
             async move {
                 cache
-                    .get_or_collect(&slow_context, || async move {
+                    .get_or_collect(&slow_context, 0, || async move {
                         let _ = started_tx.send(());
                         let _ = release_rx.await;
                         GetIpListResponse::default()
@@ -465,7 +487,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_millis(100),
-            cache.get_or_collect(&cached_context, || async {
+            cache.get_or_collect(&cached_context, 0, || async {
                 panic!("fresh cache hit must not recollect")
             }),
         )
@@ -484,13 +506,102 @@ mod tests {
 
         for _ in 0..2 {
             cache
-                .get_or_collect(&context, || async {
+                .get_or_collect(&context, 0, || async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     GetIpListResponse::default()
                 })
                 .await;
         }
 
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn epoch_change_invalidates_a_fresh_cache_entry() {
+        let cache = InterfaceAddrCache::new(Duration::from_secs(60));
+        let context = SocketContext::default();
+        let calls = AtomicUsize::new(0);
+
+        cache
+            .get_or_collect(&context, 0, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                GetIpListResponse::default()
+            })
+            .await;
+        // Same epoch and fresh TTL: hit, no second collection.
+        cache
+            .get_or_collect(&context, 0, || async {
+                panic!("same epoch within TTL must hit the cache")
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A host environment update bumps the epoch: recollect now, not in 60s.
+        cache
+            .get_or_collect(&context, 1, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                GetIpListResponse::default()
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Going back to an older epoch is also a miss: only the exact cached
+        // epoch may be reused.
+        cache
+            .get_or_collect(&context, 0, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                GetIpListResponse::default()
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn epoch_bump_during_slow_collection_recollects_on_next_call() {
+        let cache = Arc::new(InterfaceAddrCache::new(Duration::from_secs(60)));
+        let context = SocketContext::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let first = tokio::spawn({
+            let cache = cache.clone();
+            let context = context.clone();
+            let calls = calls.clone();
+            async move {
+                cache
+                    .get_or_collect(&context, 0, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let _ = started_tx.send(());
+                        let _ = release_rx.await;
+                        GetIpListResponse::default()
+                    })
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+
+        // Epoch changes while the old collection is still in flight. The in
+        // flight call stores epoch 0; the waiting call must observe epoch 1
+        // and collect again instead of reusing the just-written entry.
+        let second = tokio::spawn({
+            let cache = cache.clone();
+            let context = context.clone();
+            let calls = calls.clone();
+            async move {
+                cache
+                    .get_or_collect(&context, 1, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        GetIpListResponse::default()
+                    })
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+
+        first.await.unwrap();
+        second.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
