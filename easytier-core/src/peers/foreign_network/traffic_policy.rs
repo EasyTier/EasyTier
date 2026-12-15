@@ -288,6 +288,50 @@ impl TotalRelayLimit {
     }
 }
 
+/// The quota settings the packet path needs, shared by every foreign network
+/// and kept in step with the config by the policy task. Reading them takes
+/// one atomic load per packet instead of a lock.
+pub(crate) struct QuotaGate {
+    /// `u64::MAX` when quotas are off.
+    quota_bytes: AtomicU64,
+    /// `0` bans a network that exceeds its quota.
+    exceeded_bps: AtomicU64,
+    period_secs: AtomicU64,
+}
+
+impl Default for QuotaGate {
+    fn default() -> Self {
+        Self {
+            quota_bytes: AtomicU64::new(u64::MAX),
+            exceeded_bps: AtomicU64::new(0),
+            period_secs: AtomicU64::new(DEFAULT_QUOTA_PERIOD.as_secs()),
+        }
+    }
+}
+
+impl QuotaGate {
+    fn set(&self, settings: &TrafficQuotaSettings) {
+        self.exceeded_bps
+            .store(settings.exceeded_bps.unwrap_or(0), Ordering::Relaxed);
+        self.period_secs
+            .store(settings.period.as_secs(), Ordering::Relaxed);
+        self.quota_bytes
+            .store(settings.quota_bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    fn quota_bytes(&self) -> u64 {
+        self.quota_bytes.load(Ordering::Relaxed)
+    }
+
+    fn exceeded_bps(&self) -> Option<u64> {
+        Some(self.exceeded_bps.load(Ordering::Relaxed)).filter(|bps| *bps > 0)
+    }
+
+    fn period(&self) -> Duration {
+        Duration::from_secs(self.period_secs.load(Ordering::Relaxed))
+    }
+}
+
 /// Accounting and restrictions of one foreign network.
 pub(crate) struct NetworkTrafficState {
     relayed_bytes: AtomicU64,
@@ -302,6 +346,10 @@ pub(crate) struct NetworkTrafficState {
     limiter: RwLock<Option<Arc<TokenBucket>>>,
     /// The limit shared with every other foreign network.
     total: Arc<TotalRelayLimit>,
+    quota: Arc<QuotaGate>,
+    /// Set when the packet path bans the network for its quota; the next
+    /// tick disconnects its peers.
+    quota_ban_pending: AtomicBool,
     control: Mutex<ControlState>,
     rate: Mutex<RateSampler>,
 }
@@ -328,9 +376,11 @@ fn effective_limit(control: &ControlState) -> Option<u64> {
 }
 
 impl NetworkTrafficState {
-    fn new(now: SystemTime, total: Arc<TotalRelayLimit>) -> Self {
+    fn new(now: SystemTime, total: Arc<TotalRelayLimit>, quota: Arc<QuotaGate>) -> Self {
         Self {
             total,
+            quota,
+            quota_ban_pending: AtomicBool::new(false),
             relayed_bytes: AtomicU64::new(0),
             relayed_packets: AtomicU64::new(0),
             relayed_data_bytes: AtomicU64::new(0),
@@ -380,11 +430,66 @@ impl NetworkTrafficState {
         }
         self.relayed_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.relayed_packets.fetch_add(packets, Ordering::Relaxed);
-        self.period_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let before = self.period_bytes.fetch_add(bytes, Ordering::Relaxed);
         if is_data {
             self.relayed_data_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
+        // Only the packet that takes the network over its quota gets here,
+        // once per period, so the quota applies right away rather than at
+        // the next tick.
+        let quota = self.quota.quota_bytes();
+        if before < quota && before.saturating_add(bytes) >= quota {
+            self.quota_reached(quota);
+        }
         true
+    }
+
+    fn quota_reached(&self, quota: u64) {
+        let mut control = self.control.lock();
+        if self.apply_quota_locked(
+            &mut control,
+            quota,
+            self.quota.period(),
+            self.quota.exceeded_bps(),
+        ) {
+            self.quota_ban_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Throttles or bans a network that used up its quota. Returns whether
+    /// the network became banned.
+    fn apply_quota_locked(
+        &self,
+        control: &mut ControlState,
+        quota: u64,
+        period: Duration,
+        exceeded_bps: Option<u64>,
+    ) -> bool {
+        match exceeded_bps {
+            Some(bps) if control.quota_limit_bps != Some(bps) => {
+                control.quota_limit_bps = Some(bps);
+                self.rebuild_limiter(control);
+                false
+            }
+            Some(_) => false,
+            None if control.ban.is_none() => {
+                let until = control.period_start + period;
+                self.set_ban_locked(
+                    control,
+                    Some(BanInfo {
+                        source: BanSource::Quota,
+                        reason: format!(
+                            "relay quota of {} MiB per {}s exceeded",
+                            quota / MIB,
+                            period.as_secs()
+                        ),
+                        until: Some(until),
+                    }),
+                );
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn record_drop(&self, bytes: u64, packets: u64) {
@@ -508,37 +613,26 @@ impl NetworkTrafficState {
             self.reset_period_locked(&mut control, now_sys);
         }
 
+        // The packet path applies a quota the moment it is reached; this
+        // catches what it can't see, such as a quota lowered at runtime below
+        // what the network already used.
         if let Some(quota) = settings.quota_bytes
             && self.period_bytes.load(Ordering::Relaxed) >= quota
         {
-            let period_end = control.period_start + settings.period;
-            match settings.exceeded_bps {
-                Some(bps) if control.quota_limit_bps != Some(bps) => {
-                    control.quota_limit_bps = Some(bps);
-                    self.rebuild_limiter(&control);
-                }
-                Some(_) => {}
-                None if control.ban.is_none() => {
-                    self.set_ban_locked(
-                        &mut control,
-                        Some(BanInfo {
-                            source: BanSource::Quota,
-                            reason: format!(
-                                "relay quota of {} MiB per {}s exceeded",
-                                quota / MIB,
-                                settings.period.as_secs()
-                            ),
-                            until: Some(period_end),
-                        }),
-                    );
-                    outcome.newly_banned = true;
-                }
-                None => {}
+            if self.apply_quota_locked(&mut control, quota, settings.period, settings.exceeded_bps)
+            {
+                outcome.newly_banned = true;
             }
         } else if control.quota_limit_bps.is_some() {
             // Under quota again: the quota was raised, disabled or reset.
             control.quota_limit_bps = None;
             self.rebuild_limiter(&control);
+        }
+
+        // A ban the packet path set still needs its peers disconnected,
+        // unless the period rolled over and lifted it in the meantime.
+        if self.quota_ban_pending.swap(false, Ordering::AcqRel) && control.ban.is_some() {
+            outcome.newly_banned = true;
         }
 
         outcome
@@ -591,6 +685,7 @@ impl NetworkTrafficState {
 pub(crate) struct ForeignNetworkTrafficPolicy {
     networks: DashMap<String, Arc<NetworkTrafficState>>,
     total: Arc<TotalRelayLimit>,
+    quota: Arc<QuotaGate>,
 }
 
 impl ForeignNetworkTrafficPolicy {
@@ -603,6 +698,7 @@ impl ForeignNetworkTrafficPolicy {
     pub fn with_settings(settings: &TrafficQuotaSettings) -> Self {
         let policy = Self::new();
         policy.total.set_configured(settings.total_bps);
+        policy.quota.set(settings);
         policy
     }
 
@@ -617,6 +713,7 @@ impl ForeignNetworkTrafficPolicy {
                 Arc::new(NetworkTrafficState::new(
                     SystemTime::now(),
                     self.total.clone(),
+                    self.quota.clone(),
                 ))
             })
             .clone()
@@ -650,6 +747,7 @@ impl ForeignNetworkTrafficPolicy {
     /// banned and must be disconnected.
     pub fn tick(&self, settings: &TrafficQuotaSettings) -> Vec<String> {
         self.total.set_configured(settings.total_bps);
+        self.quota.set(settings);
         let now = Instant::now();
         let now_sys = SystemTime::now();
         let mut newly_banned = Vec::new();
@@ -720,7 +818,14 @@ mod tests {
     impl NetworkTrafficState {
         /// A network that shares its total limit with nobody.
         fn standalone(now: SystemTime) -> Self {
-            Self::new(now, Arc::default())
+            Self::new(now, Arc::default(), Arc::default())
+        }
+
+        /// A standalone network whose packet path enforces `settings`.
+        fn with_quota(now: SystemTime, settings: &TrafficQuotaSettings) -> Self {
+            let quota = Arc::new(QuotaGate::default());
+            quota.set(settings);
+            Self::new(now, Arc::default(), quota)
         }
     }
 
@@ -795,6 +900,64 @@ mod tests {
         state.tick(now, start + Duration::from_secs(3601), &settings);
         assert_eq!(state.snapshot("n", &settings).quota_limit_bps, None);
         assert!(state.admit(10_000, 1, true));
+    }
+
+    #[test]
+    fn quota_ban_applies_on_the_packet_that_reaches_it() {
+        let start = SystemTime::now();
+        let settings = quota_settings(1, None);
+        let state = NetworkTrafficState::with_quota(start, &settings);
+        assert!(state.admit(MIB - 100, 1, true));
+        assert!(!state.is_banned());
+        // The packet that reaches the quota passes; the next one doesn't.
+        assert!(state.admit(100, 1, true));
+        assert!(state.is_banned());
+        assert!(!state.admit(1, 1, false));
+        let snap = state.snapshot("n", &settings);
+        assert_eq!(snap.period_bytes, MIB);
+        assert!(snap.ban_by_quota);
+        assert_eq!(
+            snap.ban_until_unix,
+            Some(unix_secs(start + Duration::from_secs(3600)))
+        );
+        // The next tick disconnects the peers, once.
+        let now = Instant::now();
+        assert!(
+            state
+                .tick(now, start + Duration::from_secs(1), &settings)
+                .newly_banned
+        );
+        assert!(
+            !state
+                .tick(now, start + Duration::from_secs(2), &settings)
+                .newly_banned
+        );
+    }
+
+    #[test]
+    fn quota_throttle_applies_on_the_packet_that_reaches_it() {
+        let start = SystemTime::now();
+        let settings = quota_settings(1, Some(10_000));
+        let state = NetworkTrafficState::with_quota(start, &settings);
+        assert!(state.admit(MIB, 1, true));
+        assert_eq!(state.snapshot("n", &settings).quota_limit_bps, Some(10_000));
+        assert!(state.admit(10_000, 1, true));
+        assert!(!state.admit(10_000, 1, true));
+        assert!(!state.is_banned());
+        assert!(!state.tick(Instant::now(), start, &settings).newly_banned);
+    }
+
+    #[test]
+    fn pending_quota_ban_is_dropped_when_the_period_rolls_over() {
+        let start = SystemTime::now();
+        let settings = quota_settings(1, None);
+        let state = NetworkTrafficState::with_quota(start, &settings);
+        assert!(state.admit(MIB, 1, true));
+        assert!(state.is_banned());
+        // The period ended before the policy task ran: nothing to disconnect.
+        let outcome = state.tick(Instant::now(), start + Duration::from_secs(3601), &settings);
+        assert!(!outcome.newly_banned);
+        assert!(!state.is_banned());
     }
 
     #[test]

@@ -99,9 +99,11 @@ network, not at a fixed time of day, and a new period begins every
 the network's period traffic goes back to zero and any throttle or ban caused
 by the quota is lifted.
 
-Quotas are checked once a second, so a network can go over its quota by up to
-about one second's worth of traffic before it is throttled or banned. Rate
-limits are not affected by this: they apply to every packet.
+The quota is checked on every relayed packet. The packet that reaches the
+quota is still forwarded, and the throttle or ban applies from the next one,
+so a network can't go over its quota by more than the packets already being
+forwarded at that moment. The peers of a banned network are disconnected
+within a second.
 
 ### Choosing values
 

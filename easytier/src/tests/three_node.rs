@@ -3826,6 +3826,13 @@ pub async fn relay_traffic_quota_ban_test() {
     println!("relay traffic after quota: {traffic:?}");
     assert!(banned, "the quota should ban the network");
     assert!(traffic.period_bytes >= QUOTA_MIB * 1024 * 1024);
+    // The ban applies on the packet that reaches the quota; only packets
+    // already being forwarded at that moment can still get through.
+    assert!(
+        traffic.period_bytes < (QUOTA_MIB * 1024 + 256) * 1024,
+        "the network went too far over its quota: {} bytes",
+        traffic.period_bytes
+    );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
