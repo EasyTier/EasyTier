@@ -1564,9 +1564,8 @@ mod tests {
                 data.system_config = Some(Arc::new(ResolvConfConfigurator::new(path.clone())));
                 *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
                 let data = Arc::new(data);
-                let address = rpc_address();
                 let server = MagicDnsServerInstance::start(
-                    StandAloneServer::new(runtime_rpc_listener(address)),
+                    StandAloneServer::new(runtime_rpc_listener("127.0.0.1:0".parse().unwrap())),
                     data.clone(),
                     core.packet_plane(),
                     "100.100.100.0/24".parse().unwrap(),
@@ -1628,7 +1627,8 @@ mod tests {
                 if poll_first {
                     server.refresh_system_dns().await;
                 }
-                let mut client = runtime_rpc_client(format!("tcp://{address}").parse().unwrap());
+                let mut client =
+                    runtime_rpc_client(server._rpc_server.bound_url().unwrap().clone());
                 let rpc = client
                     .scoped_client::<MagicDnsServerRpcClientFactory<BaseController>>(String::new())
                     .await
