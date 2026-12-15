@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
-use rand::seq::SliceRandom;
+use rand::{Rng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -342,17 +342,24 @@ impl ManualConnectorOptions {
 
 struct RetryBackoff {
     retry_at: time::Instant,
-    delay: Duration,
+    base_delay: Duration,
 }
 
 impl RetryBackoff {
     fn after_failure(previous: Option<&Self>, interval: Duration) -> Self {
-        let delay = previous
-            .map_or(interval, |previous| previous.delay.saturating_mul(2))
+        let base_delay = previous
+            .map_or(interval, |previous| previous.base_delay.saturating_mul(2))
             .min(MAX_RECONNECT_DELAY);
+        // Jitter only the deadline. At the cap, spread retries over the last quarter.
+        let range = if base_delay == MAX_RECONNECT_DELAY {
+            MAX_RECONNECT_DELAY * 3 / 4..=MAX_RECONNECT_DELAY
+        } else {
+            base_delay..=(base_delay * 2).min(MAX_RECONNECT_DELAY)
+        };
+        let delay = rand::thread_rng().gen_range(range);
         Self {
             retry_at: time::Instant::now() + delay,
-            delay,
+            base_delay,
         }
     }
 }
@@ -1185,15 +1192,31 @@ mod tests {
         };
         state.connectors.insert(peer.clone());
         assert_eq!(due(), BTreeSet::from([peer.clone()]));
-        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+        for (base, min, max) in [
+            (1, 1, 2),
+            (2, 2, 4),
+            (4, 4, 8),
+            (8, 8, 16),
+            (16, 16, 32),
+            (32, 32, 60),
+            (60, 45, 60),
+            (60, 45, 60),
+        ] {
             finish(&peer, Err(anyhow::anyhow!("offline")));
-            if seconds == 8 {
+            let delay = {
+                let retries = state.state_lock.lock().unwrap();
+                let retry = &retries[&peer];
+                assert_eq!(retry.base_delay, tick * base);
+                retry.retry_at - time::Instant::now()
+            };
+            assert!((tick * min..=tick * max).contains(&delay));
+            if base == 8 {
                 state.connectors.insert(other.clone());
                 assert_eq!(due(), BTreeSet::from([other.clone()]));
                 finish(&other, Ok(()));
             }
             let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
-            tokio::time::advance(Duration::from_secs(seconds) - tick).await;
+            tokio::time::advance(delay - tick).await;
             assert!(due_peer().is_empty());
             tokio::time::advance(tick).await;
             assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
@@ -1202,7 +1225,7 @@ mod tests {
         let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
         assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
         finish(&peer, Err(anyhow::anyhow!("offline again")));
-        tokio::time::advance(tick).await;
+        tokio::time::advance(tick * 2).await;
         assert_eq!(due_peer(), BTreeSet::from([peer]));
     }
 
