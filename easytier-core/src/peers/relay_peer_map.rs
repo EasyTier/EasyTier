@@ -19,10 +19,9 @@ use crate::{
         context::ArcPeerContext,
         error::Error,
         foreign_network::client::ForeignNetworkClient,
-        route::NextHopPolicy,
+        route::{NextHopPolicy, RoutePeerIdentity},
         util::shrink_dashmap,
     },
-    proto::peer_rpc::RoutePeerInfo,
     proto::peer_rpc::{PeerConnSessionActionPb, RelayNoiseMsg1Pb, RelayNoiseMsg2Pb},
 };
 
@@ -67,7 +66,7 @@ pub struct RelayPeerMap {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait RelayRouteTransport: Send + Sync {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
 
     async fn send_msg_to_next_hop(
         &self,
@@ -84,8 +83,8 @@ pub struct PeerMapRelayRouteTransport {
 
 #[async_trait::async_trait]
 impl RelayRouteTransport for PeerMapRelayRouteTransport {
-    async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-        self.peer_map.get_route_peer_info(peer_id).await
+    async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+        self.peer_map.get_route_peer_identity(peer_id).await
     }
 
     async fn send_msg_to_next_hop(
@@ -173,30 +172,26 @@ impl RelayPeerMap {
         Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
     }
 
-    async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<Vec<u8>, Error> {
+    async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<[u8; 32], Error> {
         let info = self
             .route_transport
-            .get_route_peer_info(peer_id)
+            .get_route_peer_identity(peer_id)
             .await
             .ok_or_else(|| Error::RouteError(Some("route peer info not found".to_string())))?;
-        if info.peer_id != peer_id || info.noise_static_pubkey.len() != 32 {
-            return Err(Error::RouteError(Some(
-                "invalid relay peer or static pubkey".to_string(),
-            )));
-        }
-        if info
-            .feature_flag
-            .as_ref()
-            .is_some_and(|flags| flags.is_credential_peer)
+        let pubkey = info
+            .noise_static_pubkey
+            .filter(|_| info.peer_id == peer_id)
+            .ok_or_else(|| Error::RouteError(Some("invalid relay peer or static pubkey".into())))?;
+        if info.is_credential_peer
             && !self
                 .context
-                .is_credential_trusted(&info.noise_static_pubkey, &self.context.network_name())
+                .is_credential_trusted(&pubkey, &self.context.network_name())
         {
             return Err(Error::SecretKeyError(
                 "relay credential no longer trusted".into(),
             ));
         }
-        Ok(info.noise_static_pubkey)
+        Ok(pubkey)
     }
 
     async fn cached_session(&self, peer_id: PeerId) -> Result<Option<Arc<PeerSession>>, Error> {
@@ -492,10 +487,6 @@ impl RelayPeerMap {
             PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
             PeerConnSessionActionPb::Create => PeerSessionAction::Create,
         };
-        let remote_static_key = remote_static
-            .as_slice()
-            .try_into()
-            .map_err(anyhow::Error::from)?;
         let root_key_bytes = msg2_pb
             .root_key_32
             .as_deref()
@@ -517,14 +508,14 @@ impl RelayPeerMap {
                 msg2_pb.initial_epoch,
                 algo,
                 msg2_pb.server_encryption_algorithm.clone(),
-                remote_static_key,
+                remote_static,
                 msg2_pb.protected_session,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
         Ok(self
             .peer_session_store
-            .commit(pending, remote_static_key, || Ok(None))?)
+            .commit(pending, remote_static, || Ok(None))?)
     }
 
     fn register_handshake_success(&self, dst_peer_id: PeerId) {
@@ -644,22 +635,17 @@ impl RelayPeerMap {
             &mut hs,
             msg1,
         )?;
-        let remote_static = hs
+        let remote_static_key = hs
             .get_remote_static()
-            .map(|x: &[u8]| x.to_vec())
-            .unwrap_or_default();
-        let remote_static_key = remote_static
-            .as_slice()
-            .try_into()
-            .map_err(anyhow::Error::from)?;
+            .and_then(|key| key.try_into().ok())
+            .ok_or_else(|| {
+                Error::RouteError(Some("invalid relay initiator static pubkey".into()))
+            })?;
         // Verify initiator's static public key matches the expected key from route info
         let expected_pubkey = self.get_remote_static_pubkey(remote_peer_id).await?;
-        if remote_static != expected_pubkey {
+        if remote_static_key != expected_pubkey {
             return Err(Error::RouteError(Some(format!(
-                "responder: initiator static pubkey mismatch for peer {}, expected {} bytes, got {} bytes",
-                remote_peer_id,
-                expected_pubkey.len(),
-                remote_static.len()
+                "responder: initiator static pubkey mismatch for peer {remote_peer_id}"
             ))));
         }
 
@@ -805,7 +791,7 @@ mod tests {
     use crate::{
         peers::conn::peer_conn::{PeerConn, PeerSessionTunnelFilter},
         peers::context::{ArcPeerContext, NetworkIdentity, PeerContext},
-        proto::common::{Flags, PeerFeatureFlag, SecureModeConfig},
+        proto::common::{Flags, SecureModeConfig},
         tunnel::filter::TunnelFilter,
     };
 
@@ -879,15 +865,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for TestRelayTransport {
-        async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-            Some(RoutePeerInfo {
+        async fn get_route_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
+            Some(RoutePeerIdentity {
                 peer_id,
-                noise_static_pubkey: self.remote_pubkey.clone(),
-                feature_flag: self.remote_is_credential.then(|| PeerFeatureFlag {
-                    is_credential_peer: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
+                noise_static_pubkey: self.remote_pubkey.as_slice().try_into().ok(),
+                is_credential_peer: self.remote_is_credential,
             })
         }
 
@@ -1003,7 +985,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RelayRouteTransport for ForwardedPacketTransport {
-        async fn get_route_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+        async fn get_route_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
             None
         }
 

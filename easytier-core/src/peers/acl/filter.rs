@@ -701,6 +701,12 @@ mod tests {
         async fn get_peer_info(&self, _: u32) -> Option<crate::proto::peer_rpc::RoutePeerInfo> {
             unreachable!()
         }
+        async fn get_peer_identity(
+            &self,
+            _: u32,
+        ) -> Option<crate::peers::route::RoutePeerIdentity> {
+            unreachable!()
+        }
         async fn get_peer_info_last_update_time(&self) -> Instant {
             unreachable!()
         }
