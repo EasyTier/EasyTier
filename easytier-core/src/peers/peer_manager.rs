@@ -2722,13 +2722,10 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+        ipv6_addr.is_multicast()
+            || self.context.ipv6().is_some_and(|local| {
+                local.network_length() < 127 && *ipv6_addr == local.last_address()
+            })
     }
 
     fn select_ipv4_broadcast_peers<'a>(
@@ -2785,6 +2782,9 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        if !self.context.flags().enable_ipv6 {
+            return (Vec::new(), false);
+        }
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
@@ -4537,6 +4537,40 @@ mod tests {
                 "prefix {prefix:?}, destination {dst}",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ipv6_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(64), "fd00:1::ffff:ffff:ffff:ffff", true),
+            (Some(64), "fd00:2::ffff:ffff:ffff:ffff", false),
+            (Some(127), "fd00:1::1", false),
+            (Some(128), "fd00:1::1", false),
+            (None, "fd00:1::ffff:ffff:ffff:ffff", false),
+            (None, "ff02::1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv6 =
+                prefix.map(|len| IpPrefix::new("fd00:1::1".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv6(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_routing_respects_enable_ipv6_flag() {
+        let mut config =
+            PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
+        config.snapshot.flags.enable_ipv6 = false;
+        let core = build_portable_config_for_test(config).unwrap();
+        let (peers, is_exit) = core.get_msg_dst_peer_ipv6(&"ff02::1".parse().unwrap()).await;
+        assert!(peers.is_empty());
+        assert!(!is_exit);
     }
 
     #[tokio::test]
