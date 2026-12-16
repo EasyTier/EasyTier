@@ -1,4 +1,4 @@
-//! Manual connections over a transport the host owns (for example iroh).
+//! Manual connections over a host-owned external transport.
 
 use std::{
     net::SocketAddr,
@@ -164,4 +164,56 @@ async fn connect_rejects_an_external_scheme_the_host_does_not_support() {
         Ok(_) => panic!("memext must be refused when the host does not support it"),
     };
     assert!(error.to_string().contains("unsupported"), "{error}");
+}
+
+#[test]
+fn built_in_schemes_take_precedence_over_external_claims() {
+    struct GreedyHost;
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for GreedyHost {
+        type Socket = TestTcpSocket;
+        async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocketFactory for GreedyHost {
+        type Socket = TestUdpSocket;
+        async fn bind_udp(&self, _: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[async_trait]
+    impl ManualConnectorHost for GreedyHost {
+        fn supports_external_tunnel(&self, _scheme: &str) -> bool {
+            true
+        }
+        fn external_connect_timeout(&self, scheme: &str) -> Option<Duration> {
+            (scheme == "memext").then_some(Duration::from_secs(15))
+        }
+        async fn local_addr_for_remote(
+            &self,
+            _: SocketAddr,
+            _: SocketContext,
+        ) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unused")
+        }
+        async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let host = GreedyHost;
+    assert!(!is_external_connector_scheme(&host, "tcp"));
+    assert!(!is_external_connector_scheme(&host, "udp"));
+    assert!(!is_external_connector_scheme(&host, "txt"));
+    assert!(!is_external_connector_scheme(&host, "http"));
+    assert!(is_external_connector_scheme(&host, "memext"));
+    assert_eq!(
+        host.external_connect_timeout("memext"),
+        Some(Duration::from_secs(15))
+    );
 }

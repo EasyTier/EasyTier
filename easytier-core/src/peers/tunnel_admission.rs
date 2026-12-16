@@ -1,9 +1,9 @@
 //! Host-supplied policy deciding which tunnels may become peer connections.
 //!
 //! It runs before any EasyTier handshake, on both inbound and outbound
-//! tunnels, so a host can confine peers to specific transports (for example,
-//! admitting only an external transport scheme). Without a policy every tunnel
-//! is admitted, preserving existing default behaviour.
+//! tunnels, so a deployment can confine peers to a chosen transport set.
+//! Without a policy every tunnel is admitted, preserving existing default
+//! behaviour.
 
 use crate::proto::common::TunnelInfo;
 
@@ -16,16 +16,24 @@ pub enum TunnelDirection {
 
 /// Decides whether a tunnel may proceed to the peer handshake.
 pub trait TunnelAdmissionPolicy: Send + Sync + 'static {
+    /// Returns `Ok(())` to admit the tunnel or `Err` to reject it before any
+    /// EasyTier peer handshake runs.
     fn admit(&self, info: Option<&TunnelInfo>, direction: TunnelDirection) -> anyhow::Result<()>;
 }
 
-/// Admits only tunnels whose `tunnel_type` is listed (exact match).
+/// Admits only tunnels whose `tunnel_type` matches one of the listed strings
+/// exactly (case-sensitive).
+///
+/// Note that discovery-prefixed tunnel types (for example `"txt-custom"`) are
+/// compared literally and must be listed explicitly if permitted.
 #[derive(Debug, Clone)]
 pub struct AllowedTunnelTypes {
     allowed: Vec<String>,
 }
 
 impl AllowedTunnelTypes {
+    /// Constructs an admission policy permitting only the specified exact
+    /// `tunnel_type` identifiers.
     pub fn new<I, S>(allowed: I) -> Self
     where
         I: IntoIterator<Item = S>,

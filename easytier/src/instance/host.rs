@@ -43,8 +43,8 @@ pub(crate) fn native_instance_host(global_ctx: ArcGlobalCtx) -> Arc<NativeInstan
     ))
 }
 
-/// Like [`native_instance_host`], plus an instance-scoped transport that owns
-/// its sockets (for example iroh).
+/// Like [`native_instance_host`], plus an instance-scoped external transport
+/// that owns its sockets.
 pub(crate) fn native_instance_host_with_external_connector(
     global_ctx: ArcGlobalCtx,
     connector: Arc<dyn easytier_core::connectivity::manual::ExternalTunnelConnector>,

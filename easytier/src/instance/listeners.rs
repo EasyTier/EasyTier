@@ -13,14 +13,14 @@ use crate::socket::tcp::RuntimeTcpSocket;
 type RuntimeAccepted = AcceptedTransport<RuntimeTcpSocket>;
 
 /// Native external listeners: built-in `faketcp`/`unix`, plus one optional
-/// factory supplied by a transport crate (for example iroh).
+/// factory supplied by an external transport crate.
 #[derive(Default)]
-pub struct RuntimeExternalListenerFactory {
+pub(crate) struct RuntimeExternalListenerFactory {
     extra: Option<Arc<dyn ExternalListenerFactory<RuntimeAccepted>>>,
 }
 
 impl RuntimeExternalListenerFactory {
-    pub fn with_extra(extra: Arc<dyn ExternalListenerFactory<RuntimeAccepted>>) -> Self {
+    pub(crate) fn with_extra(extra: Arc<dyn ExternalListenerFactory<RuntimeAccepted>>) -> Self {
         Self { extra: Some(extra) }
     }
 

@@ -110,6 +110,10 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
         false
     }
 
+    fn external_connect_timeout(&self, _scheme: &str) -> Option<Duration> {
+        None
+    }
+
     async fn connect_external_tunnel(&self, _url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
         Ok(None)
     }
@@ -130,10 +134,25 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
     }
 }
 
+/// Host-supplied outbound connector for external transport schemes (for example
+/// QUIC-based transports that manage their own sockets and NAT traversal).
+///
+/// Scheme names passed to methods are lowercase as normalized by [`Url::scheme`].
+/// Returned tunnels should report the dialed URL in `TunnelInfo.remote_addr` so
+/// [`ManualConnectorManager`] can track connection liveness.
 #[async_trait]
 pub trait ExternalTunnelConnector: Send + Sync + 'static {
+    /// Returns `true` if this connector handles the given lowercase URL scheme.
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// Optional total connect + handshake timeout budget for the given scheme.
+    ///
+    /// When `None`, [`ManualConnectorOptions::connect_timeout`] is used.
+    fn connect_timeout(&self, _scheme: &str) -> Option<Duration> {
+        None
+    }
+
+    /// Establishes an outbound [`Tunnel`] to `url`.
     async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
@@ -190,14 +209,17 @@ where
         requested_url: Url,
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        validate_connector_url(
-            &requested_url,
-            self.host.supports_external_tunnel(requested_url.scheme()),
-        )?;
+        let is_external = is_external_connector_scheme(self.host.as_ref(), requested_url.scheme());
+        validate_connector_url(&requested_url, is_external)?;
+        let normalized_url = if is_external {
+            requested_url.clone()
+        } else {
+            convert_idn_to_ascii(requested_url.clone())?
+        };
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
-            |scheme| self.host.supports_external_tunnel(scheme),
+            normalized_url,
+            |scheme| is_external_connector_scheme(self.host.as_ref(), scheme),
         )
         .await?;
         if endpoint.url.scheme() == "ring" {
@@ -213,7 +235,9 @@ where
             ));
         }
 
-        if let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await? {
+        if is_external_connector_scheme(self.host.as_ref(), endpoint.url.scheme())
+            && let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await?
+        {
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -780,17 +804,28 @@ async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Re
 where
     H: ManualConnectorHost,
 {
-    validate_connector_url(&url, data.host.supports_external_tunnel(url.scheme()))?;
-    let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
+    let is_external = is_external_connector_scheme(data.host.as_ref(), url.scheme());
+    validate_connector_url(&url, is_external)?;
+    let connect_timeout = if is_external {
+        data.host
+            .external_connect_timeout(url.scheme())
+            .unwrap_or_else(|| data.options.connect_timeout(&url, data.protocol.as_ref()))
+    } else {
+        data.options.connect_timeout(&url, data.protocol.as_ref())
+    };
     tracing::debug!(%url, "manual reconnect start");
-    let normalized_url = match convert_idn_to_ascii(url.clone()) {
-        Ok(url) => url,
-        Err(error) => {
-            emit_connect_error(&data, &url, IpVersion::Both, &error);
-            return Err(error);
+    let normalized_url = if is_external {
+        url.clone()
+    } else {
+        match convert_idn_to_ascii(url.clone()) {
+            Ok(url) => url,
+            Err(error) => {
+                emit_connect_error(&data, &url, IpVersion::Both, &error);
+                return Err(error);
+            }
         }
     };
-    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme()) {
+    let ip_versions = match if is_external {
         Ok(vec![IpVersion::Both])
     } else {
         resolve_reconnect_ip_versions(
@@ -843,18 +878,25 @@ async fn reconnect_with_ip_version<H>(
 where
     H: ManualConnectorHost,
 {
+    let is_initial_external =
+        is_external_connector_scheme(data.host.as_ref(), requested_url.scheme());
+    let initial_url = if is_initial_external {
+        requested_url.clone()
+    } else {
+        convert_idn_to_ascii(requested_url.clone())?
+    };
     let endpoint = with_timeout_budget(
         "discover",
         started_at,
         connect_timeout,
         resolve_manual_endpoint(
             data.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
-            |scheme| data.host.supports_external_tunnel(scheme),
+            initial_url,
+            |scheme| is_external_connector_scheme(data.host.as_ref(), scheme),
         ),
     )
     .await?;
-    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let uses_external_tunnel = is_external_connector_scheme(data.host.as_ref(), endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -1119,6 +1161,29 @@ pub(crate) async fn resolve_url_addrs(
         return Err(TunnelError::NoDnsRecordFound(ip_version).into());
     }
     Ok(addrs)
+}
+
+fn is_builtin_connector_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "tcp"
+            | "udp"
+            | "ws"
+            | "wss"
+            | "wg"
+            | "quic"
+            | "faketcp"
+            | "unix"
+            | "ring"
+            | "txt"
+            | "srv"
+            | "http"
+            | "https"
+    )
+}
+
+fn is_external_connector_scheme<H: ManualConnectorHost + ?Sized>(host: &H, scheme: &str) -> bool {
+    !is_builtin_connector_scheme(scheme) && host.supports_external_tunnel(scheme)
 }
 
 pub(crate) fn convert_idn_to_ascii(mut url: Url) -> anyhow::Result<Url> {

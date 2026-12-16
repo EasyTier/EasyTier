@@ -138,8 +138,7 @@ impl NativeInstanceFactory {
         }
     }
 
-    /// Plugs an external transport (for example iroh) into every instance
-    /// this factory creates.
+    /// Plugs an external transport into every instance this factory creates.
     pub fn with_external_transport(mut self, transport: NativeExternalTransport) -> Self {
         self.external_transport = Some(transport);
         self

@@ -197,7 +197,7 @@ pub(crate) fn runtime_core_host_adapters(
     let host = native_instance_host(global_ctx.clone());
     let runtime_dns = native_host_runtime();
     let adapters = CoreHostAdapters::new(host, runtime_dns, packet_sink, process_runtime);
-    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config())
+    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config(), None)
 }
 
 #[cfg(test)]
@@ -210,7 +210,7 @@ pub(crate) fn runtime_core_host_adapters_with_packet_egress(
     let runtime_dns = native_host_runtime();
     let adapters =
         CoreHostAdapters::new_with_packet_egress(host, runtime_dns, packet_egress, process_runtime);
-    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config())
+    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config(), None)
 }
 
 fn runtime_core_host_adapters_with_packet_egress_and_config(
@@ -220,29 +220,24 @@ fn runtime_core_host_adapters_with_packet_egress_and_config(
     host_config: easytier_core::instance::CoreInstanceHostConfig,
     external_transport: Option<NativeExternalTransport>,
 ) -> CoreHostAdapters<NativeInstanceHost> {
-    let Some(transport) = external_transport else {
-        let host = native_instance_host(global_ctx.clone());
-        let runtime_dns = native_host_runtime();
-        let adapters = CoreHostAdapters::new_with_packet_egress(
-            host,
-            runtime_dns,
-            packet_egress,
-            process_runtime,
-        );
-        return configure_runtime_core_host_adapters(global_ctx, adapters, host_config);
+    let (host, extra_listener, admission) = match external_transport {
+        Some(transport) => (
+            native_instance_host_with_external_connector(global_ctx.clone(), transport.connector),
+            Some(transport.listener_factory),
+            transport.admission,
+        ),
+        None => (native_instance_host(global_ctx.clone()), None, None),
     };
-    let host = native_instance_host_with_external_connector(
-        global_ctx.clone(),
-        transport.connector.clone(),
-    );
     let runtime_dns = native_host_runtime();
     let adapters =
         CoreHostAdapters::new_with_packet_egress(host, runtime_dns, packet_egress, process_runtime);
-    let mut adapters = configure_runtime_core_host_adapters(global_ctx, adapters, host_config);
-    adapters.external_listener_factory = Some(Arc::new(
-        RuntimeExternalListenerFactory::with_extra(transport.listener_factory),
-    ));
-    adapters.tunnel_admission = transport.admission;
+    let mut adapters = configure_runtime_core_host_adapters(
+        global_ctx,
+        adapters,
+        host_config,
+        extra_listener,
+    );
+    adapters.tunnel_admission = admission;
     adapters
 }
 
@@ -250,6 +245,13 @@ fn configure_runtime_core_host_adapters(
     global_ctx: ArcGlobalCtx,
     mut adapters: CoreHostAdapters<NativeInstanceHost>,
     host_config: easytier_core::instance::CoreInstanceHostConfig,
+    extra_listener_factory: Option<
+        Arc<
+            dyn easytier_core::listener::ExternalListenerFactory<
+                    crate::instance::external_transport::NativeAcceptedTransport,
+                >,
+        >,
+    >,
 ) -> CoreHostAdapters<NativeInstanceHost> {
     #[cfg(test)]
     adapters.replace_stun_provider(Arc::new(crate::common::stun::MockStunInfoCollector {
@@ -265,7 +267,10 @@ fn configure_runtime_core_host_adapters(
         adapters.wrapped_transports = runtime_wrapped_transport_engines(&host_config);
     }
     adapters.protocol = Some(runtime_client_protocol_upgrader(global_ctx.clone()));
-    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory::default()));
+    adapters.external_listener_factory = Some(Arc::new(match extra_listener_factory {
+        Some(extra) => RuntimeExternalListenerFactory::with_extra(extra),
+        None => RuntimeExternalListenerFactory::default(),
+    }));
     adapters.server_protocol = Some(runtime_server_protocol_upgrader(global_ctx.clone()));
     #[cfg(feature = "upnp")]
     if host_config.upnp_enabled {

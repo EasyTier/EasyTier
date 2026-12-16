@@ -1,5 +1,5 @@
-//! A transport that owns its sockets (for example iroh), plugged into native
-//! instances from outside this crate.
+//! A transport that owns its sockets (for example a QUIC-based peer transport),
+//! plugged into native instances from outside this crate.
 //!
 //! Hand one to [`NativeInstanceFactory::with_external_transport`]. Every
 //! instance the factory creates then listens on and dials the transport's
@@ -8,7 +8,7 @@
 //! [`NativeInstanceFactory::with_external_transport`]:
 //!     crate::instance::factory::NativeInstanceFactory::with_external_transport
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use easytier_core::{
     connectivity::manual::ExternalTunnelConnector,
@@ -34,4 +34,12 @@ pub struct NativeExternalTransport {
     /// Checked before every peer handshake, inbound and outbound. `None`
     /// admits every tunnel, as upstream does.
     pub admission: Option<Arc<dyn TunnelAdmissionPolicy>>,
+}
+
+impl fmt::Debug for NativeExternalTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeExternalTransport")
+            .field("has_admission", &self.admission.is_some())
+            .finish_non_exhaustive()
+    }
 }

@@ -183,6 +183,8 @@ impl<S, E> ConnectorHostAdapter<S, E> {
         }
     }
 
+    /// Attaches an optional host-supplied [`ExternalTunnelConnector`] for custom
+    /// URL schemes.
     pub fn with_external_tunnel_connector(
         mut self,
         connector: Arc<dyn ExternalTunnelConnector>,
@@ -255,6 +257,15 @@ where
             .as_ref()
             .is_some_and(|connector| connector.supports_scheme(scheme))
             || self.sockets.supports_external_tunnel(scheme)
+    }
+
+    fn external_connect_timeout(&self, scheme: &str) -> Option<Duration> {
+        if let Some(connector) = &self.external_tunnel_connector
+            && connector.supports_scheme(scheme)
+        {
+            return connector.connect_timeout(scheme);
+        }
+        None
     }
 
     async fn connect_external_tunnel(
