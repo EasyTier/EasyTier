@@ -66,12 +66,6 @@ impl PeerMap {
         }
     }
 
-    async fn add_new_peer(&self, peer: Peer) {
-        let peer_id = peer.peer_node_id;
-        self.peer_map.insert(peer_id, Arc::new(peer));
-        self.context.issue_event(PeerEvent::PeerAdded(peer_id));
-    }
-
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
         if let Some(slots) = self.context.send_queue_slots() {
             peer_conn.set_network_queue_slots(slots);
@@ -81,14 +75,27 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
-            let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
-            new_peer.add_peer_conn(peer_conn).await?;
-            self.add_new_peer(new_peer).await;
-        } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
+        let (peer, inserted) = match self.peer_map.entry(peer_id) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let peer = Arc::new(Peer::new(
+                    peer_id,
+                    self.packet_send.clone(),
+                    self.context.clone(),
+                ));
+                entry.insert(peer.clone());
+                (peer, true)
+            }
+        };
+        if let Err(err) = peer.add_peer_conn(peer_conn).await {
+            if inserted && !peer.has_live_conns() {
+                self.peer_map
+                    .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &peer));
+            }
+            return Err(err);
+        }
+        if inserted {
+            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
     }

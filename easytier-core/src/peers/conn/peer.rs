@@ -341,7 +341,7 @@ impl Peer {
         if !has_key {
             return Err(Error::NotFound);
         }
-        self.close_event_sender.send(*conn_id).await.unwrap();
+        let _ = self.close_event_sender.send(*conn_id).await;
         Ok(())
     }
 
