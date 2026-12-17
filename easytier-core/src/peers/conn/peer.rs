@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -53,6 +53,8 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
 
 pub struct Peer {
     pub peer_node_id: PeerId,
+    pub(super) pending_admissions: AtomicUsize,
+    pub(super) announced: AtomicBool,
     conns: ConnMap,
     context: ArcPeerContext,
 
@@ -172,6 +174,8 @@ impl Peer {
 
         Peer {
             peer_node_id,
+            pending_admissions: AtomicUsize::new(0),
+            announced: AtomicBool::new(false),
             conns,
             packet_recv_chan,
             context,
