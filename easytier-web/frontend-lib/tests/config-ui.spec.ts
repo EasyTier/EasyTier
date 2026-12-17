@@ -378,6 +378,7 @@ function mountConfig(config: NetworkConfig = makeConfig()) {
         InputGroup: PassThrough,
         InputGroupAddon: PassThrough,
         InputNumber: InputNumberStub,
+        InputSwitch: CheckboxStub,
         InputText: InputTextStub,
         MultiSelect: MultiSelectStub,
         Panel: PanelStub,
@@ -402,6 +403,50 @@ async function setInput(wrapper: VueWrapper, selector: string, value: string) {
 }
 
 describe('Config.vue network config projection', () => {
+  it('discovers peers via DERP with or without initial nodes and preserves secure mode keys', async () => {
+    const { curNetwork, wrapper } = mountConfig({
+      ...DEFAULT_NETWORK_CONFIG(),
+      network_secret: 'short',
+      secure_mode: { enabled: false, local_private_key: 'node-key' },
+    })
+    expect(wrapper.findAll('#enable_derp')).toHaveLength(1)
+    expect(input(wrapper, '#enable_derp').checked).toBe(false)
+    const run = wrapper.get<HTMLButtonElement>('button[data-label="run_network"]')
+    await wrapper.get('#enable_derp').setValue(true)
+    expect(input(wrapper, '#secure_mode').checked).toBe(true)
+    expect(input(wrapper, '#secure_mode').disabled).toBe(true)
+    expect(wrapper.text()).not.toContain('use_credential')
+    expect(run.element.disabled).toBe(true)
+    await setInput(wrapper, '#network_secret', '一二三四五6')
+    expect(run.element.disabled).toBe(false)
+    await run.trigger('click')
+    const config = wrapper.emitted('runNetwork')![0][0] as NetworkConfig
+    const backend = toBackendNetworkConfig(config)
+    expect(backend).toMatchObject({
+      enable_derp: true,
+      derp_map_url: '',
+      secure_mode: { enabled: true, local_private_key: 'node-key' },
+    })
+    expect(backend.peer_urls ?? []).toEqual([])
+
+    await setInput(wrapper, '#enable_derp-map-url', 'http://example.com/map')
+    expect(run.element.disabled).toBe(true)
+    await setInput(wrapper, '#enable_derp-map-url', 'https://example.com/map')
+    await setInput(wrapper, '#initial_nodes', 'tcp://peer:11010')
+    expect(run.element.disabled).toBe(false)
+    const restored = normalizeNetworkConfig(toBackendNetworkConfig(curNetwork))
+    expect(restored).toMatchObject({ enable_derp: true, derp_map_url: 'https://example.com/map', peer_urls: ['tcp://peer:11010'] })
+    await wrapper.setProps({ curNetwork: restored, hideSecureMode: true })
+    expect(wrapper.find('#enable_derp').exists()).toBe(false)
+  })
+
+  it('prevents temporary credentials and DERP from being selected together', async () => {
+    const { wrapper } = mountConfig({ ...DEFAULT_NETWORK_CONFIG(), credential_secret: 'temporary' })
+    expect(input(wrapper, '#enable_derp').disabled).toBe(true)
+    await wrapper.get('button.underline').trigger('click')
+    expect(input(wrapper, '#enable_derp').disabled).toBe(false)
+  })
+
   it('projects config values into the visible form controls', async () => {
     const { curNetwork, wrapper } = mountConfig()
     await nextTick()
@@ -554,6 +599,7 @@ describe('Config.vue network config projection', () => {
 
   it('round-trips every visible boolean config control into backend JSON', async () => {
     const config = makeConfig()
+    config.network_secret = 'valid-for-all-flags-1'
     // A checkbox for a flag the API has no field for states a value that stops
     // at the form; the rest have to arrive at the backend.
     const reachesBackend = CONFIG_UI_BOOLEAN_FIELDS.filter(apiCarries)

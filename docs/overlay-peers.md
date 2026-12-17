@@ -8,8 +8,8 @@ Manual initial peers and direct connections can coexist with this path.
 ## Using DERP
 
 On each device enter the same network name and a strong, randomly generated
-network secret. Pass `--enable-derp` to `easytier-core`. The initial peer
-list may be empty.
+network secret. Select **Use Tailscale DERP** beside the initial peers or
+pass `--enable-derp` to `easytier-core`. The initial peer list may be empty.
 For TOML set `enable_derp = true` in `[flags]`. This option defaults to off.
 
 Enabling DERP also enables secure mode. Explicitly disabling secure mode or
@@ -29,6 +29,8 @@ runtime. Replacing the map URL creates a new logical peer. Changing keys,
 network identity or encryption while using DERP requires a restart.
 When a TOML file enables DERP, supply its network secret in the file.
 The file is currently validated before CLI or environment overrides apply.
+The status view lists logical peers separately by owner. The local Ring
+can be up before any remote member has been discovered.
 
 ## Routing model
 

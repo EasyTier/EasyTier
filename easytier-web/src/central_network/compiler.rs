@@ -44,6 +44,8 @@ pub enum CompileError {
     EmptyNetworkName,
     #[error("network secret must not be empty")]
     EmptyNetworkSecret,
+    #[error("invalid DERP configuration: {0}")]
+    InvalidDerp(String),
     #[error("invalid network URL: {0}")]
     InvalidUrl(String),
     #[error("manual networking requires at least one peer URL")]
@@ -80,6 +82,28 @@ pub enum CompileError {
 /// result directly when deciding whether materialized desired state changed.
 pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, CompileError> {
     validate_network(intent)?;
+    let (networking_method, public_server_url, peer_urls) =
+        compile_mode(&intent.mode, intent.enable_derp)?;
+    let shared = NetworkConfig {
+        instance_id: Some(intent.id.to_string()),
+        network_name: Some(intent.network_name.clone()),
+        network_secret: Some(intent.network_secret.clone()),
+        networking_method: Some(networking_method as i32),
+        public_server_url,
+        peer_urls,
+        enable_derp: intent.enable_derp.then_some(true),
+        derp_map_url: (!intent.derp_map_url.is_empty()).then(|| intent.derp_map_url.clone()),
+        secure_mode: intent.secure_mode.then(|| SecureModeConfig {
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if intent.members.is_empty() && (intent.enable_derp || !intent.derp_map_url.is_empty()) {
+        shared
+            .gen_config()
+            .map_err(|error| CompileError::InvalidDerp(format!("{error:#}")))?;
+    }
 
     let mut members: Vec<&NetworkMemberIntent> = intent.members.iter().collect();
     members.sort_by(|left, right| {
@@ -93,7 +117,6 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
 
     let addresses = assign_addresses(intent.virtual_cidr.as_deref(), &members)?;
     let acl = compile_acl(intent.acl_policy.as_ref(), &members);
-    let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
     let managed_credentials: Vec<ManagedCredentialConfig> = credentials
         .iter()
         .map(|credential| compile_managed_credential(credential))
@@ -116,37 +139,27 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 .map(|subnet| i32::from(subnet.prefix))
                 .or(Some(24));
 
-            let base_config = NetworkConfig {
-                instance_id: Some(intent.id.to_string()),
+            let mut base_config = NetworkConfig {
                 dhcp: Some(address.is_none()),
                 virtual_ipv4: address.map(|address| address.to_string()),
                 network_length,
                 hostname: member.hostname.clone(),
-                network_name: Some(intent.network_name.clone()),
-                network_secret: (!temporary).then(|| intent.network_secret.clone()),
-                networking_method: Some(networking_method as i32),
-                public_server_url: public_server_url.clone(),
-                peer_urls: peer_urls.clone(),
-                secure_mode: if temporary {
-                    Some(SecureModeConfig {
-                        enabled: true,
-                        local_private_key: credential.map(|item| item.secret.clone()),
-                        ..Default::default()
-                    })
-                } else {
-                    intent.secure_mode.then(|| SecureModeConfig {
-                        enabled: true,
-                        ..Default::default()
-                    })
-                },
                 managed_credentials: if intent.secure_mode && !temporary {
                     managed_credentials.clone()
                 } else {
                     Vec::new()
                 },
                 acl: acl.get(&member.id).cloned().flatten(),
-                ..Default::default()
+                ..shared.clone()
             };
+            if let Some(credential) = credential {
+                base_config.network_secret = None;
+                base_config.secure_mode = Some(SecureModeConfig {
+                    enabled: true,
+                    local_private_key: Some(credential.secret.clone()),
+                    ..Default::default()
+                });
+            }
             let network_config =
                 apply_member_override(base_config, member.config_override.as_ref());
             validate_member_config(&network_config).map_err(|error| {
@@ -205,6 +218,8 @@ fn apply_member_override(
     merged.public_server_url = base.public_server_url;
     merged.peer_urls = base.peer_urls;
     merged.peers = base.peers;
+    merged.enable_derp = base.enable_derp;
+    merged.derp_map_url = base.derp_map_url;
     merged.secure_mode = base.secure_mode;
     merged.managed_credentials = base.managed_credentials;
     merged.acl = base.acl;
@@ -222,16 +237,23 @@ fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
     if intent.network_secret.is_empty() {
         return Err(CompileError::EmptyNetworkSecret);
     }
-    compile_mode(&intent.mode)?;
+    if intent.enable_derp && !intent.secure_mode {
+        return Err(CompileError::InvalidDerp(
+            "secure mode is required".to_owned(),
+        ));
+    }
     Ok(())
 }
 
 fn compile_mode(
     mode: &NetworkMode,
+    enable_derp: bool,
 ) -> Result<(NetworkingMethod, Option<String>, Vec<String>), CompileError> {
     match mode {
         NetworkMode::PublicServer { url } => {
-            validate_url(url)?;
+            if !enable_derp || !url.is_empty() {
+                validate_url(url)?;
+            }
             Ok((
                 NetworkingMethod::PublicServer,
                 Some(url.clone()),
@@ -239,7 +261,7 @@ fn compile_mode(
             ))
         }
         NetworkMode::Manual { peer_urls } => {
-            if peer_urls.is_empty() {
+            if peer_urls.is_empty() && !enable_derp {
                 return Err(CompileError::EmptyPeerUrls);
             }
             for peer_url in peer_urls {
@@ -805,11 +827,19 @@ mod tests {
         NetworkMode, member_group_name,
     };
 
-    fn member(id: u128, device_id: &str, credential_id: Option<&str>) -> NetworkMemberIntent {
+    const DEVICE_A: Uuid = Uuid::from_u128(101);
+    const DEVICE_B: Uuid = Uuid::from_u128(102);
+
+    fn member(
+        id: u128,
+        device_id: Uuid,
+        hostname: &str,
+        credential_id: Option<&str>,
+    ) -> NetworkMemberIntent {
         NetworkMemberIntent {
             id: Uuid::from_u128(id),
-            device_id: device_id.to_owned(),
-            hostname: Some(device_id.to_owned()),
+            device_id: device_id.to_string(),
+            hostname: Some(hostname.to_owned()),
             virtual_ipv4: None,
             allocated_ipv4: None,
             config_override: None,
@@ -843,7 +873,7 @@ mod tests {
     }
 
     fn intent() -> CentralNetworkIntent {
-        let temporary = member(2, "device-b", Some("temporary"));
+        let temporary = member(2, DEVICE_B, "device-b", Some("temporary"));
         CentralNetworkIntent {
             id: Uuid::from_u128(100),
             user_id: 7,
@@ -855,7 +885,9 @@ mod tests {
             },
             virtual_cidr: Some("10.42.0.0/29".to_owned()),
             secure_mode: true,
-            members: vec![temporary.clone(), member(1, "device-a", None)],
+            enable_derp: false,
+            derp_map_url: String::new(),
+            members: vec![temporary.clone(), member(1, DEVICE_A, "device-a", None)],
             credentials: vec![
                 credential("temporary", Some(temporary.id)),
                 credential("invite", None),
@@ -893,7 +925,7 @@ mod tests {
         let first = compile(&original).unwrap();
         let second = compile(&reordered).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.members[0].device_id, "device-a");
+        assert_eq!(first.members[0].device_id, DEVICE_A.to_string());
         assert_eq!(
             first.members[0].network_config.virtual_ipv4.as_deref(),
             Some("10.42.0.1")
@@ -912,6 +944,34 @@ mod tests {
         assert!(temporary.allow_relay);
         assert_eq!(temporary.allowed_proxy_cidrs, vec!["10.90.0.0/24"]);
         assert_eq!(temporary.reusable, Some(false));
+    }
+
+    #[test]
+    fn derp_uses_network_settings_and_rejects_credential_members() {
+        let mut network = intent();
+        network.network_secret = "MeshSecret123456".to_owned();
+        network.mode = NetworkMode::Manual { peer_urls: vec![] };
+        assert_eq!(compile(&network), Err(CompileError::EmptyPeerUrls));
+        network.enable_derp = true;
+        network.derp_map_url = "https://example.org/map".to_owned();
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidMemberConfig { member_id, reason })
+                if member_id == network.members[0].id && reason.contains("credential")
+        ));
+
+        assert!(network.remove_device(DEVICE_B));
+        network.members[0].config_override = Some(NetworkConfig {
+            enable_derp: Some(false),
+            derp_map_url: Some("https://override.example.org".to_owned()),
+            ..Default::default()
+        });
+        let compiled = compile(&network).unwrap();
+        let config = &compiled.members[0].network_config;
+        assert_eq!(config.enable_derp, Some(true));
+        assert_eq!(config.derp_map_url.as_ref(), Some(&network.derp_map_url));
+        assert!(config.peer_urls.is_empty());
+        assert_eq!(compiled, compile(&network).unwrap());
     }
 
     #[test]
@@ -1048,7 +1108,7 @@ mod tests {
         let temporary = compiled
             .members
             .iter()
-            .find(|member| member.device_id == "device-b")
+            .find(|member| member.device_id == DEVICE_B.to_string())
             .unwrap();
 
         assert_eq!(temporary.network_config.network_secret, None);
@@ -1269,7 +1329,7 @@ mod tests {
         let permanent = compiled
             .members
             .iter()
-            .find(|member| member.device_id == "device-a")
+            .find(|member| member.device_id == DEVICE_A.to_string())
             .unwrap();
         assert_eq!(permanent.network_config.enable_exit_node, Some(true));
         assert_eq!(permanent.network_config.mtu, Some(1300));

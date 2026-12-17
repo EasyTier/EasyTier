@@ -7,6 +7,7 @@ import {
   addRow,
   DEFAULT_NETWORK_CONFIG,
   defaultFlagValue,
+  derpConfigError,
   formFlags,
   NetworkConfig,
   normalizeNetworkConfig,
@@ -16,6 +17,7 @@ import {
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AclManager from './acl/AclManager.vue'
+import DerpSettings from './DerpSettings.vue'
 import UrlListInput from './UrlListInput.vue'
 import { createVpnPortalConfig } from '../modules/vpnPortal'
 import type { VpnPortalClientConfig } from '../types/network'
@@ -76,6 +78,14 @@ const credentialInvalid = computed(
   () => identityMode.value === 'credential' && !(curNetwork.value.credential_secret ?? '').trim(),
 )
 
+const derpError = computed(() => derpConfigError(curNetwork.value))
+
+watch(() => curNetwork.value.enable_derp, (enabled) => {
+  if (enabled) {
+    curNetwork.value.secure_mode = { ...curNetwork.value.secure_mode, enabled: true }
+  }
+})
+
 const secureModeEnabled = computed({
   get: () => curNetwork.value.secure_mode?.enabled === true,
   set: (value: boolean) => {
@@ -126,9 +136,7 @@ interface BoolFlag {
 }
 
 const bool_flags: BoolFlag[] = [
-  // Every boolean flag the schema declares, plus the one network option the
-  // form offers as a checkbox.
-  ...formFlags(),
+  ...formFlags().filter(flag => flag.field !== 'enable_derp'),
   { field: 'ipv6_public_addr_auto', help: 'ipv6_public_addr_auto_help' },
 ]
 
@@ -318,7 +326,7 @@ function removeVpnPortalClient(index: number) {
                   <label for="network_name">{{ t('network_name') }}</label>
                   <InputText id="network_name" v-model="curNetwork.network_name" aria-describedby="network_name-help" />
                   <div v-if="!hideSecureMode && identityMode === 'secret'" class="flex items-center gap-2">
-                    <InputSwitch inputId="secure_mode" v-model="secureModeEnabled" />
+                    <InputSwitch inputId="secure_mode" v-model="secureModeEnabled" :disabled="curNetwork.enable_derp" />
                     <label for="secure_mode" class="cursor-pointer">{{ t('secure_mode') }}</label>
                     <span class="pi pi-question-circle text-sm" v-tooltip.top="t('secure_mode_hint')"></span>
                   </div>
@@ -327,7 +335,7 @@ function removeVpnPortalClient(index: number) {
                   <label for="network_secret">{{ t('network_secret') }}</label>
                   <Password id="network_secret" v-model="curNetwork.network_secret"
                     aria-describedby="network_secret-help" toggleMask :feedback="false" fluid />
-                  <template v-if="!hideSecureMode">
+                  <template v-if="!hideSecureMode && !curNetwork.enable_derp">
                     <button type="button" class="self-start text-sm underline cursor-pointer bg-transparent border-none p-0"
                       @click="useCredentialMode">
                       {{ t('use_credential') }} <i class="pi pi-angle-right"></i>
@@ -349,6 +357,10 @@ function removeVpnPortalClient(index: number) {
                   </template>
                 </div>
               </div>
+
+              <DerpSettings v-if="!hideSecureMode" id="enable_derp" v-model:enabled="curNetwork.enable_derp"
+                v-model:map-url="curNetwork.derp_map_url" :error="derpError"
+                :disabled="identityMode === 'credential'" />
 
               <div class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
@@ -677,7 +689,7 @@ function removeVpnPortalClient(index: number) {
           </Panel>
 
           <div class="flex pt-6 justify-center">
-            <Button :label="actionLabel || t('run_network')" icon="pi pi-arrow-right" icon-pos="right" :disabled="configInvalid || credentialInvalid"
+            <Button :label="actionLabel || t('run_network')" icon="pi pi-arrow-right" icon-pos="right" :disabled="configInvalid || credentialInvalid || !!derpError"
               @click="$emit('runNetwork', curNetwork)" />
           </div>
         </div>

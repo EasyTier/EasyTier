@@ -67,6 +67,8 @@ export interface CentralNetworkSettings {
     peer_urls: string[];
     virtual_cidr?: string | null;
     secure_mode?: boolean;
+    enable_derp: boolean;
+    derp_map_url: string;
 }
 
 export interface CentralNetworkSummary {
@@ -76,11 +78,13 @@ export interface CentralNetworkSummary {
     networking_method: string;
     virtual_cidr?: string | null;
     secure_mode?: boolean;
+    enable_derp: boolean;
     member_count: number;
     online_member_count: number;
 }
 
 export interface CentralNetworkDetail extends CentralNetworkSummary {
+    derp_map_url: string;
     network_secret: string;
     virtual_cidr?: string | null;
     public_server_url?: string | null;

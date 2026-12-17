@@ -31,6 +31,7 @@ const curNetworkInfo = ref<NetworkTypes.NetworkInstance | null>(null);
 const showConfigEditDialog = ref(false);
 const isEditingNetwork = ref(false); // Flag to indicate if we're in network editing mode
 const currentNetworkConfig = ref<NetworkTypes.NetworkConfig | undefined>(undefined);
+const configInvalid = computed(() => !currentNetworkConfig.value || !!NetworkTypes.derpConfigError(currentNetworkConfig.value));
 
 const listInstanceIdResponse = ref<Api.ListNetworkInstanceIdResponse | undefined>(undefined);
 
@@ -388,6 +389,10 @@ const exportTomlFile = (context: string, name: string) => {
 }
 
 const generateConfig = async (config: NetworkTypes.NetworkConfig): Promise<string> => {
+    const derpError = NetworkTypes.derpConfigError(config);
+    if (derpError) {
+        throw new Error(t(derpError));
+    }
     let { toml_config: tomlConfig, error } = await props.api.generate_config(config);
     if (error) {
         throw error;
@@ -569,7 +574,7 @@ onUnmounted(() => {
                         :label="t('web.device_management.edit_as_file')" iconPos="left" severity="secondary" />
                     <Button @click="importConfig" icon="pi pi-upload" :label="t('web.device_management.import_config')"
                         iconPos="left" severity="help" />
-                    <Button v-if="networkIsDisabled" @click="saveNetworkConfig" :disabled="!currentNetworkConfig"
+                    <Button v-if="networkIsDisabled" @click="saveNetworkConfig" :disabled="configInvalid"
                         icon="pi pi-save" :label="t('web.device_management.save_config')" iconPos="left"
                         severity="success" />
                 </div>

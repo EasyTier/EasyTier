@@ -78,8 +78,11 @@ pub struct NetworkSettings {
     #[serde(default)]
     pub peer_urls: Vec<String>,
     pub virtual_cidr: Option<String>,
+    pub secure_mode: Option<bool>,
     #[serde(default)]
-    pub secure_mode: bool,
+    pub enable_derp: bool,
+    #[serde(default)]
+    pub derp_map_url: String,
 }
 
 impl NetworkSettings {
@@ -139,6 +142,7 @@ pub struct NetworkSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    pub enable_derp: bool,
     pub member_count: usize,
     pub online_member_count: usize,
 }
@@ -160,6 +164,8 @@ pub struct NetworkDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    pub enable_derp: bool,
+    pub derp_map_url: String,
     pub public_server_url: Option<String>,
     pub peer_urls: Vec<String>,
     pub member_count: usize,
@@ -327,6 +333,7 @@ impl CentralNetworkService {
                 networking_method: row.networking_method,
                 virtual_cidr: row.virtual_cidr,
                 secure_mode: row.secure_mode,
+                enable_derp: row.enable_derp,
                 member_count,
                 online_member_count,
             });
@@ -393,7 +400,7 @@ impl CentralNetworkService {
         let network_name = settings
             .network_name
             .clone()
-            .filter(|name| !name.trim().is_empty())
+            .filter(|name| settings.enable_derp || !name.trim().is_empty())
             .unwrap_or_else(|| generated_network_name(&settings.display_name));
         let mode = mode_from_settings(&settings, self.gateway_config())?;
         let intent = CentralNetworkIntent {
@@ -404,7 +411,9 @@ impl CentralNetworkService {
             network_secret: network_secret.unwrap_or_else(random_secret),
             mode,
             virtual_cidr: settings.virtual_cidr,
-            secure_mode: settings.secure_mode,
+            secure_mode: settings.secure_mode.unwrap_or(settings.enable_derp),
+            enable_derp: settings.enable_derp,
+            derp_map_url: settings.derp_map_url,
             members: Vec::new(),
             credentials: Vec::new(),
             acl_policy: None,
@@ -429,6 +438,8 @@ impl CentralNetworkService {
             networking_method,
             virtual_cidr: intent.virtual_cidr,
             secure_mode: intent.secure_mode,
+            enable_derp: intent.enable_derp,
+            derp_map_url: intent.derp_map_url,
             public_server_url,
             peer_urls,
             member_count: intent.members.len(),
@@ -456,7 +467,9 @@ impl CentralNetworkService {
             }
         }
         intent.virtual_cidr = request.settings.virtual_cidr;
-        intent.secure_mode = request.settings.secure_mode;
+        intent.enable_derp = request.settings.enable_derp;
+        intent.derp_map_url = request.settings.derp_map_url;
+        intent.secure_mode = request.settings.secure_mode.unwrap_or(intent.enable_derp);
         if let Some(secret) = request.network_secret {
             intent.network_secret = secret;
         }
@@ -1211,6 +1224,7 @@ fn mode_from_settings(
         "PublicServer" | "public_server" => settings
             .public_server_url
             .clone()
+            .or_else(|| settings.enable_derp.then(String::new))
             .map(|url| NetworkMode::PublicServer { url })
             .ok_or_else(|| CentralNetworkServiceError::Invalid("missing public server URL".into())),
         "Manual" | "manual" => Ok(NetworkMode::Manual {
@@ -1564,7 +1578,9 @@ mod tests {
             public_server_url: None,
             peer_urls: Vec::new(),
             virtual_cidr: Some("10.88.0.0/24".to_owned()),
-            secure_mode: true,
+            secure_mode: Some(true),
+            enable_derp: false,
+            derp_map_url: String::new(),
         }
     }
 
@@ -1574,6 +1590,51 @@ mod tests {
             peer_urls,
             ..standalone_settings()
         }
+    }
+
+    #[tokio::test]
+    async fn derp_is_validated_before_members_join_and_survives_updates() {
+        let (service, user_id, _) = service().await;
+        let mut settings = NetworkSettings {
+            enable_derp: true,
+            derp_map_url: "https://example.org/map".to_owned(),
+            secure_mode: None,
+            ..standalone_settings()
+        };
+        assert!(matches!(
+            service
+                .create_network(user_id, settings.clone(), Some("short".to_owned()))
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+        let created = service
+            .create_network(user_id, settings.clone(), None)
+            .await
+            .unwrap();
+        assert!(created.enable_derp && created.secure_mode);
+        assert_eq!(created.derp_map_url, settings.derp_map_url);
+        assert!(service.list_networks(user_id).await.unwrap()[0].enable_derp);
+
+        let network_id = Uuid::parse_str(&created.network_id).unwrap();
+        settings.secure_mode = Some(false);
+        let mut request = UpdateNetworkReq {
+            settings,
+            network_secret: None,
+        };
+        assert!(matches!(
+            service
+                .update_network(user_id, network_id, request.clone())
+                .await,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+        request.settings.enable_derp = false;
+        request.settings.derp_map_url.clear();
+        let updated = service
+            .update_network(user_id, network_id, request)
+            .await
+            .unwrap();
+        assert!(!updated.enable_derp && !updated.secure_mode);
+        assert!(updated.derp_map_url.is_empty());
     }
 
     #[tokio::test]
@@ -3083,7 +3144,7 @@ mod tests {
             register_device(&service, user_id, device_id).await;
         }
         let mut settings = standalone_settings();
-        settings.secure_mode = true;
+        settings.secure_mode = Some(true);
         let network = service
             .create_network(user_id, settings, None)
             .await

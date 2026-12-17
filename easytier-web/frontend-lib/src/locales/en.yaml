@@ -7,10 +7,18 @@ initial_nodes: Initial Nodes
 initial_nodes_help: |
   EasyTier does not distinguish between server and client roles.
   • Filling in Initial Nodes = plugging in the cable and joining an existing network.
-  • Leaving it empty = the node starts alone until others connect to it, or you connect it later yourself.
+  • With no initial nodes, DERP can discover peers. If DERP is off, the node waits for incoming connections.
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
 initial_node_placeholder: "Example: node.example.com"
+enable_derp: Use Tailscale DERP
+enable_derp_help: DERP enables secure mode and requires a network secret. Initial nodes are optional. EasyTier uses public tailcat relays by default and prefers a direct connection when available.
+derp_map_url: DERP Map URL
+derp_map_url_help: Enter an HTTPS URL or leave blank for the default map
+derp_map_url_error: Enter an HTTPS URL without credentials or a fragment, or leave this field blank to use the default DERP map.
+derp_name_error: Enter a network name to use DERP.
+derp_secret_error: The network secret must be at least 16 UTF-8 bytes and contain at least two types of characters from lowercase letters, uppercase letters, digits and other characters.
+derp_credential_error: DERP does not support temporary credentials. Join with the network secret.
 virtual_ipv4: Virtual IPv4
 virtual_ipv4_dhcp: DHCP
 network_name: Network Name
@@ -303,6 +311,9 @@ mapped_listeners_help: |
   e.g.: tcp://123.123.123.123:11223, can specify multiple.
 
 status:
+  overlay: Overlay
+  overlay_peers: Overlay peers
+  overlay_owner: Owner Peer ID
   version: Version
   local: Local
   server: Server
@@ -523,6 +534,7 @@ web:
     use_gateway: "Back: use the console gateway"
 
   network_detail:
+    derp_temporary_members: Remove temporary members before enabling DERP.
     tab_members: Members
     mesh_name: Mesh name (auto-generated, used when joining devices)
     tab_settings: Settings

@@ -25,6 +25,9 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    pub enable_derp: bool,
+    #[sea_orm(column_type = "Text")]
+    pub derp_map_url: String,
     #[sea_orm(column_type = "Text", nullable)]
     pub acl_policy: Option<String>,
     pub create_time: DateTimeWithTimeZone,

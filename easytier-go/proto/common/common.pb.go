@@ -2280,7 +2280,7 @@ var File_common_proto protoreflect.FileDescriptor
 
 const file_common_proto_rawDesc = "" +
 	"\n" +
-	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\x88\x16\n" +
+	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\x8a\x16\n" +
 	"\x05Flags\x124\n" +
 	"\x10default_protocol\x18\x01 \x01(\tB\t\x8a\xb5\x18\x05\n" +
 	"\x03tcpR\x0fdefaultProtocol\x12#\n" +
@@ -2391,9 +2391,9 @@ const file_common_proto_rawDesc = "" +
 	"\x05falseR\x10enableUdpFecQuic\x12,\n" +
 	"\venable_derp\x180 \x01(\bB\v\x8a\xb5\x18\a\n" +
 	"\x05falseR\n" +
-	"enableDerp\x12(\n" +
-	"\fderp_map_url\x181 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
-	"\x00R\n" +
+	"enableDerp\x12*\n" +
+	"\fderp_map_url\x181 \x01(\tB\b\x8a\xb5\x18\x04\n" +
+	"\x00\x18\x01R\n" +
 	"derpMapUrlB\x0e\n" +
 	"\f_socket_mark\"\x95\x01\n" +
 	"\rRpcDescriptor\x12\x1f\n" +

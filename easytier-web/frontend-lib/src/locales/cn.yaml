@@ -7,10 +7,18 @@ initial_nodes: 初始节点
 initial_nodes_help: |
   EasyTier 不分服务端/客户端。
   • 填“初始节点” = 插上网线，直接加入已有网络。
-  • 留空 = 节点独立启动，等别人来连，或你后续手动连。
+  • 留空时可通过 DERP 发现节点。未启用 DERP 时，节点会等待其他节点连接。
   • 无论直接还是间接连通（通过其他节点搭桥），都能组网互通。
   初始节点可以用自己的，也可以用别人分享的。
 initial_node_placeholder: 例如：node.example.com
+enable_derp: 使用 Tailscale DERP
+enable_derp_help: 自动开启安全模式。初始节点可留空，也可以手动添加。默认使用 tailcat 公共中继，直连成功后优先走直连。仅支持网络密码。
+derp_map_url: DERP Map 地址
+derp_map_url_help: 填写 HTTPS 地址，留空使用默认地址
+derp_map_url_error: 请输入不含用户名、密码或片段标识符的 HTTPS 地址，或留空使用默认 DERP Map。
+derp_name_error: 使用 DERP 时，网络名称不能为空。
+derp_secret_error: 网络密码至少需要 16 个 UTF-8 字节，且须包含小写字母、大写字母、数字、其他字符中的至少两类。
+derp_credential_error: 使用 DERP 时不能用临时凭证加入网络，请改用网络密码。
 virtual_ipv4: 虚拟IPv4地址
 virtual_ipv4_dhcp: DHCP
 network_name: 网络名称
@@ -303,6 +311,9 @@ mapped_listeners_help: |
   例如：tcp://123.123.123.123:11223，可以指定多个。
 
 status:
+  overlay: 逻辑中继
+  overlay_peers: 逻辑中继节点
+  overlay_owner: 所属设备 Peer ID
   version: 内核版本
   local: 本机
   server: 服务器
@@ -523,6 +534,7 @@ web:
     use_gateway: 返回：使用控制台接入点
 
   network_detail:
+    derp_temporary_members: 请先移除临时成员，再开启 DERP。
     tab_members: 成员设备
     mesh_name: 网络标识（自动生成，设备加入时使用）
     tab_settings: 网络设置

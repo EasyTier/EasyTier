@@ -72,6 +72,8 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
     config.proxy_cidrs.clear();
     config.disable_relay_data = None;
     config.prefer_peer_relay = None;
+    config.enable_derp = None;
+    config.derp_map_url = None;
     // VPN portal clients are diffed separately; the listener identity
     // (address and private key) decides between patch and recreate.
     config.vpn_portal_config = None;
@@ -401,11 +403,15 @@ fn web_source_runtime_patch(
     let mut flags = FlagsPatch {
         disable_relay_data: Some(desired_flags.disable_relay_data),
         prefer_peer_relay: Some(desired_flags.prefer_peer_relay),
+        enable_derp: Some(desired_flags.enable_derp),
+        derp_map_url: Some(desired_flags.derp_map_url),
         ..Default::default()
     };
     flags.retain(&current_flags);
     patch.disable_relay_data = flags.disable_relay_data;
     patch.prefer_peer_relay = flags.prefer_peer_relay;
+    patch.enable_derp = flags.enable_derp;
+    patch.derp_map_url = flags.derp_map_url;
 
     match (
         normalized_vpn_portal(current)?,
@@ -1728,6 +1734,36 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn secure_instances_patch_derp_without_replacing_the_owner() {
+        let mut plain = config_with_port_forwards(Vec::new());
+        plain.network_secret = Some("web shared secret 12345678".into());
+        let mut current = plain.clone();
+        current.secure_mode = Some(easytier::proto::common::SecureModeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut desired = current.clone();
+        desired.enable_derp = Some(true);
+        desired.derp_map_url = Some("https://example.org/map".into());
+        assert!(
+            web_source_runtime_patch(&plain, &desired, true, true)
+                .unwrap()
+                .is_none()
+        );
+        let patch = web_source_runtime_patch(&current, &desired, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch.enable_derp, Some(true));
+        assert_eq!(patch.derp_map_url, desired.derp_map_url);
+        let clear = web_source_runtime_patch(&desired, &current, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clear.enable_derp, Some(false));
+        assert_eq!(clear.derp_map_url.as_deref(), Some(""));
+        ensure_runtime_config_converged(&desired, &desired, false, true).unwrap();
     }
 
     #[test]
