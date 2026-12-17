@@ -22,7 +22,9 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use easytier_core::config::{
+    DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config, validate_derp_config,
+};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -926,6 +928,24 @@ impl NetworkOptions {
             cfg.set_credential_file(Some(credential_file.clone()));
         }
 
+        let mut flags = self.flags.clone();
+        #[allow(deprecated)]
+        if flags.tld_dns_zone.is_none() {
+            flags.tld_dns_zone = self.tld_dns_zone.clone();
+        }
+        cfg.patch_flags(flags);
+        let enable_derp = cfg.get_flags().enable_derp;
+        if enable_derp {
+            anyhow::ensure!(
+                self.credential.is_none(),
+                "DERP does not support --credential"
+            );
+            anyhow::ensure!(
+                self.secure_mode != Some(false),
+                "DERP cannot be used with --secure-mode=false"
+            );
+        }
+
         if let Some(ref credential_secret) = self.credential {
             // --credential implies --secure-mode and sets the credential private key
             let c = SecureModeConfig {
@@ -934,8 +954,10 @@ impl NetworkOptions {
                 local_public_key: None,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
+        } else if self.secure_mode == Some(true)
+            || (enable_derp
+                && (self.local_private_key.is_some() || self.local_public_key.is_some())
+                && cfg.get_secure_mode().is_none_or(|mode| mode.enabled))
         {
             // CLI key options replace the file's [secure_mode] keypair as a unit;
             // without them the keys already loaded from the config file win.
@@ -949,19 +971,14 @@ impl NetworkOptions {
                         .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
                 };
             let c = SecureModeConfig {
-                enabled: secure_mode,
+                enabled: true,
                 local_private_key,
                 local_public_key,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
 
-        let mut flags = self.flags.clone();
-        #[allow(deprecated)]
-        if flags.tld_dns_zone.is_none() {
-            flags.tld_dns_zone = self.tld_dns_zone.clone();
-        }
-        cfg.patch_flags(flags);
+        validate_derp_config(cfg)?;
         #[cfg(not(feature = "tun"))]
         cfg.patch_flags(FlagsPatch {
             no_tun: Some(true),
@@ -2179,6 +2196,34 @@ socket_mark = 42
         assert_eq!(flags.socket_mark, Some(0));
         #[cfg(not(feature = "tun"))]
         assert!(flags.no_tun);
+    }
+
+    #[test]
+    fn derp_cli_enables_secure_mode_and_rejects_conflicting_options() {
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier",
+                "--enable-derp",
+                "--derp-map-url=https://example.org/map",
+                "--network-name=mesh",
+                "--network-secret=MeshSecret123456",
+            ])
+            .unwrap();
+        let mut options = Cli::from_arg_matches(&matches).unwrap().network_options;
+        options.flags = flags_from(&matches).unwrap();
+        let config = TomlConfigLoader::default();
+        options.merge_into(&config).unwrap();
+        let flags = config.get_flags();
+        assert!(flags.enable_derp);
+        assert_eq!(flags.derp_map_url, "https://example.org/map");
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+
+        options.secure_mode = Some(false);
+        assert!(options.merge_into(&TomlConfigLoader::default()).is_err());
+        options.secure_mode = None;
+        options.credential = keys.local_private_key;
+        assert!(options.merge_into(&TomlConfigLoader::default()).is_err());
     }
 
     #[test]
