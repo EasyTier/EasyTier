@@ -7,7 +7,8 @@ initial_nodes: Initial Nodes
 initial_nodes_help: |
   EasyTier does not distinguish between server and client roles.
   • Filling in Initial Nodes = plugging in the cable and joining an existing network.
-  • Leaving it empty = the node starts alone until others connect to it, or you connect it later yourself.
+  • Leaving it empty = the node starts alone and waits for other nodes to connect.
+  • Adding a derp:// initial node = discovering peers and relaying connections through DERP.
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
 initial_node_placeholder: "Example: node.example.com"
@@ -303,6 +304,9 @@ mapped_listeners_help: |
   e.g.: tcp://123.123.123.123:11223, can specify multiple.
 
 status:
+  overlay: Overlay
+  overlay_peers: Overlay peers
+  overlay_owner: Owner Peer ID
   version: Version
   local: Local
   server: Server
@@ -532,6 +536,7 @@ web:
     add_temporary_member: Add as temporary node
     add_temporary_hint: Temporary nodes join with a dedicated credential and never receive the network secret; they disconnect when it expires or is revoked
     add_temporary_needs_secure: Enable secure mode in the network settings before adding temporary nodes
+    add_temporary_derp_unsupported: Networks with a DERP initial node do not support temporary credentials, so temporary nodes cannot be added
     expires_at: expires
     locate_credential: Show credential
     no_candidate_devices: No devices available to add
@@ -563,6 +568,7 @@ web:
     proxy_cidr_invalid: Unrecognized address; enter an IPv4 address or CIDR like 192.168.1.0/24
     tab_credentials: Credentials
     credentials_hint: Credentials grant temporary devices short-lived access to this network; they expire automatically
+    credentials_derp_unsupported: Networks with a DERP initial node do not support credentials; revoke existing credentials before using DERP
     generate_credential: Generate Credential
     credential_id: Credential ID
     credential_secret: Credential Secret

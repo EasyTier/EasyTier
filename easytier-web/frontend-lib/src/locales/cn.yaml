@@ -7,7 +7,8 @@ initial_nodes: 初始节点
 initial_nodes_help: |
   EasyTier 不分服务端/客户端。
   • 填“初始节点” = 插上网线，直接加入已有网络。
-  • 留空 = 节点独立启动，等别人来连，或你后续手动连。
+  • 留空 = 节点独立启动，等待其他节点连接。
+  • 填写 derp:// 初始节点 = 通过 DERP 发现节点并中继连接。
   • 无论直接还是间接连通（通过其他节点搭桥），都能组网互通。
   初始节点可以用自己的，也可以用别人分享的。
 initial_node_placeholder: 例如：node.example.com
@@ -303,6 +304,9 @@ mapped_listeners_help: |
   例如：tcp://123.123.123.123:11223，可以指定多个。
 
 status:
+  overlay: 逻辑中继
+  overlay_peers: 逻辑中继节点
+  overlay_owner: 所属设备 Peer ID
   version: 内核版本
   local: 本机
   server: 服务器
@@ -532,6 +536,7 @@ web:
     add_temporary_member: 添加为临时节点
     add_temporary_hint: 临时节点使用专属凭证接入，不会收到网络密钥；凭证到期或被吊销后自动断开
     add_temporary_needs_secure: 需要先在网络设置中开启安全模式才能添加临时节点
+    add_temporary_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭据，无法添加临时节点
     expires_at: 到期
     locate_credential: 查看凭证
     no_candidate_devices: 暂无可添加的设备
@@ -563,6 +568,7 @@ web:
     proxy_cidr_invalid: 无法识别的地址，请输入 IPv4 地址或 CIDR（如 192.168.1.0/24）
     tab_credentials: 临时凭证
     credentials_hint: 凭证用于临时设备短期接入本网络，到期自动失效
+    credentials_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭证，请先吊销已有凭证再使用 DERP
     generate_credential: 生成凭证
     credential_id: 凭证 ID
     credential_secret: 凭证密钥

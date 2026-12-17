@@ -85,7 +85,7 @@ const secureModeEnabled = computed({
 
 const { t } = useI18n()
 
-const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv'])
+const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv', 'derp'])
 const listenerProtos: { [proto: string]: number } = Object.fromEntries(
   Object.entries(protos).filter(([proto]) => !listenerExcludedProtos.has(proto))
 )
