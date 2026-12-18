@@ -42,7 +42,7 @@ export { AclAction, AclChainType, AclProtocol, CompressionAlgoPb, DnsRecordType,
 export { VpnPortalClientState }
 export type { Acl, AclChain, AclRule, AclV1, GroupIdentity, GroupInfo, NetworkPeerConfig, PeerFeatureFlag, PortForwardConfig, SecureModeConfig, VpnPortalClientConfig, VpnPortalClientInfo, VpnPortalConfig, VpnPortalInfo }
 
-export const PEER_PROTOCOLS: { [proto: string]: number } = {
+export const LISTENER_PROTOCOLS: { [proto: string]: number } = {
   tcp: 11010,
   udp: 11010,
   wg: 11011,
@@ -50,6 +50,10 @@ export const PEER_PROTOCOLS: { [proto: string]: number } = {
   wss: 11012,
   quic: 11012,
   faketcp: 11013,
+}
+
+export const PEER_PROTOCOLS: { [proto: string]: number } = {
+  ...LISTENER_PROTOCOLS,
   http: 80,
   https: 443,
   txt: 0,
@@ -155,6 +159,12 @@ export function defaultFlagValue(field: keyof NetworkConfig): boolean {
   const flag = annotatedFlags.find((flag) => flag.field === field)
 
   return flag ? declaredValue(flag) : false
+}
+
+export function defaultStringFlagValue(field: keyof NetworkConfig): string {
+  const flag = annotatedFlags.find((flag) => flag.field === field)
+
+  return flag?.meta.default ?? ''
 }
 
 /** The flags the management API carries, so a form's value reaches the backend. */
@@ -420,6 +430,7 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   })
 
   applyNetworkingMethod(backend)
+  backend.default_protocol = config.default_protocol?.trim() || undefined
   backend.mtu = normalizeNumberForInput(config.mtu) ?? undefined
   backend.instance_recv_bps_limit = toBackendUint64(config.instance_recv_bps_limit)
   if (config.acl === undefined || isAclEmpty(config.acl)) {

@@ -69,6 +69,8 @@ dev_name: TUN interface name
 advanced_settings: Advanced Settings
 basic_settings: Basic Settings
 listener_urls: Listener URLs
+default_protocol: Default Protocol
+default_protocol_help: Default protocol to use when connecting to peers.
 rpc_port: RPC Port
 port: Port
 path: Path

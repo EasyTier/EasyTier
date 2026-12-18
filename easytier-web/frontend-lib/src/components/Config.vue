@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { v4 as uuidv4 } from 'uuid'
-import { AutoComplete, Button, Checkbox, Dialog, Divider, InputNumber, InputSwitch, InputText, MultiSelect, Panel, Password, SelectButton, ToggleButton } from 'primevue'
+import { AutoComplete, Button, Checkbox, Dialog, Divider, InputNumber, InputSwitch, InputText, MultiSelect, Panel, Password, Select, SelectButton, ToggleButton } from 'primevue'
 import InputGroup from 'primevue/inputgroup'
 import InputGroupAddon from 'primevue/inputgroupaddon'
 import {
   addRow,
   DEFAULT_NETWORK_CONFIG,
   defaultFlagValue,
+  defaultStringFlagValue,
   formFlags,
+  LISTENER_PROTOCOLS,
   NetworkConfig,
   normalizeNetworkConfig,
   PEER_PROTOCOLS as protos,
@@ -85,10 +87,15 @@ const secureModeEnabled = computed({
 
 const { t } = useI18n()
 
-const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv'])
-const listenerProtos: { [proto: string]: number } = Object.fromEntries(
-  Object.entries(protos).filter(([proto]) => !listenerExcludedProtos.has(proto))
+const defaultProtocolValue = computed(
+  () => curNetwork.value.default_protocol?.trim() || defaultStringFlagValue('default_protocol'),
 )
+
+const defaultProtocolOptions = computed(() => {
+  const options = Object.keys(LISTENER_PROTOCOLS)
+  const current = curNetwork.value.default_protocol?.trim()
+  return current && !options.includes(current) ? [current, ...options] : options
+})
 
 const inetSuggestions = ref([''])
 
@@ -452,8 +459,20 @@ function removeVpnPortalClient(index: number) {
               <div class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 grow p-fluid">
                   <label for="listener_urls">{{ t('listener_urls') }}</label>
-                  <UrlListInput v-model="curNetwork.listener_urls" :protos="listenerProtos"
+                  <UrlListInput v-model="curNetwork.listener_urls" :protos="LISTENER_PROTOCOLS"
                     :add-label="t('add_listener_url')" placeholder="0.0.0.0" />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="default_protocol">{{ t('default_protocol') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('default_protocol_help')"></span>
+                  </div>
+                  <Select input-id="default_protocol" :model-value="defaultProtocolValue"
+                    :options="defaultProtocolOptions"
+                    @update:model-value="curNetwork.default_protocol = $event?.trim() || undefined" fluid />
                 </div>
               </div>
 
