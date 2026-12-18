@@ -26,12 +26,11 @@ use crate::{
     tunnel::{
         Tunnel, ZCPacketStream,
         mpsc::{MpscTunnel, MpscTunnelSender},
-        ring::create_ring_tunnel_pair,
     },
 };
 
 use super::{
-    Transport,
+    Transport, create_rpc_tunnel_pair,
     dispatch::dispatch_request,
     packet::{
         PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
@@ -69,7 +68,7 @@ impl Server {
     }
 
     pub fn new_with_registry(registry: Arc<ServiceRegistry>) -> Self {
-        let (ring_a, ring_b) = create_ring_tunnel_pair();
+        let (ring_a, ring_b) = create_rpc_tunnel_pair();
 
         Self {
             registry,
