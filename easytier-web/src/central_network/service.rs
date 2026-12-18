@@ -704,11 +704,12 @@ impl CentralNetworkService {
         user_id: UserIdInDb,
         network_id: Uuid,
         device_id: Uuid,
-        config: NetworkConfig,
+        mut config: NetworkConfig,
     ) -> Result<MemberInfo, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
         let mut intent = self.load(user_id, network_id).await?;
         let position = member_position(&intent, device_id)?;
+        super::compiler::strip_central_owned_fields(&mut config);
         intent.members[position].config_override = Some(config);
         sync_member_credential_proxy_cidrs(&mut intent, position)?;
         self.persist(intent).await?;
@@ -3142,5 +3143,148 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn set_member_config_strips_central_fields_and_applies_peer_overrides() {
+        use easytier::proto::{
+            acl::Acl,
+            api::manage::{ManagedCredentialConfig, NetworkingMethod},
+            common::SecureModeConfig,
+        };
+        use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
+
+        let (service, user_id, _) = service().await;
+        let device_id = Uuid::new_v4();
+        register_device(&service, user_id, device_id).await;
+        let mut settings = standalone_settings();
+        settings.networking_method = "PublicServer".to_owned();
+        settings.public_server_url = Some("tcp://pub.example:11010".to_owned());
+        let network = service
+            .create_network(user_id, settings, None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user_id,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![device_id.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let expected = NetworkConfig {
+            mtu: Some(1340),
+            peer_urls: vec!["faketcp://ov.example:11012".to_owned()],
+            ..Default::default()
+        };
+        service
+            .set_member_config(
+                user_id,
+                network_id,
+                device_id,
+                NetworkConfig {
+                    instance_id: Some(Uuid::new_v4().to_string()),
+                    dhcp: Some(true),
+                    dhcp_ipv4_cidr: Some("192.168.50.0/24".to_owned()),
+                    dhcpv6: Some(true),
+                    dhcp_ipv6_cidr: Some("fd00::/64".to_owned()),
+                    virtual_ipv4: Some("10.99.0.1".to_owned()),
+                    network_length: Some(16),
+                    hostname: Some("spoofed".to_owned()),
+                    network_name: Some("spoofed".to_owned()),
+                    network_secret: Some("spoofed".to_owned()),
+                    secure_mode: Some(SecureModeConfig::default()),
+                    managed_credentials: vec![ManagedCredentialConfig::default()],
+                    acl: Some(Acl::default()),
+                    credential_file: Some("/tmp/spoofed.cred".to_owned()),
+                    ..expected.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .get_member_config(user_id, network_id, device_id)
+                .await
+                .unwrap(),
+            expected
+        );
+
+        let published = service
+            .db
+            .get_network_config((user_id, device_id), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert_eq!(
+            published.networking_method,
+            Some(NetworkingMethod::Manual as i32)
+        );
+        assert_eq!(published.public_server_url, None);
+        assert_eq!(published.peer_urls, expected.peer_urls);
+        assert_eq!(published.mtu, Some(1340));
+
+        let invalid = service
+            .set_member_config(
+                user_id,
+                network_id,
+                device_id,
+                NetworkConfig {
+                    peer_urls: vec!["bogus://bad.example:11010".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            invalid,
+            Err(CentralNetworkServiceError::Invalid(_))
+        ));
+        assert_eq!(
+            service
+                .get_member_config(user_id, network_id, device_id)
+                .await
+                .unwrap()
+                .peer_urls,
+            expected.peer_urls
+        );
+
+        service
+            .set_member_config(
+                user_id,
+                network_id,
+                device_id,
+                NetworkConfig {
+                    mtu: Some(1340),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reverted = service
+            .db
+            .get_network_config((user_id, device_id), &network_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert_eq!(
+            reverted.networking_method,
+            Some(NetworkingMethod::PublicServer as i32)
+        );
+        assert_eq!(
+            reverted.public_server_url.as_deref(),
+            Some("tcp://pub.example:11010")
+        );
+        assert!(reverted.peer_urls.is_empty());
+        assert_eq!(reverted.mtu, Some(1340));
     }
 }

@@ -7,7 +7,7 @@ use easytier::{
     common::config::{NetworkConfig, NetworkConfigExt, NetworkingMethod},
     proto::{
         acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule},
-        api::manage::ManagedCredentialConfig,
+        api::manage::{ManagedCredentialConfig, NetworkPeerConfig},
         common::SecureModeConfig,
     },
 };
@@ -148,7 +148,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 ..Default::default()
             };
             let network_config =
-                apply_member_override(base_config, member.config_override.as_ref());
+                apply_member_override(base_config, member.config_override.as_ref())?;
             validate_member_config(&network_config).map_err(|error| {
                 CompileError::InvalidMemberConfig {
                     member_id: member.id,
@@ -183,33 +183,102 @@ fn validate_member_config(config: &NetworkConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn apply_central_owned_fields(target: &mut NetworkConfig, source: NetworkConfig) {
+    target.instance_id = source.instance_id;
+    target.dhcp = source.dhcp;
+    target.dhcp_ipv4_cidr = source.dhcp_ipv4_cidr;
+    target.dhcpv6 = source.dhcpv6;
+    target.dhcp_ipv6_cidr = source.dhcp_ipv6_cidr;
+    target.virtual_ipv4 = source.virtual_ipv4;
+    target.network_length = source.network_length;
+    target.hostname = source.hostname;
+    target.network_name = source.network_name;
+    target.network_secret = source.network_secret;
+    target.secure_mode = source.secure_mode;
+    target.managed_credentials = source.managed_credentials;
+    target.acl = source.acl;
+    target.credential_file = None;
+}
+
+pub(crate) fn strip_central_owned_fields(config: &mut NetworkConfig) {
+    apply_central_owned_fields(config, NetworkConfig::default());
+}
+
+fn resolve_member_peers(
+    config_override: &NetworkConfig,
+) -> Result<Option<(Vec<String>, Vec<NetworkPeerConfig>)>, CompileError> {
+    let mut entries: Vec<(&str, Option<String>)> = if config_override
+        .peers
+        .iter()
+        .any(|peer| !peer.uri.trim().is_empty())
+    {
+        config_override
+            .peers
+            .iter()
+            .map(|peer| (peer.uri.trim(), peer.peer_public_key.clone()))
+            .collect()
+    } else {
+        config_override
+            .peer_urls
+            .iter()
+            .map(|url| (url.trim(), None))
+            .collect()
+    };
+    entries.retain(|(uri, _)| !uri.is_empty());
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    for (uri, _) in &entries {
+        validate_url(uri)?;
+    }
+    entries.sort();
+    entries.dedup();
+    let mut peer_urls: Vec<String> = entries.iter().map(|(uri, _)| (*uri).to_owned()).collect();
+    peer_urls.dedup();
+    let has_public_key = entries.iter().any(|(_, key)| key.is_some());
+    let peers = if has_public_key {
+        entries
+            .into_iter()
+            .map(|(uri, peer_public_key)| NetworkPeerConfig {
+                uri: uri.to_owned(),
+                peer_public_key,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Some((peer_urls, peers)))
+}
+
 fn apply_member_override(
-    base: NetworkConfig,
+    mut base: NetworkConfig,
     config_override: Option<&NetworkConfig>,
-) -> NetworkConfig {
+) -> Result<NetworkConfig, CompileError> {
     let Some(config_override) = config_override else {
-        return base;
+        return Ok(base);
+    };
+    let resolved_peers = resolve_member_peers(config_override)?;
+    let (networking_method, public_server_url, peer_urls, peers) = match resolved_peers {
+        Some((peer_urls, peers)) => (
+            Some(NetworkingMethod::Manual as i32),
+            None,
+            peer_urls,
+            peers,
+        ),
+        None => (
+            base.networking_method.take(),
+            base.public_server_url.take(),
+            std::mem::take(&mut base.peer_urls),
+            std::mem::take(&mut base.peers),
+        ),
     };
     let mut merged = config_override.clone();
-    merged.instance_id = base.instance_id;
-    merged.dhcp = base.dhcp;
-    merged.dhcp_ipv4_cidr = base.dhcp_ipv4_cidr;
-    merged.dhcpv6 = base.dhcpv6;
-    merged.dhcp_ipv6_cidr = base.dhcp_ipv6_cidr;
-    merged.virtual_ipv4 = base.virtual_ipv4;
-    merged.network_length = base.network_length;
-    merged.hostname = base.hostname;
-    merged.network_name = base.network_name;
-    merged.network_secret = base.network_secret;
-    merged.networking_method = base.networking_method;
-    merged.public_server_url = base.public_server_url;
-    merged.peer_urls = base.peer_urls;
-    merged.peers = base.peers;
-    merged.secure_mode = base.secure_mode;
-    merged.managed_credentials = base.managed_credentials;
-    merged.acl = base.acl;
-    merged.credential_file = None;
-    merged
+    apply_central_owned_fields(&mut merged, base);
+    merged.networking_method = networking_method;
+    merged.public_server_url = public_server_url;
+    merged.peer_urls = peer_urls;
+    merged.peers = peers;
+    Ok(merged)
 }
 
 fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
@@ -1294,5 +1363,146 @@ mod tests {
         assert_eq!(permanent.network_config.dhcpv6, None);
         assert_eq!(permanent.network_config.dhcp_ipv6_cidr, None);
         assert!(permanent.network_config.acl.is_some());
+    }
+
+    #[test]
+    fn member_peer_override_inherits_replaces_normalizes_and_validates() {
+        let peer = |uri: &str, key: Option<&str>| NetworkPeerConfig {
+            uri: uri.to_owned(),
+            peer_public_key: key.map(str::to_owned),
+        };
+        let compile_with = |mode: &NetworkMode, config_override: Option<NetworkConfig>| {
+            let mut candidate = intent();
+            candidate.mode = mode.clone();
+            candidate.members[1].config_override = config_override;
+            compile(&candidate)
+        };
+        let modes = [
+            NetworkMode::Manual {
+                peer_urls: vec!["tcp://gw.example:11010".to_owned()],
+            },
+            NetworkMode::PublicServer {
+                url: "tcp://pub.example:11010".to_owned(),
+            },
+            NetworkMode::Gateway {
+                peer_url: "tcp://hub.example:11010".to_owned(),
+            },
+            NetworkMode::Standalone,
+        ];
+
+        for mode in modes {
+            let (base_method, base_public, base_urls) = compile_mode(&mode).unwrap();
+            let blank_override = NetworkConfig {
+                networking_method: Some(NetworkingMethod::Standalone as i32),
+                public_server_url: Some("tcp://ignored.example:11010".to_owned()),
+                peer_urls: vec![" ".to_owned()],
+                peers: vec![peer(" ", Some("ignored-key"))],
+                ..Default::default()
+            };
+            for config_override in [None, Some(NetworkConfig::default()), Some(blank_override)] {
+                let member =
+                    &compile_with(&mode, config_override).unwrap().members[0].network_config;
+                assert_eq!(member.networking_method, Some(base_method as i32));
+                assert_eq!(member.public_server_url, base_public);
+                assert_eq!(member.peer_urls, base_urls);
+                assert!(member.peers.is_empty());
+            }
+
+            let urls = vec![
+                " tcp://b.example:11010 ".to_owned(),
+                String::new(),
+                "faketcp://a.example:22023".to_owned(),
+                "tcp://b.example:11010".to_owned(),
+            ];
+            let compiled = compile_with(
+                &mode,
+                Some(NetworkConfig {
+                    peer_urls: urls.clone(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let reversed = compile_with(
+                &mode,
+                Some(NetworkConfig {
+                    peer_urls: urls.into_iter().rev().collect(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(compiled, reversed);
+
+            let member = &compiled.members[0].network_config;
+            assert_eq!(
+                member.networking_method,
+                Some(NetworkingMethod::Manual as i32)
+            );
+            assert_eq!(member.public_server_url, None);
+            assert_eq!(
+                member.peer_urls,
+                vec!["faketcp://a.example:22023", "tcp://b.example:11010"]
+            );
+            assert!(member.peers.is_empty());
+
+            let sibling = &compiled.members[1].network_config;
+            assert_eq!(sibling.networking_method, Some(base_method as i32));
+            assert_eq!(sibling.public_server_url, base_public);
+            assert_eq!(sibling.peer_urls, base_urls);
+
+            let keyed = &compile_with(
+                &mode,
+                Some(NetworkConfig {
+                    peer_urls: vec!["tcp://ignored.example:11010".to_owned()],
+                    peers: vec![
+                        peer(" ", Some("dropped")),
+                        peer(" tcp://b.example:11010 ", Some("key-2")),
+                        peer("tcp://b.example:11010", Some("key-1")),
+                        peer("tcp://b.example:11010", Some("key-2")),
+                        peer("faketcp://a.example:22023", None),
+                    ],
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .members[0]
+                .network_config;
+            assert_eq!(
+                keyed.peer_urls,
+                vec!["faketcp://a.example:22023", "tcp://b.example:11010"]
+            );
+            assert_eq!(keyed.peers.len(), 3);
+
+            let unkeyed = &compile_with(
+                &mode,
+                Some(NetworkConfig {
+                    peer_urls: vec!["tcp://ignored.example:11010".to_owned()],
+                    peers: vec![peer("faketcp://nokey.example:22023", None)],
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .members[0]
+                .network_config;
+            assert_eq!(unkeyed.peer_urls, vec!["faketcp://nokey.example:22023"]);
+            assert!(unkeyed.peers.is_empty());
+        }
+
+        for bad_url in ["bogus://relay.example:11010", "not-a-url"] {
+            for config_override in [
+                NetworkConfig {
+                    peer_urls: vec![bad_url.to_owned()],
+                    ..Default::default()
+                },
+                NetworkConfig {
+                    peers: vec![peer(bad_url, None)],
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(
+                    compile_with(&NetworkMode::Standalone, Some(config_override)),
+                    Err(CompileError::InvalidUrl(bad_url.to_owned()))
+                );
+            }
+        }
     }
 }
