@@ -756,4 +756,28 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn close_peer_conn_after_shutdown_does_not_panic_and_unknown_returns_not_found() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (conn_id, _server) = add_connection(&peer, sender, Some(1_000)).await;
+
+        let unknown = PeerConnId::new_v4();
+        assert!(matches!(
+            peer.close_peer_conn(&unknown).await,
+            Err(Error::NotFound)
+        ));
+
+        peer.shutdown_notifier.notify_one();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while !peer.close_event_sender.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        peer.close_peer_conn(&conn_id).await.unwrap();
+    }
 }

@@ -160,7 +160,11 @@ impl PeerMap {
     }
 
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
-        peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
+        peer_id == self.my_peer_id
+            || self
+                .peer_map
+                .get(&peer_id)
+                .is_some_and(|peer| peer.announced.load(Ordering::Acquire))
     }
 
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {
@@ -427,7 +431,7 @@ impl PeerMap {
     pub async fn clean_peer_without_conn(&self) {
         for peer_id in self.list_peers() {
             if let Some(peer) = self.get_peer_by_id(peer_id)
-                && peer.list_peer_conns().await.is_empty()
+                && !peer.has_live_conns()
             {
                 self.remove_idle_peer(&peer);
             }
@@ -594,14 +598,55 @@ mod tests {
         let (sender, _receiver) = create_packet_recv_chan();
         let peers = PeerMap::new(sender, events.clone(), 1);
         let pending = peers.begin_admission(2);
+        assert!(!peers.has_peer(2));
         let (mut client, _server) = connection_pair().await;
         client.commit_session(&admin_context(1)).unwrap();
         assert!(peers.add_new_peer_conn(client).await.is_err());
+        assert!(!peers.has_peer(2));
         peers.clean_peer_without_conn().await;
         assert!(Arc::ptr_eq(&pending, &peers.get_peer_by_id(2).unwrap()));
+        assert!(!peers.has_peer(2));
         drop(pending);
         assert!(peers.is_empty());
+        assert!(!peers.has_peer(2));
         assert!(events.0.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_emit_once_and_closing_one_conn_keeps_peer_alive() {
+        let events = Arc::new(PeerEvents::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, events.clone(), 1);
+
+        let (c1, _s1) = connection_pair().await;
+        let (c2, _s2) = connection_pair().await;
+        let id1 = c1.get_conn_id();
+        let id2 = c2.get_conn_id();
+
+        let (r1, r2) = tokio::join!(peers.add_new_peer_conn(c1), peers.add_new_peer_conn(c2));
+        r1.unwrap();
+        r2.unwrap();
+        assert!(peers.has_peer(2));
+        assert!(matches!(
+            events.0.lock().as_slice(),
+            [PeerEvent::PeerAdded(2)]
+        ));
+
+        let peer = peers.get_peer_by_id(2).unwrap();
+        peer.close_peer_conn(&id1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.get_directly_connections().contains(&id1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        peers.clean_peer_without_conn().await;
+        assert!(peers.has_peer(2));
+        let remaining = peer.get_directly_connections();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains(&id2));
     }
 
     #[tokio::test]
