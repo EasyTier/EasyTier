@@ -524,6 +524,16 @@ impl OspfRouteTable {
         }
 
         self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
+
+        for entry in &snapshot.peer_infos {
+            if self
+                .get_next_hop(entry.peer_id)
+                .is_some_and(|hop| hop.version >= version)
+            {
+                self.peer_infos.insert(entry.peer_id, entry.info.clone());
+            }
+        }
+
         Self::gen_next_hop_map_with_least_cost(
             &self.least_cost_next_hops,
             &graph,
@@ -535,7 +545,7 @@ impl OspfRouteTable {
         let mut new_cidr_prefix_trie = PrefixMap::new();
         let mut new_cidr_v6_prefix_trie = PrefixMap::new();
 
-        // build peer_infos, ipv4_peer_id_map, cidr_peer_id_map
+        // build IP and CIDR indexes
         // only set map for peers we can reach.
         for item in self.next_hop_map.iter() {
             if item.version < version {
@@ -551,8 +561,6 @@ impl OspfRouteTable {
             let Some(info) = lookup.peer_info(*peer_id) else {
                 continue;
             };
-
-            self.peer_infos.insert(*peer_id, info.clone());
 
             let peer_id_and_version = PeerIdVersion {
                 peer_id: *peer_id,
