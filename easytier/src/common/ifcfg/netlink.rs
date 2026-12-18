@@ -328,6 +328,18 @@ impl NetlinkIfConfiger {
         Self::list_route_messages(libc::AF_INET6 as u8)
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
+    pub(crate) fn list_ipv6_address_messages() -> Result<Vec<AddressMessage>, Error> {
+        let family = libc::AF_INET6 as u8;
+        Ok(dump_netlink_messages::<AddressMessage>(
+            super::netlink_wire::RTM_GETADDR,
+            &AddressMessage::dump_header(family),
+        )?
+        .into_iter()
+        .filter(|message| message.family() == family)
+        .collect())
+    }
+
     fn ipv6_ndp_proxy_message(name: &str, address: Ipv6Addr) -> Result<NeighborMessage, Error> {
         Ok(NeighborMessage::proxy(
             Self::get_interface_index(name)?,

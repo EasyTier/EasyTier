@@ -253,6 +253,22 @@ pub(crate) fn list_ipv6_route_messages() -> Result<Vec<RouteMessage>, Error> {
     netlink::NetlinkIfConfiger::list_ipv6_route_messages()
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
+pub(crate) use netlink_wire::AddressMessage;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
+pub(crate) fn list_ipv6_address_messages() -> Result<Vec<AddressMessage>, Error> {
+    netlink::NetlinkIfConfiger::list_ipv6_address_messages()
+}
+
 #[cfg(all(target_os = "linux", feature = "linux-netlink"))]
 pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
     netlink::NetlinkIfConfiger::get_interface_index(name)
