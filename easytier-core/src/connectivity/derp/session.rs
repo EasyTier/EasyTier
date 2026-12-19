@@ -6,7 +6,7 @@ use std::{
 use bytes::BytesMut;
 use futures::{sink, stream};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
     task::JoinSet,
 };
 
@@ -16,8 +16,10 @@ use super::{
     crypto::{ACCEPT, DATA, HELLO, Keys, OFFER, OVERHEAD},
 };
 use crate::{
+    config::PeerId,
     foundation::time::{Duration, Instant, sleep},
     packet::{ZCPacket, ZCPacketType},
+    peers::conn::peer_conn::PeerConnId,
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, wrapper::TunnelWrapper},
 };
@@ -26,53 +28,87 @@ type Challenge = [u8; 16];
 pub(super) type SlotPacket = (usize, Key, Vec<u8>);
 pub(super) const HELLO_SIZE: usize = OVERHEAD + 16;
 const OFFER_SIZE: usize = HELLO_SIZE + 16;
-const MAX_PEERS: usize = 64;
+const MAX_RESERVATIONS: usize = 64;
 const MAX_HANDSHAKES: usize = 4;
 const MAX_DATA: usize = MAX_PACKET - OVERHEAD;
 
+struct AdmissionState {
+    members: HashSet<Key>,
+    pending: usize,
+}
+
 pub(super) struct Admission {
-    members: Mutex<HashSet<Key>>,
+    state: Mutex<AdmissionState>,
     handshakes: Arc<Semaphore>,
 }
 
 impl Admission {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            members: Mutex::new(HashSet::new()),
+            state: Mutex::new(AdmissionState {
+                members: HashSet::new(),
+                pending: 0,
+            }),
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
         })
     }
 
     fn reserve(self: &Arc<Self>, remote: Key) -> Option<Reservation> {
-        let permit = self.handshakes.clone().try_acquire_owned().ok()?;
-        let mut members = self.members.lock().unwrap();
-        if members.len() >= MAX_PEERS || !members.insert(remote) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending >= MAX_RESERVATIONS || state.members.contains(&remote) {
             return None;
         }
+        state.pending += 1;
+        state.members.insert(remote);
         Some(Reservation {
-            member: Member(self.clone(), remote),
-            permit,
+            member: Member {
+                admission: self.clone(),
+                remote,
+                pending: true,
+            },
         })
     }
 }
 
-struct Member(Arc<Admission>, Key);
+struct Member {
+    admission: Arc<Admission>,
+    remote: Key,
+    pending: bool,
+}
+
+impl Member {
+    fn mark_authenticated(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.admission.state.lock().unwrap().pending -= 1;
+        }
+    }
+}
 
 impl Drop for Member {
     fn drop(&mut self) {
-        self.0.members.lock().unwrap().remove(&self.1);
+        let mut state = self.admission.state.lock().unwrap();
+        state.members.remove(&self.remote);
+        if self.pending {
+            state.pending -= 1;
+        }
     }
 }
 
 struct Reservation {
     member: Member,
-    permit: OwnedSemaphorePermit,
 }
 
 struct Offer {
     challenge: Challenge,
     expires: Instant,
     reservation: Reservation,
+}
+
+struct Link {
+    member: Member,
+    sender: mpsc::Sender<ZCPacket>,
+    connection: Option<(PeerId, PeerConnId)>,
 }
 
 pub(super) struct Session {
@@ -82,9 +118,9 @@ pub(super) struct Session {
     sender: mpsc::Sender<Packet>,
     challenges: VecDeque<Challenge>,
     offers: HashMap<Key, Offer>,
-    links: HashMap<Key, (Member, mpsc::Sender<ZCPacket>)>,
+    links: HashMap<Key, Link>,
     admission: Arc<Admission>,
-    admissions: JoinSet<()>,
+    admissions: JoinSet<(Key, anyhow::Result<(PeerId, PeerConnId)>)>,
 }
 
 impl Session {
@@ -119,14 +155,14 @@ impl Session {
             if now >= reset {
                 reset = now + Duration::from_secs(1);
                 budget = 32;
-                self.links.retain(|_, (_, sender)| !sender.is_closed());
+                self.links.retain(|_, link| !link.sender.is_closed());
                 self.offers.retain(|_, offer| offer.expires > now);
             }
             if !active && self.links.is_empty() && self.offers.is_empty() {
                 return;
             }
             if active && now >= probe {
-                let alone = self.admission.members.lock().unwrap().is_empty();
+                let alone = self.admission.state.lock().unwrap().members.is_empty();
                 probe = now + Duration::from_secs(if alone { 6 } else { 30 });
                 self.probe(*slot.borrow());
             }
@@ -151,7 +187,11 @@ impl Session {
                         self.negotiate(source, &mut packet);
                     }
                 }
-                Some(_) = self.admissions.join_next() => {}
+                Some(result) = self.admissions.join_next() => {
+                    if let Ok((source, result)) = result {
+                        self.finish_admission(source, result);
+                    }
+                }
                 _ = sleep(reset.saturating_duration_since(now)) => {}
             }
         }
@@ -211,7 +251,7 @@ impl Session {
         let Some(data) = self.keys.open(&source, &self.local, packet) else {
             return;
         };
-        let Reservation { member, permit } = match kind {
+        let Reservation { member } = match kind {
             OFFER
                 if data.len() == 32
                     && self
@@ -242,7 +282,14 @@ impl Session {
             _ => return,
         };
         let (input, receiver) = mpsc::channel(32);
-        self.links.insert(source, (member, input));
+        self.links.insert(
+            source,
+            Link {
+                member,
+                sender: input,
+                connection: None,
+            },
+        );
         let tunnel = tunnel(
             self.keys.clone(),
             self.local,
@@ -256,22 +303,36 @@ impl Session {
         } else {
             HandshakeRole::Responder
         };
+        let admission = self.admission.clone();
         self.admissions.spawn(async move {
-            let _permit = permit;
-            if let Err(error) = ingress.admit(tunnel, role).await {
-                tracing::debug!(%error, "DERP peer admission failed");
-            }
+            let _permit = admission.handshakes.clone().acquire_owned().await.unwrap();
+            let result = ingress.admit(tunnel, role).await;
+            (source, result)
         });
     }
 
+    fn finish_admission(&mut self, source: Key, result: anyhow::Result<(PeerId, PeerConnId)>) {
+        match result {
+            Ok((peer, conn)) => {
+                let link = self.links.get_mut(&source).unwrap();
+                link.member.mark_authenticated();
+                link.connection = Some((peer, conn));
+            }
+            Err(error) => {
+                self.links.remove(&source);
+                tracing::debug!(%error, "DERP peer admission failed");
+            }
+        }
+    }
+
     fn receive(&self, source: Key, packet: &mut [u8]) {
-        let Some((_, link)) = self.links.get(&source) else {
+        let Some(link) = self.links.get(&source) else {
             return;
         };
         if let Some(payload) = self.keys.open(&source, &self.local, packet) {
             let packet = ZCPacket::new_from_buf(BytesMut::from(payload), ZCPacketType::DummyTunnel);
             if packet.peer_manager_header().is_some() {
-                let _ = link.try_send(packet);
+                let _ = link.sender.try_send(packet);
             }
         }
     }
@@ -325,6 +386,92 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn derp_authenticated_members_do_not_consume_reservation_budget() {
+        let device = super::super::tests::device(1).await;
+        let admission = &device.network.admission;
+        let mut authenticated = Vec::new();
+        for index in 0..=MAX_RESERVATIONS {
+            let reservation = admission.reserve([index as u8; 32]).unwrap();
+            let mut member = reservation.member;
+            member.mark_authenticated();
+            authenticated.push(member);
+        }
+        assert_eq!(authenticated.len(), 65);
+
+        let mut pending = Vec::new();
+        for index in 0..MAX_RESERVATIONS {
+            pending.push(admission.reserve([100 + index as u8; 32]).unwrap());
+        }
+        assert!(admission.reserve([255; 32]).is_none());
+        assert_eq!(admission.handshakes.available_permits(), MAX_HANDSHAKES);
+        drop(pending.pop());
+        assert!(admission.reserve([255; 32]).is_some());
+        drop((authenticated, pending));
+        device.stop().await;
+    }
+
+    #[tokio::test]
+    async fn derp_limits_only_active_handshakes_to_four() {
+        let device = super::super::tests::device(1).await;
+        let network = &device.network;
+        let admission = &network.admission;
+        let (sender, mut sent) = mpsc::channel(16);
+        let mut session = Session::new(network, sender);
+        for index in 0..6 {
+            let source = [100 + index as u8; 32];
+            let challenge = [index as u8; 16];
+            session.challenges.push_back(challenge);
+            let mut offer = network.keys.seal(
+                OFFER,
+                &source,
+                &session.local,
+                &[challenge, challenge].concat(),
+            );
+            session.negotiate(source, &mut offer);
+            assert_eq!(sent.try_recv().unwrap().1[0], ACCEPT);
+        }
+        assert_eq!(session.admissions.len(), 6);
+        while admission.handshakes.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.admissions.len(), 6);
+        assert_eq!(session.links.len(), 6);
+        drop(session);
+        device.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn derp_failed_admission_releases_link_and_reservation() {
+        let device = super::super::tests::device(1).await;
+        let network = &device.network;
+        let admission = &network.admission;
+        let (sender, _sent) = mpsc::channel(16);
+        let mut session = Session::new(network, sender);
+        let source = [200; 32];
+        let challenge = [7; 16];
+        session.challenges.push_back(challenge);
+        let mut offer = network.keys.seal(
+            OFFER,
+            &source,
+            &session.local,
+            &[challenge, challenge].concat(),
+        );
+        session.negotiate(source, &mut offer);
+        assert!(session.links.contains_key(&source));
+        while admission.handshakes.available_permits() != MAX_HANDSHAKES - 1 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let (source, result) = session.admissions.join_next().await.unwrap().unwrap();
+        assert!(result.is_err());
+        session.finish_admission(source, result);
+        assert!(!session.links.contains_key(&source));
+        assert!(admission.reserve(source).is_some());
+        drop(session);
+        device.stop().await;
+    }
+
+    #[tokio::test]
     async fn derp_reserves_capacity_before_offering_or_accepting_across_regions() {
         let device = super::super::tests::device(1).await;
         let network = &device.network;
@@ -344,20 +491,12 @@ mod tests {
             assert!(session.links.is_empty() && session.offers.is_empty());
         };
         let admission = &network.admission;
-        let pending: Vec<_> = (0..MAX_HANDSHAKES)
+        let pending: Vec<_> = (0..MAX_RESERVATIONS)
             .map(|index| admission.reserve([index as u8; 32]).unwrap())
             .collect();
         expect_silence();
+        assert!(admission.reserve([0; 32]).is_none());
         drop(pending);
-        let mut members: Vec<_> = (0..MAX_PEERS)
-            .map(|index| admission.reserve([index as u8; 32]).unwrap().member)
-            .collect();
-        expect_silence();
-        members.pop();
-        let existing = admission.reserve(source).unwrap().member;
-        members.pop();
-        expect_silence();
-        drop(existing);
         session.hello(0, source, &mut hello.clone());
         assert_eq!(sent.try_recv().unwrap().1[0], OFFER);
         assert!(admission.reserve(source).is_none());
