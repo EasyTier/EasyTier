@@ -2,6 +2,9 @@ use super::codec::{
     AuthenticationMethod, ReplyError, Result, Socks5Command, SocksError, TargetAddr, consts,
     read_address,
 };
+use crate::gateway::relay::{
+    HALF_CLOSE_IDLE_TIMEOUT, RelayEnd, RelayPolicy, ResponseWriteFailure, relay_tcp,
+};
 use anyhow::Context;
 use std::io;
 use std::net::IpAddr;
@@ -605,13 +608,32 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
 
 /// Copy data between two peers
 /// Using 2 different generators, because they could be different structs with same traits.
-async fn transfer<I, O>(mut inbound: I, mut outbound: O) -> Result<()>
+async fn transfer<I, O>(inbound: I, outbound: O) -> Result<()>
 where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
-        Ok(res) => info!("transfer closed ({}, {})", res.0, res.1),
+    let (mut inbound, mut outbound) = (inbound, outbound);
+    let policy = RelayPolicy {
+        half_close_idle: Some(HALF_CLOSE_IDLE_TIMEOUT),
+        response_write_failure: ResponseWriteFailure::FinishRequestIf(|err| {
+            err.kind() == io::ErrorKind::BrokenPipe
+        }),
+        ..Default::default()
+    };
+
+    match relay_tcp(&mut inbound, &mut outbound, policy).await {
+        Ok(RelayEnd::Eof {
+            request_bytes,
+            response_bytes,
+        }) => info!("transfer closed ({}, {})", request_bytes, response_bytes),
+        Ok(RelayEnd::HalfCloseIdle) => info!(
+            "transfer closed after half-close idle for {:?}",
+            HALF_CLOSE_IDLE_TIMEOUT
+        ),
+        Ok(RelayEnd::ResponseDrainExpired { .. }) => info!(
+            "transfer closed while finishing the request after the client dropped the response"
+        ),
         Err(err) => error!("transfer error: {:?}", err),
     };
 
@@ -702,6 +724,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
+    use crate::foundation::time::{Duration, Instant};
+    use crate::gateway::relay::{REQUEST_SHUTDOWN_GRACE, RESPONSE_DROPPED_LIMIT};
 
     struct SimpleUserPassword {
         username: String,
@@ -872,5 +896,185 @@ mod tests {
             .err()
             .expect("wrong password must reject authentication");
         assert!(matches!(err, SocksError::AuthenticationRejected(_)));
+    }
+
+    /// Relays between two in-memory peers and reports when the relay ends.
+    fn spawn_transfer() -> (DuplexStream, DuplexStream, tokio::task::JoinHandle<Instant>) {
+        let (inbound, client) = tokio::io::duplex(64);
+        let (outbound, destination) = tokio::io::duplex(64);
+        let task = tokio::spawn(async move {
+            transfer(inbound, outbound).await.unwrap();
+            Instant::now()
+        });
+        (client, destination, task)
+    }
+
+    async fn wait_released(task: tokio::task::JoinHandle<Instant>) -> Instant {
+        tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT * 3, task)
+            .await
+            .expect("half-closed transfer must be released")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fully_open_idle_transfer_stays_open() {
+        let (mut client, mut destination, task) = spawn_transfer();
+
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT * 10).await;
+        assert!(!task.is_finished());
+
+        client.write_all(b"ping").await.unwrap();
+        let mut request = [0u8; 4];
+        destination.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+
+        drop(client);
+        drop(destination);
+        task.await.unwrap();
+    }
+
+    async fn half_close_deadline_follows_last_progress(client_closes_first: bool) {
+        let (mut client, mut destination, task) = spawn_transfer();
+        let (closing, remaining) = if client_closes_first {
+            (&mut client, &mut destination)
+        } else {
+            (&mut destination, &mut client)
+        };
+
+        // The idle limit only starts with the half-close.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        closing.shutdown().await.unwrap();
+        let mut forwarded = Vec::new();
+        remaining.read_to_end(&mut forwarded).await.unwrap();
+        assert!(forwarded.is_empty());
+
+        // Data on the remaining direction restarts the limit.
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        remaining.write_all(b"late").await.unwrap();
+        let mut late = [0u8; 4];
+        closing.read_exact(&mut late).await.unwrap();
+        assert_eq!(&late, b"late");
+        let last_progress = Instant::now();
+
+        tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT - Duration::from_millis(1)).await;
+        assert!(!task.is_finished());
+        let finished = wait_released(task).await;
+        assert_eq!(finished - last_progress, HALF_CLOSE_IDLE_TIMEOUT);
+
+        // Dropping both relay ends delivers EOF to the side still reading.
+        let mut rest = Vec::new();
+        closing.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_half_close_releases_silent_destination() {
+        half_close_deadline_follows_last_progress(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn destination_half_close_releases_silent_client() {
+        half_close_deadline_follows_last_progress(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_transfer_relays_paced_response() {
+        let (mut client, mut destination, task) = spawn_transfer();
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        destination.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"request");
+
+        // Each gap stays below the limit while the response spans five limits.
+        let gap = HALF_CLOSE_IDLE_TIMEOUT - Duration::from_secs(1);
+        let responder = async {
+            for chunk in 0..5u8 {
+                tokio::time::sleep(gap).await;
+                destination.write_all(&[chunk; 256]).await.unwrap();
+            }
+            destination.shutdown().await.unwrap();
+        };
+        let reader = async {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        };
+        let ((), response) = tokio::join!(responder, reader);
+
+        let expected: Vec<u8> = (0..5u8).flat_map(|chunk| [chunk; 256]).collect();
+        assert_eq!(response, expected);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_transfer_releases_blocked_writer() {
+        let (mut client, mut destination, task) = spawn_transfer();
+        let start = Instant::now();
+
+        client.shutdown().await.unwrap();
+        // The client never reads, so the relay cannot deliver the response.
+        let writer = tokio::spawn(async move { destination.write_all(&[7u8; 64 * 1024]).await });
+
+        let finished = wait_released(task).await;
+        assert_eq!(finished - start, HALF_CLOSE_IDLE_TIMEOUT);
+        assert!(writer.await.unwrap().is_err());
+        drop(client);
+    }
+
+    /// Relays the request of a client that sent it and closed: the rest of
+    /// the request is still readable, but writing the response fails.
+    fn spawn_dropped_client_transfer(
+        request: Vec<u8>,
+    ) -> (DuplexStream, tokio::task::JoinHandle<Instant>) {
+        let closed_client = tokio::io::duplex(64).0;
+        let inbound = tokio::io::join(std::io::Cursor::new(request), closed_client);
+        let (outbound, destination) = tokio::io::duplex(64);
+        let task = tokio::spawn(async move {
+            transfer(inbound, outbound).await.unwrap();
+            Instant::now()
+        });
+        (destination, task)
+    }
+
+    fn request_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_response_still_relays_the_request() {
+        let request = request_bytes(256 * 1024);
+        let (destination, task) = spawn_dropped_client_transfer(request.clone());
+        let (mut reader, mut writer) = tokio::io::split(destination);
+
+        // The destination answers before it reads the request and keeps its
+        // side open.
+        writer.write_all(b"response").await.unwrap();
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        let request_shutdown = Instant::now();
+        assert!(
+            received == request,
+            "request truncated: {} bytes",
+            received.len()
+        );
+
+        let finished = task.await.unwrap();
+        assert_eq!(finished - request_shutdown, REQUEST_SHUTDOWN_GRACE);
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_response_with_stalled_request_is_capped_by_the_limit() {
+        let (destination, task) = spawn_dropped_client_transfer(request_bytes(256 * 1024));
+        let (_reader, mut writer) = tokio::io::split(destination);
+
+        // The destination answers but never reads the request.
+        writer.write_all(b"response").await.unwrap();
+        let dropped = Instant::now();
+
+        let finished = task.await.unwrap();
+        assert_eq!(finished - dropped, RESPONSE_DROPPED_LIMIT);
     }
 }

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::packet::FlowKey;
+use crate::packet::FlowHash;
 
 use super::peer_conn::PeerConnId;
 
@@ -25,7 +25,7 @@ impl FlowBindings {
     pub const BUCKETS: usize = 4096;
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-    pub fn bucket(&self, key: FlowKey) -> usize {
+    pub fn bucket(&self, key: FlowHash) -> usize {
         self.hash.hash_one(key) as usize % Self::BUCKETS
     }
 

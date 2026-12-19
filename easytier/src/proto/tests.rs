@@ -372,6 +372,51 @@ async fn rpc_tunnel_stuck_test() {
 }
 
 #[tokio::test]
+async fn bidirectional_rpc_drains_concurrent_bursts() {
+    use crate::proto::rpc::bidirect::BidirectRpcManager;
+
+    let left = BidirectRpcManager::new();
+    let right = BidirectRpcManager::new();
+    for (manager, prefix) in [(&left, "left"), (&right, "right")] {
+        manager.rpc_server().registry().register(
+            GreetingServer::new(GreetingService {
+                delay_ms: 0,
+                prefix: prefix.to_owned(),
+            }),
+            "test",
+        );
+    }
+    right.run_with_tunnel(left.run_and_create_tunnel());
+
+    // Exceed both the ring and writer queue capacities in both directions.
+    let mut calls = JoinSet::new();
+    for i in 0..128 {
+        for (manager, remote) in [(&left, "right"), (&right, "left")] {
+            let client = manager
+                .rpc_client()
+                .scoped_client::<GreetingClientFactory<RpcController>>(1, 1, "test".to_owned());
+            calls.spawn(async move {
+                let request = SayHelloRequest {
+                    name: i.to_string(),
+                };
+                let response = client
+                    .say_hello(RpcController::default(), request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.greeting, format!("{remote} {i}!"));
+            });
+        }
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(call) = calls.join_next().await {
+            call.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn test_bidirect_rpc_manager() {
     use crate::proto::rpc::bidirect::BidirectRpcManager;
     use crate::proto::rpc::standalone::{runtime_rpc_dialer, runtime_rpc_listener};

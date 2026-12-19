@@ -15,8 +15,8 @@ use optionize::{Optionizable, Optionized};
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
-        VpnPortalClientConfig, VpnPortalConfig,
+        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, PortForwardRule,
+        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
     },
 };
 
@@ -247,6 +247,29 @@ fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Erro
     Ok(peers)
 }
 
+impl From<PortForwardConfig> for manage::PortForwardConfig {
+    fn from(config: PortForwardConfig) -> Self {
+        fn host(addr: SocketAddr) -> String {
+            match addr {
+                SocketAddr::V6(ipv6) if ipv6.scope_id() != 0 => {
+                    format!("[{}%{}]", ipv6.ip(), ipv6.scope_id())
+                }
+                _ => addr.ip().to_string(),
+            }
+        }
+
+        let rule = config.rule;
+        Self {
+            comment: config.comment,
+            proto: rule.proto,
+            bind_ip: host(rule.bind_addr),
+            bind_port: rule.bind_addr.port() as u32,
+            dst_ip: host(rule.dst_addr),
+            dst_port: rule.dst_addr.port() as u32,
+        }
+    }
+}
+
 impl NetworkConfigExt for NetworkConfig {
     #[allow(deprecated)]
     fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
@@ -365,21 +388,16 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_port_forwards(
                 self.port_forwards
                     .iter()
-                    .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
-
-                        match (bind_addr, dst_addr) {
-                            (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
+                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
+                        Some(PortForwardConfig {
+                            comment: pf.comment.clone(),
+                            rule: PortForwardRule {
                                 bind_addr,
                                 dst_addr,
                                 proto: pf.proto.clone(),
-                            }),
-                            _ => None,
-                        }
+                            },
+                        })
                     })
                     .collect::<Vec<_>>(),
             );
@@ -642,16 +660,7 @@ impl NetworkConfigExt for NetworkConfig {
 
         let port_forwards = config.get_port_forwards();
         if !port_forwards.is_empty() {
-            result.port_forwards = port_forwards
-                .iter()
-                .map(|f| manage::PortForwardConfig {
-                    proto: f.proto.clone(),
-                    bind_ip: f.bind_addr.ip().to_string(),
-                    bind_port: f.bind_addr.port() as u32,
-                    dst_ip: f.dst_addr.ip().to_string(),
-                    dst_port: f.dst_addr.port() as u32,
-                })
-                .collect();
+            result.port_forwards = port_forwards.into_iter().map(Into::into).collect();
         }
 
         if let Some(vpn_config) = config.get_vpn_portal_config() {
@@ -713,6 +722,37 @@ mod tests {
 
     use super::*;
     use easytier_proto::common::Flags;
+
+    #[test]
+    fn port_forward_comment_round_trips_through_toml() {
+        let input = NetworkConfig {
+            port_forwards: vec![manage::PortForwardConfig {
+                bind_ip: "127.0.0.1".into(),
+                bind_port: 8080,
+                dst_ip: "10.0.0.2".into(),
+                dst_port: 80,
+                proto: "tcp".into(),
+                comment: Some("管理页面".into()),
+            }],
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let output = NetworkConfig::new_from_config(&restored).unwrap();
+        assert_eq!(output.port_forwards, input.port_forwards);
+        #[cfg(feature = "proxy-smoltcp-stack")]
+        {
+            let gateway = crate::instance::CoreInstanceConfig::from_toml(&restored)
+                .unwrap()
+                .connectivity
+                .runtime
+                .gateway;
+            assert_eq!(
+                gateway.port_forwards,
+                vec![restored.get_port_forwards().remove(0).rule]
+            );
+        }
+    }
 
     #[test]
     fn dns_records_survive_toml_and_form_edits() {

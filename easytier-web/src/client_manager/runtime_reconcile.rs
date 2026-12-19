@@ -126,10 +126,25 @@ fn diff_port_forwards(
 ) -> Vec<PortForwardPatch> {
     let mut patches = Vec::new();
     for cfg in unique_port_forwards(current, desired) {
-        let current_count = current.iter().filter(|item| *item == &cfg).count();
-        let desired_count = desired.iter().filter(|item| *item == &cfg).count();
-        if current_count == desired_count {
+        let current_rules = current.iter().filter(|item| item.rule == cfg.rule);
+        let desired_rules = desired.iter().filter(|item| item.rule == cfg.rule);
+        if current_rules.clone().eq(desired_rules.clone()) {
             continue;
+        }
+        let current_count = current_rules.count();
+        // Removing and appending an edited entry would move it to the end. Apply
+        // the ordered list in one patch; the gateway still sees the same rules.
+        if current_count == desired_rules.clone().count() {
+            patches.clear();
+            patches.push(PortForwardPatch {
+                action: ConfigPatchAction::Clear as i32,
+                cfg: None,
+            });
+            patches.extend(desired.iter().map(|cfg| PortForwardPatch {
+                action: ConfigPatchAction::Add as i32,
+                cfg: Some(cfg.clone().into()),
+            }));
+            return patches;
         }
         if current_count > 0 {
             patches.push(PortForwardPatch {
@@ -137,9 +152,9 @@ fn diff_port_forwards(
                 cfg: Some(cfg.clone().into()),
             });
         }
-        patches.extend((0..desired_count).map(|_| PortForwardPatch {
+        patches.extend(desired_rules.map(|rule| PortForwardPatch {
             action: ConfigPatchAction::Add as i32,
-            cfg: Some(cfg.clone().into()),
+            cfg: Some(rule.clone().into()),
         }));
     }
     patches
@@ -149,9 +164,9 @@ fn unique_port_forwards(
     current: &[RuntimePortForwardConfig],
     desired: &[RuntimePortForwardConfig],
 ) -> Vec<RuntimePortForwardConfig> {
-    let mut unique = Vec::new();
+    let mut unique: Vec<RuntimePortForwardConfig> = Vec::new();
     for cfg in current.iter().chain(desired.iter()) {
-        if !unique.contains(cfg) {
+        if !unique.iter().any(|item| cfg.rule == item.rule) {
             unique.push(cfg.clone());
         }
     }
@@ -506,6 +521,25 @@ pub(super) async fn get_runtime_config(
     let mut config = response
         .config
         .ok_or_else(|| anyhow::anyhow!("runtime returned empty config for {inst_id}"))?;
+    if response.toml_config.contains('%')
+        && config.port_forwards.iter().any(|rule| {
+            rule.bind_ip.parse::<std::net::Ipv6Addr>().is_ok()
+                || rule.dst_ip.parse::<std::net::Ipv6Addr>().is_ok()
+        })
+    {
+        #[derive(serde::Deserialize)]
+        struct Forwards {
+            instance_id: uuid::Uuid,
+            port_forward: Vec<RuntimePortForwardConfig>,
+        }
+        let raw: Forwards = toml::from_str(&response.toml_config)
+            .map_err(|_| anyhow::anyhow!("invalid port-forward TOML for {inst_id}"))?;
+        anyhow::ensure!(
+            raw.instance_id == inst_id.parse::<uuid::Uuid>()?,
+            "runtime returned port-forward TOML for a different instance"
+        );
+        config.port_forwards = raw.port_forward.into_iter().map(Into::into).collect();
+    }
     if !support_manual_routes_patch && config.routes.is_empty() {
         // Released 2.6.4 omits the manual-mode bit for routes=[]. Its
         // instance-scoped ShowNodeInfo retains the original TOML. Clients
@@ -787,6 +821,7 @@ mod tests {
 
     fn port_forward(bind_port: u32, dst_port: u32) -> PortForwardConfig {
         PortForwardConfig {
+            comment: None,
             bind_ip: "127.0.0.1".to_string(),
             bind_port,
             dst_ip: "10.144.0.1".to_string(),
@@ -1044,16 +1079,85 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_port_forward_comment_preserves_list_order() {
+        let original = easytier::common::config::TomlConfigLoader::new_from_str(
+            r#"
+            [[port_forward]]
+            proto = "tcp"
+            bind_addr = "127.0.0.1:8000"
+            dst_addr = "10.144.0.1:80"
+
+            [[port_forward]]
+            proto = "udp"
+            bind_addr = "[::1]:8002"
+            dst_addr = "[2001:db8::2]:82"
+            comment = "IPv6"
+
+            [[port_forward]]
+            proto = "tcp"
+            bind_addr = "[fe80::1%2]:8003"
+            dst_addr = "[fe80::2%3]:83"
+            "#,
+        )
+        .unwrap();
+        let current = NetworkConfig::new_from_config(&original).unwrap();
+        let mut desired = current.clone();
+        desired.port_forwards[0].comment = Some("Admin".into());
+        let mut expected = original.get_port_forwards();
+        expected[0].comment = Some("Admin".into());
+        for append_rule in [false, true] {
+            if append_rule {
+                desired.port_forwards.push(port_forward(8004, 84));
+                expected.push(
+                    easytier::common::config::PortForwardRule {
+                        proto: "tcp".into(),
+                        bind_addr: "127.0.0.1:8004".parse().unwrap(),
+                        dst_addr: "10.144.0.1:84".parse().unwrap(),
+                    }
+                    .into(),
+                );
+            }
+            let patch = web_source_runtime_patch(&current, &desired, false, true)
+                .unwrap()
+                .unwrap();
+            let mut rules = original.get_port_forwards();
+            easytier::proto::api::config::patch_vec(
+                &mut rules,
+                patch
+                    .port_forwards
+                    .into_iter()
+                    .map(|patch| easytier::proto::api::config::Patchable {
+                        action: ConfigPatchAction::try_from(patch.action).ok(),
+                        value: patch.cfg.map(Into::into),
+                    })
+                    .collect(),
+            );
+            assert_eq!(rules, expected);
+        }
+    }
+
+    #[test]
     fn runtime_patch_reconciles_duplicate_port_forward_count() {
-        let current =
-            config_with_port_forwards(vec![port_forward(23000, 5174), port_forward(23000, 5174)]);
-        let desired = config_with_port_forwards(vec![port_forward(23000, 5174)]);
+        let rule = port_forward(23000, 5174);
+        let mut annotated = rule.clone();
+        annotated.comment = Some("Admin".into());
+        let current = config_with_port_forwards(vec![rule, annotated.clone()]);
+        let desired = config_with_port_forwards(vec![annotated]);
 
         let patch = web_source_runtime_patch(&current, &desired, false, true)
             .expect("build patch")
             .expect("hot patch");
 
         assert_eq!(patch.port_forwards.len(), 2);
+        assert_eq!(
+            patch.port_forwards[1]
+                .cfg
+                .as_ref()
+                .unwrap()
+                .comment
+                .as_deref(),
+            Some("Admin")
+        );
         assert_eq!(
             patch_port(&patch.port_forwards[0]),
             (
@@ -1489,6 +1593,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        let mut desired = config_with_port_forwards(vec![port_forward(8000, 80)]);
+        desired.port_forwards[0].bind_ip = "[fe80::1%2]".into();
+        let mut reported = desired.clone();
+        reported.port_forwards[0].bind_ip = "fe80::1".into();
+        let mut reader: SessionConfigClient = Box::new(ConfigReader(GetConfigResponse {
+            config: Some(reported),
+            toml_config: desired.gen_config().unwrap().dump(),
+        }));
+        let observed = get_runtime_config(&mut reader, &mut peer, id, true)
+            .await
+            .unwrap();
+        ensure_runtime_config_converged(&observed, &desired, false, true).unwrap();
     }
 
     #[test]

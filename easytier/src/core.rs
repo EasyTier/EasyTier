@@ -3,7 +3,7 @@ use crate::{
     common::{
         config::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
-            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
+            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardRule, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
             load_config_from_file, load_toml_config_from_path,
             load_toml_config_from_str_with_source, parse_mapped_listener_urls,
@@ -361,6 +361,7 @@ struct NetworkOptions {
 
     #[arg(
         long,
+        visible_alias = "routes",
         env = "ET_MANUAL_ROUTES",
         value_delimiter = ',',
         help = t!("core_clap.manual_routes").to_string(),
@@ -569,15 +570,21 @@ impl Cli {
         count
     }
 
-    fn gen_listeners(addr: SocketAddr) -> impl Iterator<Item = String> {
-        let dynamic = addr.port() == 0;
-        IpScheme::VARIANTS.iter().map(move |proto| {
-            let mut addr = addr;
-            if !dynamic {
-                addr.set_port(addr.port() + proto.port_offset());
-            }
-            format!("{}://{}", proto, addr)
-        })
+    fn gen_listeners(addr: SocketAddr) -> anyhow::Result<Vec<String>> {
+        IpScheme::VARIANTS
+            .iter()
+            .map(|proto| {
+                let mut addr = addr;
+                if addr.port() != 0 {
+                    let offset = proto.port_offset();
+                    let port = addr.port().checked_add(offset).with_context(|| {
+                        format!("listener port overflow for {proto} at {addr} (offset {offset})")
+                    })?;
+                    addr.set_port(port);
+                }
+                Ok(format!("{}://{}", proto, addr))
+            })
+            .collect()
     }
 
     fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -592,17 +599,17 @@ impl Cli {
                 parsed.extend(Self::gen_listeners(SocketAddr::new(
                     "0.0.0.0".parse()?,
                     port,
-                )));
+                ))?);
                 continue;
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010)));
+                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010))?);
                 continue;
             }
 
             if let Ok(addr) = l.parse::<SocketAddr>() {
-                parsed.extend(Self::gen_listeners(addr));
+                parsed.extend(Self::gen_listeners(addr)?);
                 continue;
             }
 
@@ -936,11 +943,12 @@ impl NetworkOptions {
                     panic!("failed to parse remote destination addr {}", example_str)
                 });
 
-            let port_forward_item = PortForwardConfig {
+            let port_forward_item = PortForwardRule {
                 bind_addr,
                 dst_addr,
                 proto: port_forward.scheme().to_string(),
-            };
+            }
+            .into();
 
             let mut old = cfg.get_port_forwards();
             old.push(port_forward_item);
@@ -1129,7 +1137,7 @@ fn win_service_event_loop(
 }
 
 fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
-    let given = Flags::flags()
+    let mut given = Flags::flags()
         .iter()
         .filter_map(|field| {
             let name = field.name();
@@ -1143,6 +1151,9 @@ fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
             Some((name.to_owned(), value))
         })
         .collect::<serde_json::Map<_, _>>();
+    if let Some(value) = matches.get_one::<Value>("disable_encryption") {
+        given.insert("enable_encryption".to_owned(), value.clone());
+    }
     serde_json::from_value(Value::Object(given)).map_err(|error| {
         clap::Error::raw(
             clap::error::ErrorKind::ValueValidation,
@@ -1169,16 +1180,17 @@ fn cli_command() -> clap::Command {
     let boolish = parser.map(|v| json!(v));
     let negated = parser.map(|v| json!(!v));
 
-    Cli::command().args(Flags::flags().iter().map(|field| {
+    let command = Cli::command().arg(
+        arg("disable_encryption", "disable_encryption")
+            .short('u')
+            .conflicts_with("enable_encryption")
+            .num_args(0..=1)
+            .default_missing_value("true")
+            .value_parser(negated.clone()),
+    );
+    command.args(Flags::flags().iter().map(|field| {
         let name = field.name();
         match name {
-            // The two the command line states in the negative, which can be given
-            // bare like any other boolean flag.
-            "enable_encryption" => arg(name, "disable_encryption")
-                .short('u')
-                .num_args(0..=1)
-                .default_missing_value("true")
-                .value_parser(negated.clone()),
             "enable_ipv6" => arg(name, "disable_ipv6")
                 .num_args(0..=1)
                 .default_missing_value("true")
@@ -1302,6 +1314,11 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
@@ -1309,7 +1326,11 @@ async fn run_main(
     let result = run_with_manager(cli, manager.clone(), stop_notify).await;
     // DNS restoration needs the instance runtime and its interface to remain
     // alive until the existing asynchronous stop path has finished.
+    #[cfg(target_os = "linux")]
+    let _mutation = manager.mutation_lock().lock_owned().await;
     let stopped = manager.retain_network_instances(&[]).await;
+    #[cfg(target_os = "linux")]
+    manager.wait().await;
     result?;
     stopped?;
     Ok(())
@@ -1682,6 +1703,44 @@ mod tests {
     }
 
     #[test]
+    fn cli_encryption_spellings_preserve_polarity_and_conflict() {
+        for (arg, expected) in [
+            ("--enable-encryption", true),
+            ("--enable-encryption=false", false),
+            ("--disable-encryption", false),
+            ("-u", false),
+        ] {
+            assert_eq!(
+                parse_flags(&["easytier", arg]).unwrap().enable_encryption,
+                Some(expected)
+            );
+        }
+        for args in [
+            ["--enable-encryption=false", "--disable-encryption"],
+            ["-u", "--enable-encryption"],
+        ] {
+            let err = parse_flags(&["easytier", args[0], args[1]]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cli_routes_spellings_set_the_same_manual_routes() {
+        for arg in ["--routes", "--manual-routes"] {
+            let cli = Cli::try_parse_from(["easytier", arg, "10.1.0.0/16,10.2.0.0/16"]).unwrap();
+            let config = TomlConfigLoader::default();
+            cli.network_options.merge_into(&config).unwrap();
+            assert_eq!(
+                config.get_routes().unwrap(),
+                vec![
+                    "10.1.0.0/16".parse().unwrap(),
+                    "10.2.0.0/16".parse().unwrap()
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn shared_runtime_is_process_only_and_reuses_thread_count() {
         let cpus = std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
         for (args, shared, expected_count) in [
@@ -1818,6 +1877,17 @@ mod tests {
                 Cli::parse_listeners(false, vec![input.to_string()]).is_err(),
                 "input: {}",
                 input
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "websocket")]
+    fn listener_shorthand_rejects_port_offset_overflow() {
+        for input in ["65535", "127.0.0.1:65535", "[::1]:65535"] {
+            assert!(
+                Cli::parse_listeners(false, vec![input.to_string()]).is_err(),
+                "input: {input}"
             );
         }
     }
