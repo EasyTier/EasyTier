@@ -572,6 +572,7 @@ impl PeerConn {
             PeerConnectionOrigin::Manual
             | PeerConnectionOrigin::Direct
             | PeerConnectionOrigin::Listener
+            | PeerConnectionOrigin::OverlayRing
             | PeerConnectionOrigin::UdpHolePunch
             | PeerConnectionOrigin::Attached => Duration::from_secs(32),
         }
@@ -1058,9 +1059,11 @@ impl PeerConn {
         );
 
         let algo = self.context.flags().encryption_algorithm.clone();
-        if self.is_attached() && network.network_name != remote_network_name {
+        if (self.is_attached() || self.context.feature_flags().overlay_owner_peer_id.is_some())
+            && network.network_name != remote_network_name
+        {
             return Err(Error::SecretKeyError(
-                "attached peer outside local network".to_owned(),
+                "peer outside local network".to_owned(),
             ));
         }
         let root_key = RootContext {
@@ -1569,7 +1572,9 @@ impl PeerConn {
 
             self.info = Some(handshake_rsp);
             self.is_client = Some(false);
-        } else if hdr.packet_type == PacketType::HandShake as u8 {
+        } else if hdr.packet_type == PacketType::HandShake as u8
+            && self.context.feature_flags().overlay_owner_peer_id.is_none()
+        {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             self.peer_session_store
                 .reject_downgrade(&SessionKey::new(rsp.network_name.clone(), rsp.my_peer_id))?;
@@ -1679,9 +1684,12 @@ impl PeerConn {
 
         let is_foreign_network =
             conn_info_for_instrument.network_name != self.context.network_identity().network_name;
-        let recv_limiter = self
-            .context
-            .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
+        let recv_limiter = if self.origin == PeerConnectionOrigin::OverlayRing {
+            None
+        } else {
+            self.context
+                .connection_recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network)
+        };
 
         self.tasks.spawn(
             async move {
@@ -2449,6 +2457,7 @@ mod tests {
             (PeerConnectionOrigin::TcpHolePunch, true, 1),
             (PeerConnectionOrigin::UdpHolePunch, true, 32),
             (PeerConnectionOrigin::Attached, false, 32),
+            (PeerConnectionOrigin::OverlayRing, false, 32),
         ] {
             // Admission determines the policy even when the transport is a ring.
             let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
