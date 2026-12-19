@@ -92,6 +92,8 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+  // Keep a named desktop TUN exclusive to this network instance.
+  bool dedicated_tun = 48 [(easytier.flag) = { default: "false" }];
 }
 
 
