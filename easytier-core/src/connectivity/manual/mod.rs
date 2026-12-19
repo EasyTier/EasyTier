@@ -209,17 +209,12 @@ where
         requested_url: Url,
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        let is_external = is_external_connector_scheme(self.host.as_ref(), requested_url.scheme());
+        let is_external = self.host.supports_external_tunnel(requested_url.scheme());
         validate_connector_url(&requested_url, is_external)?;
-        let normalized_url = if is_external {
-            requested_url.clone()
-        } else {
-            convert_idn_to_ascii(requested_url.clone())?
-        };
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
-            normalized_url,
-            |scheme| is_external_connector_scheme(self.host.as_ref(), scheme),
+            requested_url.clone(),
+            |scheme| self.host.supports_external_tunnel(scheme),
         )
         .await?;
         if endpoint.url.scheme() == "ring" {
@@ -235,7 +230,7 @@ where
             ));
         }
 
-        if is_external_connector_scheme(self.host.as_ref(), endpoint.url.scheme())
+        if self.host.supports_external_tunnel(endpoint.url.scheme())
             && let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await?
         {
             return Ok(apply_resolved_endpoint_info(
@@ -708,6 +703,9 @@ async fn resolve_manual_endpoint(
     let mut tunnel_prefixes = Vec::new();
     let mut visited = BTreeSet::new();
     loop {
+        if !is_external(url.scheme()) {
+            url = convert_idn_to_ascii(url)?;
+        }
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
@@ -724,7 +722,7 @@ async fn resolve_manual_endpoint(
             anyhow::bail!("manual endpoint resolution exceeded {MAX_MANUAL_ENDPOINT_HOPS} hops");
         }
         tunnel_prefixes.push(url.scheme().to_owned());
-        url = convert_idn_to_ascii(resolver.resolve_endpoint(&url).await?)?;
+        url = resolver.resolve_endpoint(&url).await?;
     }
 }
 
@@ -800,19 +798,24 @@ async fn resolve_reconnect_ip_versions(
     Ok(ip_versions)
 }
 
+fn connector_dial_timeout<H: ManualConnectorHost>(
+    data: &ManualConnectorData<H>,
+    url: &Url,
+    is_external: bool,
+) -> Duration {
+    is_external
+        .then(|| data.host.external_connect_timeout(url.scheme()))
+        .flatten()
+        .unwrap_or_else(|| data.options.connect_timeout(url, data.protocol.as_ref()))
+}
+
 async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
-    let is_external = is_external_connector_scheme(data.host.as_ref(), url.scheme());
+    let is_external = data.host.supports_external_tunnel(url.scheme());
     validate_connector_url(&url, is_external)?;
-    let connect_timeout = if is_external {
-        data.host
-            .external_connect_timeout(url.scheme())
-            .unwrap_or_else(|| data.options.connect_timeout(&url, data.protocol.as_ref()))
-    } else {
-        data.options.connect_timeout(&url, data.protocol.as_ref())
-    };
+    let connect_timeout = connector_dial_timeout(&data, &url, is_external);
     tracing::debug!(%url, "manual reconnect start");
     let normalized_url = if is_external {
         url.clone()
@@ -878,25 +881,26 @@ async fn reconnect_with_ip_version<H>(
 where
     H: ManualConnectorHost,
 {
-    let is_initial_external =
-        is_external_connector_scheme(data.host.as_ref(), requested_url.scheme());
-    let initial_url = if is_initial_external {
-        requested_url.clone()
-    } else {
-        convert_idn_to_ascii(requested_url.clone())?
-    };
     let endpoint = with_timeout_budget(
         "discover",
         started_at,
-        connect_timeout,
+        data.options.endpoint_discovery_timeout,
         resolve_manual_endpoint(
             data.endpoint_resolver.as_ref(),
-            initial_url,
-            |scheme| is_external_connector_scheme(data.host.as_ref(), scheme),
+            requested_url.clone(),
+            |scheme| data.host.supports_external_tunnel(scheme),
         ),
     )
     .await?;
-    let uses_external_tunnel = is_external_connector_scheme(data.host.as_ref(), endpoint.url.scheme());
+    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let (started_at, connect_timeout) = if endpoint.tunnel_prefixes.is_empty() {
+        (started_at, connect_timeout)
+    } else {
+        (
+            Instant::now(),
+            connector_dial_timeout(&data, &endpoint.url, uses_external_tunnel),
+        )
+    };
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -1163,7 +1167,7 @@ pub(crate) async fn resolve_url_addrs(
     Ok(addrs)
 }
 
-fn is_builtin_connector_scheme(scheme: &str) -> bool {
+pub(crate) fn is_builtin_connector_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "tcp"
@@ -1180,10 +1184,6 @@ fn is_builtin_connector_scheme(scheme: &str) -> bool {
             | "http"
             | "https"
     )
-}
-
-fn is_external_connector_scheme<H: ManualConnectorHost + ?Sized>(host: &H, scheme: &str) -> bool {
-    !is_builtin_connector_scheme(scheme) && host.supports_external_tunnel(scheme)
 }
 
 pub(crate) fn convert_idn_to_ascii(mut url: Url) -> anyhow::Result<Url> {

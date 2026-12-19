@@ -192,6 +192,13 @@ impl<S, E> ConnectorHostAdapter<S, E> {
         self.external_tunnel_connector = Some(connector);
         self
     }
+
+    fn native_external_connector(&self, scheme: &str) -> Option<&dyn ExternalTunnelConnector> {
+        (!crate::connectivity::manual::is_builtin_connector_scheme(scheme))
+            .then(|| self.external_tunnel_connector.as_deref())
+            .flatten()
+            .filter(|connector| connector.supports_scheme(scheme))
+    }
 }
 
 impl<S, E> ConnectorHostAdapter<S, E>
@@ -253,28 +260,20 @@ where
     E: ConnectorEnvironment,
 {
     fn supports_external_tunnel(&self, scheme: &str) -> bool {
-        self.external_tunnel_connector
-            .as_ref()
-            .is_some_and(|connector| connector.supports_scheme(scheme))
+        self.native_external_connector(scheme).is_some()
             || self.sockets.supports_external_tunnel(scheme)
     }
 
     fn external_connect_timeout(&self, scheme: &str) -> Option<Duration> {
-        if let Some(connector) = &self.external_tunnel_connector
-            && connector.supports_scheme(scheme)
-        {
-            return connector.connect_timeout(scheme);
-        }
-        None
+        self.native_external_connector(scheme)
+            .and_then(|connector| connector.connect_timeout(scheme))
     }
 
     async fn connect_external_tunnel(
         &self,
         url: &Url,
     ) -> anyhow::Result<Option<Box<dyn crate::tunnel::Tunnel>>> {
-        if let Some(connector) = &self.external_tunnel_connector
-            && connector.supports_scheme(url.scheme())
-        {
+        if let Some(connector) = self.native_external_connector(url.scheme()) {
             return Ok(Some(connector.connect(url).await?));
         }
         self.sockets.connect_external_tunnel(url).await
