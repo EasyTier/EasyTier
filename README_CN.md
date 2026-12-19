@@ -295,6 +295,7 @@ sudo easytier-core --network-name mysharednode --network-secret mysharednode
 
 - [ZeroTier](https://www.zerotier.com/)：用于连接设备的全球虚拟网络。
 - [TailScale](https://tailscale.com/)：旨在简化网络配置的 VPN 解决方案。
+- [Xrose](https://github.com/zuoxinyu/xrose)：一款支持 EasyTier 与 Tailscale 的第三方跨平台桌面客户端。
 
 ### 联系我们
 
