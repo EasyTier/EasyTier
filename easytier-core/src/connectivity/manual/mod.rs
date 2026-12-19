@@ -661,10 +661,20 @@ fn take_dead_connectors_for_reconnect(
 }
 
 fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
-    peer_manager.get_peer_map().is_client_url_alive(url)
-        || peer_manager
-            .get_foreign_network_client()
-            .is_client_url_alive(url)
+    configured_or_dialed_url_is_alive(url, |url| {
+        peer_manager.get_peer_map().is_client_url_alive(url)
+            || peer_manager
+                .get_foreign_network_client()
+                .is_client_url_alive(url)
+    })
+}
+
+// A connection is registered under the URL its tunnel dialed. That is the configured URL after
+// `convert_idn_to_ascii`, which lower-cases and punycodes the host, so `tcp://Peer.Example` is
+// registered as `tcp://peer.example`; a resolved endpoint registers the configured URL itself.
+fn configured_or_dialed_url_is_alive(url: &Url, is_alive: impl Fn(&Url) -> bool) -> bool {
+    is_alive(url)
+        || convert_idn_to_ascii(url.clone()).is_ok_and(|dialed| dialed != *url && is_alive(&dialed))
 }
 
 async fn resolve_manual_endpoint(
@@ -1227,6 +1237,31 @@ mod tests {
         finish(&peer, Err(anyhow::anyhow!("offline again")));
         tokio::time::advance(tick * 2).await;
         assert_eq!(due_peer(), BTreeSet::from([peer]));
+    }
+
+    #[test]
+    fn connector_is_alive_when_registered_under_its_dialed_url() {
+        let alive: Vec<Url> = vec![
+            "udp://localhost:26000".parse().unwrap(),
+            "tcp://xn--rksmrgs-5wao1o.nu:11010".parse().unwrap(),
+        ];
+        let is_alive = |url: &Url| alive.contains(url);
+
+        for configured in [
+            "udp://localhost:26000",
+            "udp://LocalHost:26000",
+            "tcp://Räksmörgås.nu:11010",
+        ] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(
+                configured_or_dialed_url_is_alive(&configured, is_alive),
+                "{configured} should match its live connection"
+            );
+        }
+        for configured in ["udp://LocalHost:26001", "tcp://other.nu:11010"] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(!configured_or_dialed_url_is_alive(&configured, is_alive));
+        }
     }
 
     #[test]
