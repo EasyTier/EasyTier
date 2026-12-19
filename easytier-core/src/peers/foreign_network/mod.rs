@@ -2,14 +2,21 @@
 //! and the client connecting to foreign networks.
 
 pub(crate) mod client;
+pub(crate) mod traffic_policy;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     future,
     sync::{Arc, Weak},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
+
+use traffic_policy::{
+    BanInfo, BanSource, ForeignNetworkTrafficPolicy, NetworkTrafficState, POLICY_TICK_INTERVAL,
+    TrafficQuotaSettings,
+};
+pub use traffic_policy::{NetworkTrafficSnapshot, TotalRelaySnapshot};
 
 use dashmap::DashMap;
 use easytier_proto::common::Flags;
@@ -61,6 +68,21 @@ use super::{
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
 
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
+
+/// The node-wide relay traffic policy applied to every foreign network.
+#[derive(Clone, Debug, Default)]
+pub struct ForeignTrafficPolicySummary {
+    /// Bytes each network may relay per period; `None` means unlimited.
+    pub quota_bytes: Option<u64>,
+    pub period: Duration,
+    /// Rate applied after the quota is exceeded; `None` means ban instead.
+    pub exceeded_bps: Option<u64>,
+    pub blacklist: String,
+    /// The uniform per-network limit configured by `foreign_relay_bps_limit`.
+    pub global_relay_bps_limit: Option<u64>,
+    /// The limit shared by all foreign networks together.
+    pub total: TotalRelaySnapshot,
+}
 
 pub(crate) fn desired_foreign_avoid_relay_data(
     parent_context: &ArcPeerContext,
@@ -354,6 +376,7 @@ struct ForeignNetworkEntry {
     packet_recv: Mutex<Option<PacketRecvChanReceiver>>,
 
     bps_limiter: Option<ArcByteLimiter>,
+    traffic_state: Arc<NetworkTrafficState>,
 
     peer_center: Arc<PeerCenterInstance>,
 
@@ -377,6 +400,7 @@ impl ForeignNetworkEntry {
         relay_data: bool,
         peer_session_store: Arc<PeerSessionStore>,
         pm_packet_sender: PacketRecvChan,
+        traffic_state: Arc<NetworkTrafficState>,
     ) -> Self {
         let parent_context_dyn: ArcPeerContext = parent_context.clone();
         let peer_context = build_foreign_peer_context(
@@ -497,6 +521,7 @@ impl ForeignNetworkEntry {
             packet_recv: Mutex::new(Some(packet_recv)),
 
             bps_limiter,
+            traffic_state,
 
             traffic_metrics,
             event_handler_started: AtomicBool::new(false),
@@ -554,6 +579,7 @@ impl ForeignNetworkEntry {
             pm_sender,
             self.network.network_name.clone(),
             self.bps_limiter.clone(),
+            self.traffic_state.clone(),
             self.peer_context.stats_manager(),
         );
 
@@ -628,10 +654,29 @@ struct ForeignNetworkManagerData {
     peer_network_map: DashMap<PeerId, HashSet<String>>,
     network_peer_last_update: DashMap<String, SystemTime>,
     global_peer_map: Weak<PeerMap>,
+    traffic_policy: Arc<ForeignNetworkTrafficPolicy>,
     lock: std::sync::Mutex<()>,
 }
 
 impl ForeignNetworkManagerData {
+    /// Disconnects every peer of `network_name` and drops its entry. Returns
+    /// the number of peers that were connected.
+    async fn close_network(&self, network_name: &String) -> usize {
+        let Some(entry) = self.get_network_entry(network_name) else {
+            return 0;
+        };
+        let peer_count = entry.peer_map.list_peers().len();
+        if self
+            .remove_network_and_close_peers(network_name, &Arc::downgrade(&entry))
+            .await
+        {
+            tracing::warn!(%network_name, peer_count, "foreign network disconnected by traffic policy");
+            peer_count
+        } else {
+            0
+        }
+    }
+
     fn remove_entry_from_peer_index_locked(
         &self,
         network_name: &String,
@@ -857,6 +902,7 @@ impl ForeignNetworkManagerData {
                     relay_data,
                     peer_session_store,
                     pm_packet_sender.clone(),
+                    self.traffic_policy.state(&network_identity.network_name),
                 ))
             })
             .clone();
@@ -933,6 +979,9 @@ impl ForeignNetworkManager {
             peer_network_map: DashMap::new(),
             network_peer_last_update: DashMap::new(),
             global_peer_map,
+            traffic_policy: Arc::new(ForeignNetworkTrafficPolicy::with_settings(
+                &TrafficQuotaSettings::from_flags(&parent_context.flags()),
+            )),
             lock: std::sync::Mutex::new(()),
         });
 
@@ -941,6 +990,13 @@ impl ForeignNetworkManager {
             Arc::downgrade(&tasks),
             "ForeignNetworkManager",
         ));
+        tasks
+            .lock()
+            .unwrap()
+            .spawn(Self::run_traffic_policy_routine(
+                Arc::downgrade(&data),
+                parent_context.clone(),
+            ));
 
         Self {
             rpc_registrar,
@@ -1009,7 +1065,148 @@ impl ForeignNetworkManager {
             .map(|v| v.my_peer_id)
     }
 
+    /// Samples per-network relay rates, applies quotas and disconnects the
+    /// networks that became banned or blacklisted.
+    async fn run_traffic_policy_routine(
+        data: Weak<ForeignNetworkManagerData>,
+        parent_context: Arc<CorePeerContext>,
+    ) {
+        // Forget idle networks about once every ten minutes.
+        const PRUNE_EVERY_TICKS: u64 = 600;
+        let mut ticks: u64 = 0;
+        loop {
+            crate::foundation::time::sleep(POLICY_TICK_INTERVAL).await;
+            let Some(data) = data.upgrade() else {
+                break;
+            };
+            let settings = TrafficQuotaSettings::from_flags(&parent_context.flags());
+            let mut to_close = data.traffic_policy.tick(&settings);
+            for item in data.network_peer_maps.iter() {
+                let name = item.key();
+                if (settings.is_blacklisted(name) || data.traffic_policy.is_banned(name))
+                    && !to_close.contains(name)
+                {
+                    to_close.push(name.clone());
+                }
+            }
+            for name in to_close {
+                data.close_network(&name).await;
+            }
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(PRUNE_EVERY_TICKS) {
+                data.traffic_policy
+                    .prune(settings.period.max(Duration::from_secs(3600)));
+            }
+        }
+    }
+
+    /// Rejects networks that are banned or blacklisted by the traffic policy.
+    fn check_traffic_policy(&self, network_name: &str) -> Result<(), Error> {
+        let flags = self.parent_context.flags();
+        if traffic_policy::is_blacklisted(&flags.relay_network_blacklist, network_name) {
+            return Err(
+                anyhow::anyhow!("network {} is blacklisted on this node", network_name).into(),
+            );
+        }
+        if self.data.traffic_policy.is_banned(network_name) {
+            return Err(anyhow::anyhow!(
+                "network {} is banned on this node by traffic policy",
+                network_name
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn traffic_settings(&self) -> TrafficQuotaSettings {
+        TrafficQuotaSettings::from_flags(&self.parent_context.flags())
+    }
+
+    /// Relay traffic of every foreign network this node has served.
+    pub fn list_foreign_network_traffic(&self) -> Vec<NetworkTrafficSnapshot> {
+        let settings = self.traffic_settings();
+        let mut snapshots = self.data.traffic_policy.snapshots(&settings);
+        for snapshot in snapshots.iter_mut() {
+            if let Some(entry) = self.data.get_network_entry(&snapshot.network_name) {
+                snapshot.online = true;
+                snapshot.peer_count = entry.peer_map.list_peers().len() as u32;
+            }
+        }
+        snapshots
+    }
+
+    pub fn foreign_traffic_policy_summary(&self) -> ForeignTrafficPolicySummary {
+        let settings = self.traffic_settings();
+        ForeignTrafficPolicySummary {
+            quota_bytes: settings.quota_bytes,
+            period: settings.period,
+            exceeded_bps: settings.exceeded_bps,
+            blacklist: settings.blacklist,
+            global_relay_bps_limit: self.parent_context.foreign_relay_bps_limit(),
+            total: self.data.traffic_policy.total_snapshot(),
+        }
+    }
+
+    /// Changes the rate limit shared by all foreign networks at runtime:
+    /// `Some(Some(bps))` limits, `Some(None)` removes the limit and `None`
+    /// goes back to `foreign_relay_total_bps_limit` from the config.
+    pub fn set_foreign_relay_total_limit(&self, bps: Option<Option<u64>>) {
+        tracing::info!(?bps, "set foreign relay total rate limit");
+        self.data.traffic_policy.set_total_limit_override(bps);
+    }
+
+    /// Sets (or with `None` removes) the operator rate limit of a network.
+    pub fn set_foreign_network_rate_limit(&self, network_name: &str, bps: Option<u64>) {
+        tracing::info!(%network_name, ?bps, "set foreign network relay rate limit");
+        self.data
+            .traffic_policy
+            .state(network_name)
+            .set_manual_limit(bps);
+    }
+
+    /// Bans a network and disconnects its peers. Returns the number of peers
+    /// that were disconnected.
+    pub async fn ban_foreign_network(
+        &self,
+        network_name: &str,
+        duration: Option<Duration>,
+        reason: String,
+    ) -> usize {
+        tracing::warn!(%network_name, ?duration, %reason, "ban foreign network");
+        self.data.traffic_policy.state(network_name).ban(BanInfo {
+            source: BanSource::Manual,
+            reason,
+            until: duration.map(|d| SystemTime::now() + d),
+        });
+        self.data.close_network(&network_name.to_owned()).await
+    }
+
+    pub fn unban_foreign_network(&self, network_name: &str) -> bool {
+        tracing::info!(%network_name, "unban foreign network");
+        self.data
+            .traffic_policy
+            .get(network_name)
+            .is_some_and(|state| state.unban())
+    }
+
+    /// Clears counters (and quota restrictions) of one network, or of every
+    /// network when `network_name` is `None`. Returns the number of networks
+    /// reset.
+    pub fn reset_foreign_network_traffic(&self, network_name: Option<&str>) -> usize {
+        let now = SystemTime::now();
+        match network_name {
+            Some(name) => self
+                .data
+                .traffic_policy
+                .get(name)
+                .map(|state| state.reset_counters(now))
+                .map_or(0, |_| 1),
+            None => self.data.traffic_policy.reset_all(now),
+        }
+    }
+
     fn relay_data_allowed(&self, network_name: &str) -> Result<bool, Error> {
+        self.check_traffic_policy(network_name)?;
         let flags = self.parent_context.flags();
         let allowed =
             check_network_in_relay_whitelist(&flags.relay_network_whitelist, network_name);
@@ -1348,6 +1545,15 @@ impl ForeignNetworkManager {
                 .unwrap_or(0);
             let msg_len = msg.batch_buf_len() as u64;
             let packet_count = msg.batch_len() as u64;
+            // Traffic relayed in from another shared node counts against the
+            // same per-network policy as traffic relayed between local peers.
+            if !entry.traffic_state.admit(
+                msg_len,
+                packet_count,
+                is_relay_data_packet_type(packet_type),
+            ) {
+                return Ok(());
+            }
             let send_result = entry
                 .peer_map
                 .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
@@ -1416,6 +1622,7 @@ pub(crate) struct ForeignNetworkPacketRouter {
     pm_sender: PacketRecvChan,
     network_name: String,
     bps_limiter: Option<ArcByteLimiter>,
+    traffic_state: Arc<NetworkTrafficState>,
     counters: ForeignNetworkForwardCounters,
 }
 
@@ -1433,6 +1640,7 @@ impl ForeignNetworkPacketRouter {
         pm_sender: PacketRecvChan,
         network_name: String,
         bps_limiter: Option<ArcByteLimiter>,
+        traffic_state: Arc<NetworkTrafficState>,
         stats_mgr: Arc<StatsManager>,
     ) -> Self {
         let label_set =
@@ -1464,6 +1672,7 @@ impl ForeignNetworkPacketRouter {
             pm_sender,
             network_name,
             bps_limiter,
+            traffic_state,
             counters,
         }
     }
@@ -1481,12 +1690,19 @@ impl ForeignNetworkPacketRouter {
             pm_sender,
             network_name,
             bps_limiter,
+            traffic_state,
             counters,
         } = self;
 
         while let Ok(zc_packet) = recv_packet_from_chan(&mut packet_recv).await {
             let buf_len = zc_packet.batch_buf_len();
             let packet_count = zc_packet.batch_len() as u64;
+            // A banned network gets nothing through, including RPC to this node,
+            // until the policy routine has finished disconnecting it.
+            if traffic_state.is_banned() {
+                traffic_state.record_drop(buf_len as u64, packet_count);
+                continue;
+            }
             let Some(hdr) = zc_packet.peer_manager_header() else {
                 tracing::warn!("invalid packet, skip");
                 continue;
@@ -1551,7 +1767,8 @@ impl ForeignNetworkPacketRouter {
                     );
                 }
             } else {
-                if is_relay_data_packet_type(packet_type) {
+                let is_relay_data = is_relay_data_packet_type(packet_type);
+                if is_relay_data {
                     let disable_relay_data = parent_context.disable_relay_data();
                     if !relay_data || disable_relay_data {
                         tracing::debug!(
@@ -1567,8 +1784,14 @@ impl ForeignNetworkPacketRouter {
                         && let Some(bps_limiter) = bps_limiter.as_ref()
                         && !bps_limiter.try_consume(payload_len)
                     {
+                        traffic_state.record_drop(buf_len as u64, packet_count);
                         continue;
                     }
+                }
+
+                // Per-network accounting, operator / quota rate limits.
+                if !traffic_state.admit(buf_len as u64, packet_count, is_relay_data) {
+                    continue;
                 }
 
                 match traffic_kind(packet_type) {
@@ -1718,6 +1941,7 @@ mod tests {
             true,
             Arc::new(PeerSessionStore::new()),
             packet_sender,
+            super::ForeignNetworkTrafficPolicy::new().state(network_name),
         ))
     }
 
@@ -1727,6 +1951,7 @@ mod tests {
             peer_network_map: DashMap::new(),
             network_peer_last_update: DashMap::new(),
             global_peer_map: Weak::<PeerMap>::new(),
+            traffic_policy: Arc::new(super::ForeignNetworkTrafficPolicy::new()),
             lock: std::sync::Mutex::new(()),
         }
     }

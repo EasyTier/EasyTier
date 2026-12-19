@@ -3549,6 +3549,353 @@ fn assert_limited_bps(metered: (u64, Duration), payload_bps: usize, bps_limit: u
     );
 }
 
+// End-to-end tests of the shared node's relay traffic policy. inst1 and inst3
+// form a foreign network that can only reach each other through the shared
+// node inst2, so every byte between them is relayed and subject to the policy.
+
+/// Builds the three nodes with inst2 as a shared node using `set_flags`, and
+/// returns them with the name of the foreign network inst2 relays.
+async fn init_relay_policy_nodes(
+    network: &TestNetwork,
+    set_flags: impl Fn(&mut crate::proto::common::Flags),
+) -> (Vec<Instance>, String) {
+    let insts = init_three_node_ex(
+        network,
+        "udp",
+        |cfg| {
+            if cfg.get_inst_name() == "inst2" {
+                cfg.set_network_identity(NetworkIdentity::new(
+                    "public".to_string(),
+                    "public".to_string(),
+                ));
+                let mut f = cfg.get_flags();
+                set_flags(&mut f);
+                cfg.set_flags(f);
+            }
+            cfg
+        },
+        true,
+    )
+    .await;
+    let relay_network = insts[0].get_core_instance().network_name_for_test();
+    (insts, relay_network)
+}
+
+fn relay_traffic(
+    inst: &Instance,
+    network_name: &str,
+) -> easytier_core::peers::foreign_network::NetworkTrafficSnapshot {
+    inst.get_core_instance()
+        .foreign_network_traffic()
+        .into_iter()
+        .find(|n| n.network_name == network_name)
+        .unwrap_or_else(|| panic!("no relay traffic recorded for {network_name}"))
+}
+
+/// Relay data of `network_name` the shared node let through. The policy
+/// charges whole packets, so this is exactly the rate its limits enforce.
+fn relayed_data_bytes(inst: &Instance, network_name: &str) -> u64 {
+    inst.get_core_instance()
+        .foreign_network_traffic()
+        .into_iter()
+        .find(|n| n.network_name == network_name)
+        .map_or(0, |n| n.relayed_data_bytes)
+}
+
+/// Runs the 10 s relay benchmark from inst1 to inst3 and returns the payload
+/// rate the receiver saw and the relay data metered after the initial burst.
+async fn bench_relay(
+    network: &TestNetwork,
+    shared: &Instance,
+    network_name: &str,
+    port: u16,
+) -> (usize, (u64, Duration)) {
+    let meter = || relayed_data_bytes(shared, network_name);
+    let (bps, metered) = _tunnel_bench_netns(
+        core_tcp_listener(format!("tcp://0.0.0.0:{port}").parse().unwrap()),
+        core_tcp_dialer(format!("tcp://10.144.144.3:{port}").parse().unwrap()),
+        NetNS::new(Some(network.namespace("net_c").into())),
+        NetNS::new(Some(network.namespace("net_a").into())),
+        Some(&meter),
+    )
+    .await;
+    (bps, metered.expect("metered window should be sampled"))
+}
+
+/// Pushes bulk data from inst1 to inst3 until `done` holds, for at most the
+/// benchmark's 10 s. Returns whether `done` became true. The transfer may
+/// fail once the policy disconnects the network, which is expected here.
+async fn relay_load_until(
+    network: &TestNetwork,
+    port: u16,
+    mut done: impl FnMut() -> bool,
+) -> bool {
+    use futures::FutureExt as _;
+    let load = std::panic::AssertUnwindSafe(_tunnel_bench_netns(
+        core_tcp_listener(format!("tcp://0.0.0.0:{port}").parse().unwrap()),
+        core_tcp_dialer(format!("tcp://10.144.144.3:{port}").parse().unwrap()),
+        NetNS::new(Some(network.namespace("net_c").into())),
+        NetNS::new(Some(network.namespace("net_a").into())),
+        None,
+    ))
+    .catch_unwind();
+    tokio::pin!(load);
+    loop {
+        if done() {
+            return true;
+        }
+        tokio::select! {
+            _ = &mut load => return done(),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+async fn wait_until(mut done: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    done()
+}
+
+/// Whether a TCP connection from inst1 to inst3 (only reachable through the
+/// shared node) can exchange data within a few seconds.
+async fn relay_reachable(network: &TestNetwork, port: u16) -> bool {
+    let mut buf = vec![0; 64];
+    rand::thread_rng().fill(&mut buf[..]);
+    _tunnel_pingpong_netns_with_timeout(
+        core_tcp_listener(format!("tcp://0.0.0.0:{port}").parse().unwrap()),
+        core_tcp_dialer(format!("tcp://10.144.144.3:{port}").parse().unwrap()),
+        NetNS::new(Some(network.namespace("net_c").into())),
+        NetNS::new(Some(network.namespace("net_a").into())),
+        buf,
+        Duration::from_secs(3),
+    )
+    .await
+    .is_ok()
+}
+
+async fn foreign_network_connected(shared: &Instance, network_name: &str) -> bool {
+    shared
+        .get_core_instance()
+        .foreign_network_snapshots(false)
+        .await
+        .contains_key(network_name)
+}
+
+#[rstest::rstest]
+#[serial_test::serial]
+#[tokio::test]
+pub async fn relay_traffic_manual_limit_test(#[values(100, 400)] bps_limit: u64) {
+    let network = prepare_linux_namespaces();
+    let (insts, net) = init_relay_policy_nodes(&network, |_| {}).await;
+    insts[1]
+        .get_core_instance()
+        .set_foreign_network_rate_limit(&net, Some(bps_limit * 1024));
+
+    let (bps, metered) = bench_relay(&network, &insts[1], &net, 22223).await;
+    println!(
+        "payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
+    assert_limited_bps(metered, bps, bps_limit);
+
+    let traffic = relay_traffic(&insts[1], &net);
+    println!("relay traffic: {traffic:?}");
+    assert_eq!(traffic.manual_limit_bps, Some(bps_limit * 1024));
+    assert!(traffic.online);
+    assert_eq!(traffic.peer_count, 2);
+    assert!(
+        traffic.dropped_bytes > 0,
+        "a saturated limit should drop traffic"
+    );
+    assert!(traffic.relayed_data_bytes >= metered.0);
+    assert!(traffic.relayed_bytes >= traffic.relayed_data_bytes);
+
+    drop_insts(insts).await;
+}
+
+#[rstest::rstest]
+#[serial_test::serial]
+#[tokio::test]
+pub async fn relay_traffic_total_limit_test() {
+    const CONFIGURED_KIB: u64 = 400;
+    const OVERRIDE_KIB: u64 = 100;
+    let network = prepare_linux_namespaces();
+    let (insts, net) = init_relay_policy_nodes(&network, |f| {
+        f.foreign_relay_total_bps_limit = CONFIGURED_KIB * 1024;
+    })
+    .await;
+    let core = insts[1].get_core_instance();
+
+    // The limit from the flags applies from the first packet.
+    let (bps, metered) = bench_relay(&network, &insts[1], &net, 22223).await;
+    println!(
+        "configured: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
+    assert_limited_bps(metered, bps, CONFIGURED_KIB);
+    let total = core.foreign_network_traffic_policy().total;
+    println!("total after configured phase: {total:?}");
+    assert_eq!(total.limit_bps, Some(CONFIGURED_KIB * 1024));
+    assert!(!total.overridden);
+    assert!(
+        total.dropped_bytes > 0,
+        "a saturated total limit should drop traffic"
+    );
+
+    // A runtime override replaces it without a restart.
+    core.set_foreign_relay_total_limit(Some(Some(OVERRIDE_KIB * 1024)));
+    let (bps, metered) = bench_relay(&network, &insts[1], &net, 22224).await;
+    println!(
+        "override: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
+    assert_limited_bps(metered, bps, OVERRIDE_KIB);
+    let total = core.foreign_network_traffic_policy().total;
+    assert_eq!(total.limit_bps, Some(OVERRIDE_KIB * 1024));
+    assert!(total.overridden);
+
+    drop_insts(insts).await;
+}
+
+#[rstest::rstest]
+#[serial_test::serial]
+#[tokio::test]
+pub async fn relay_traffic_quota_throttle_test() {
+    const QUOTA_MIB: u64 = 2;
+    const EXCEEDED_KIB: u64 = 100;
+    let network = prepare_linux_namespaces();
+    let (insts, net) = init_relay_policy_nodes(&network, |f| {
+        f.foreign_network_traffic_quota_mb = QUOTA_MIB;
+        f.foreign_network_quota_exceeded_bps = EXCEEDED_KIB * 1024;
+    })
+    .await;
+
+    // Use up the quota at full speed.
+    let throttled = relay_load_until(&network, 22223, || {
+        relay_traffic(&insts[1], &net).quota_limit_bps.is_some()
+    })
+    .await;
+    let traffic = relay_traffic(&insts[1], &net);
+    println!("relay traffic after quota: {traffic:?}");
+    assert!(throttled, "the quota should throttle the network");
+    assert_eq!(traffic.quota_limit_bps, Some(EXCEEDED_KIB * 1024));
+    assert!(traffic.period_bytes >= QUOTA_MIB * 1024 * 1024);
+    assert!(
+        !traffic.banned,
+        "a configured exceeded rate throttles instead of banning"
+    );
+
+    // From now on the network is held to the exceeded rate.
+    let (bps, metered) = bench_relay(&network, &insts[1], &net, 22224).await;
+    println!(
+        "throttled: payload bps: {bps}, metered: {} over {:?}",
+        metered.0, metered.1
+    );
+    assert_limited_bps(metered, bps, EXCEEDED_KIB);
+    assert!(foreign_network_connected(&insts[1], &net).await);
+
+    drop_insts(insts).await;
+}
+
+#[rstest::rstest]
+#[serial_test::serial]
+#[tokio::test]
+pub async fn relay_traffic_quota_ban_test() {
+    const QUOTA_MIB: u64 = 2;
+    let network = prepare_linux_namespaces();
+    let (insts, net) = init_relay_policy_nodes(&network, |f| {
+        f.foreign_network_traffic_quota_mb = QUOTA_MIB;
+        f.foreign_network_quota_exceeded_bps = 0;
+    })
+    .await;
+    let core = insts[1].get_core_instance();
+    let banned_by_quota = || {
+        let traffic = relay_traffic(&insts[1], &net);
+        traffic.banned && traffic.ban_by_quota
+    };
+
+    // Exceeding the quota bans the network until its period ends.
+    let banned = relay_load_until(&network, 22223, banned_by_quota).await;
+    let traffic = relay_traffic(&insts[1], &net);
+    println!("relay traffic after quota: {traffic:?}");
+    assert!(banned, "the quota should ban the network");
+    assert!(traffic.period_bytes >= QUOTA_MIB * 1024 * 1024);
+    // The ban applies on the packet that reaches the quota; only packets
+    // already being forwarded at that moment can still get through.
+    assert!(
+        traffic.period_bytes < (QUOTA_MIB * 1024 + 256) * 1024,
+        "the network went too far over its quota: {} bytes",
+        traffic.period_bytes
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let until = traffic
+        .ban_until_unix
+        .expect("a quota ban ends with its period");
+    assert!(
+        until > now + 3600,
+        "the default period lasts a day, ban until {until}"
+    );
+
+    // Its peers are disconnected ...
+    wait_for_condition_named(
+        || async { !foreign_network_connected(&insts[1], &net).await },
+        Duration::from_secs(5),
+        "banned network to be disconnected",
+    )
+    .await;
+    // ... and stay out: the peers keep reconnecting and are rejected.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !foreign_network_connected(&insts[1], &net).await,
+        "a banned network must not reconnect"
+    );
+    // Route entries outlive the disconnect for a while, so check that data
+    // really can't get through rather than looking at the route table.
+    assert!(
+        !relay_reachable(&network, 22224).await,
+        "inst1 must not reach inst3 while the network is banned"
+    );
+
+    // unban alone does not help: the period's traffic is still over quota.
+    assert!(core.unban_foreign_network(&net));
+    assert!(
+        wait_until(banned_by_quota, Duration::from_secs(3)).await,
+        "the quota should ban the network again after unban"
+    );
+
+    // reset clears the period, lifts the quota ban and lets the peers back in.
+    assert_eq!(core.reset_foreign_network_traffic(Some(net.as_str())), 1);
+    let traffic = relay_traffic(&insts[1], &net);
+    assert!(!traffic.banned);
+    assert!(traffic.period_bytes < QUOTA_MIB * 1024 * 1024);
+    wait_for_condition_named(
+        || async { foreign_network_connected(&insts[1], &net).await },
+        Duration::from_secs(30),
+        "network to reconnect after reset",
+    )
+    .await;
+    let mut reachable = false;
+    for port in 22225..22235 {
+        if relay_reachable(&network, port).await {
+            reachable = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(reachable, "inst1 should reach inst3 again after reset");
+
+    drop_insts(insts).await;
+}
+
 async fn assert_peer_admission_blocked(inst: &Instance, url: url::Url) {
     let ip = url
         .host_str()

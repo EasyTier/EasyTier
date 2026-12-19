@@ -146,6 +146,60 @@ where
         self.peer_manager.foreign_network_route_summary().await
     }
 
+    /// Relay traffic of every foreign network this (shared) node has served.
+    pub fn foreign_network_traffic(
+        &self,
+    ) -> Vec<crate::peers::foreign_network::NetworkTrafficSnapshot> {
+        self.peer_manager
+            .foreign_network_manager()
+            .list_foreign_network_traffic()
+    }
+
+    /// The node-wide relay traffic policy applied to foreign networks.
+    pub fn foreign_network_traffic_policy(
+        &self,
+    ) -> crate::peers::foreign_network::ForeignTrafficPolicySummary {
+        self.peer_manager
+            .foreign_network_manager()
+            .foreign_traffic_policy_summary()
+    }
+
+    pub fn set_foreign_network_rate_limit(&self, network_name: &str, bps: Option<u64>) {
+        self.peer_manager
+            .foreign_network_manager()
+            .set_foreign_network_rate_limit(network_name, bps)
+    }
+
+    pub async fn ban_foreign_network(
+        &self,
+        network_name: &str,
+        duration: Option<std::time::Duration>,
+        reason: String,
+    ) -> usize {
+        self.peer_manager
+            .foreign_network_manager()
+            .ban_foreign_network(network_name, duration, reason)
+            .await
+    }
+
+    pub fn unban_foreign_network(&self, network_name: &str) -> bool {
+        self.peer_manager
+            .foreign_network_manager()
+            .unban_foreign_network(network_name)
+    }
+
+    pub fn reset_foreign_network_traffic(&self, network_name: Option<&str>) -> usize {
+        self.peer_manager
+            .foreign_network_manager()
+            .reset_foreign_network_traffic(network_name)
+    }
+
+    pub fn set_foreign_relay_total_limit(&self, bps: Option<Option<u64>>) {
+        self.peer_manager
+            .foreign_network_manager()
+            .set_foreign_relay_total_limit(bps)
+    }
+
     pub fn acl_stats(&self) -> crate::proto::acl::AclStats {
         self.peer_manager.acl_stats()
     }
