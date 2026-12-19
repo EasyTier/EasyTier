@@ -216,6 +216,8 @@ lazy_p2p_help: Only try to establish P2P when traffic actually targets a peer. P
 bind_device: Bind to Physical Device Only
 bind_device_help: Use only the physical network interface to prevent EasyTier from connecting via virtual networks.
 
+dedicated_tun: Dedicated TUN interface
+dedicated_tun_help: On desktop, reserve the named TUN interface for this instance. Choose a name no other instance uses. Mobile devices always share the system VPN.
 no_tun: No TUN Mode
 no_tun_help: Do not use a TUN interface, suitable for environments without administrator privileges. This node is only accessible; accessing other nodes requires SOCKS5.
 
