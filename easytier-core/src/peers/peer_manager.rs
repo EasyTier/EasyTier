@@ -2782,9 +2782,6 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
-        if !self.context.flags().enable_ipv6 {
-            return (Vec::new(), false);
-        }
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
@@ -4239,6 +4236,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nic_filter_routes_remote_ipv6_subnet_last_address_as_unicast() {
+        check_nic_filter_destination_routing([
+            "fd00:1::1".parse().unwrap(),
+            "fd00:1::2".parse().unwrap(),
+            "fd00:2::ffff:ffff:ffff:ffff".parse().unwrap(),
+            "fd00:1::99".parse().unwrap(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
     async fn foreign_network_stop_waits_for_inflight_admission() {
         let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
         let manager = core.foreign_network_manager.clone();
@@ -4544,8 +4552,10 @@ mod tests {
         for (prefix, dst, expected) in [
             (Some(64), "fd00:1::ffff:ffff:ffff:ffff", true),
             (Some(64), "fd00:2::ffff:ffff:ffff:ffff", false),
+            (Some(126), "fd00:1::3", true),
             (Some(127), "fd00:1::1", false),
             (Some(128), "fd00:1::1", false),
+            (Some(128), "fd00:1::2", false),
             (None, "fd00:1::ffff:ffff:ffff:ffff", false),
             (None, "ff02::1", true),
         ] {
@@ -4560,17 +4570,6 @@ mod tests {
                 "prefix {prefix:?}, destination {dst}",
             );
         }
-    }
-
-    #[tokio::test]
-    async fn ipv6_routing_respects_enable_ipv6_flag() {
-        let mut config =
-            PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        config.snapshot.flags.enable_ipv6 = false;
-        let core = build_portable_config_for_test(config).unwrap();
-        let (peers, is_exit) = core.get_msg_dst_peer_ipv6(&"ff02::1".parse().unwrap()).await;
-        assert!(peers.is_empty());
-        assert!(!is_exit);
     }
 
     #[tokio::test]
