@@ -2722,13 +2722,10 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+        ipv6_addr.is_multicast()
+            || self.context.ipv6().is_some_and(|local| {
+                local.network_length() < 127 && *ipv6_addr == local.last_address()
+            })
     }
 
     fn select_ipv4_broadcast_peers<'a>(
@@ -4239,6 +4236,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nic_filter_routes_remote_ipv6_subnet_last_address_as_unicast() {
+        check_nic_filter_destination_routing([
+            "fd00:1::1".parse().unwrap(),
+            "fd00:1::2".parse().unwrap(),
+            "fd00:2::ffff:ffff:ffff:ffff".parse().unwrap(),
+            "fd00:1::99".parse().unwrap(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
     async fn foreign_network_stop_waits_for_inflight_admission() {
         let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
         let manager = core.foreign_network_manager.clone();
@@ -4533,6 +4541,31 @@ mod tests {
             assert_eq!(
                 core.outbound_packet_router
                     .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(64), "fd00:1::ffff:ffff:ffff:ffff", true),
+            (Some(64), "fd00:2::ffff:ffff:ffff:ffff", false),
+            (Some(126), "fd00:1::3", true),
+            (Some(127), "fd00:1::1", false),
+            (Some(128), "fd00:1::1", false),
+            (Some(128), "fd00:1::2", false),
+            (None, "fd00:1::ffff:ffff:ffff:ffff", false),
+            (None, "ff02::1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv6 =
+                prefix.map(|len| IpPrefix::new("fd00:1::1".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv6(&dst.parse().unwrap()),
                 expected,
                 "prefix {prefix:?}, destination {dst}",
             );
