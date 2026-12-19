@@ -27,7 +27,7 @@ use crate::{
     instance::test_instance::TestInstance as Instance,
     proto::api::config::InstanceConfigPatch,
     tests::three_node::{generate_secure_mode_config, generate_secure_mode_config_with_key},
-    tunnel::common::tests::wait_for_condition,
+    tunnel::common::tests::{wait_for_condition, wait_for_condition_named},
 };
 #[cfg(feature = "wireguard")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -136,9 +136,21 @@ async fn assert_ping_forwarded_by(
         .iter()
         .map(|inst| forwarded_data_packets(inst))
         .collect();
-    for _ in 0..3 {
-        assert!(ping_test(src_ns, dst_ip, None).await);
-    }
+    // A single reply can precede route convergence. Require three consecutive
+    // replies and keep the forwarder counters across all attempts.
+    wait_for_condition_named(
+        || async {
+            for _ in 0..3 {
+                if !ping_test(src_ns, dst_ip, None).await {
+                    return false;
+                }
+            }
+            true
+        },
+        Duration::from_secs(5),
+        "three consecutive ping replies on the selected forwarding path",
+    )
+    .await;
     wait_for_condition(
         || async { forwarded_data_packets(expected_forwarder) > expected_before },
         Duration::from_secs(5),
