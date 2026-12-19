@@ -435,6 +435,7 @@ pub(crate) async fn connect_with_etq1(
 //endregion
 
 const QUIC_ACCEPT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_SESSION_IDLE_GRACE: Duration = Duration::from_secs(2);
 
 struct ConnWrapper {
     conn: Connection,
@@ -540,6 +541,8 @@ async fn run_quic_accepted_session(
     let mut pending_incoming: Option<Incoming> = None;
     loop {
         tokio::select! {
+            // Prefer an incoming connection over a simultaneous idle deadline.
+            biased;
             Some(result) = complete_tasks.join_next(), if !complete_tasks.is_empty() => {
                 let result = match result {
                     Ok(result) => result,
@@ -589,6 +592,12 @@ async fn run_quic_accepted_session(
                     }
                 }
             }
+            // This endpoint belongs to one UDP session, not the listener.
+            // Drain all connections, then allow a short window for reuse.
+            _ = async {
+                endpoint.wait_idle().await;
+                tokio::time::sleep(QUIC_SESSION_IDLE_GRACE).await;
+            }, if pending_incoming.is_none() && complete_tasks.is_empty() => break,
         }
     }
 }
@@ -687,7 +696,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn accepted_udp_session_supports_multiple_quic_connections() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        exercise_shared_session(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_quic_session_releases_admission_after_last_connection() {
+        exercise_shared_session(true).await;
+    }
+
+    async fn exercise_shared_session(keep_accepting: bool) {
+        tokio::time::timeout(Duration::from_secs(12), async {
             let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
             let mut listener = new_runtime_udp_session_listener(
                 format!("quic://{bind_addr}").parse().unwrap(),
@@ -723,9 +741,8 @@ mod tests {
             let (first_accepted_tx, first_accepted_rx) = tokio::sync::oneshot::channel();
             let server_task = tokio::spawn(async move {
                 let session = listener.accept().await.unwrap();
-                let admission = ServerProtocolAdmissionController::new(1, 2)
-                    .try_admit()
-                    .unwrap();
+                let controller = ServerProtocolAdmissionController::new(1, 2);
+                let admission = controller.try_admit().unwrap();
                 let mut accepted = QuicAcceptedSession::new(session, local_url, admission).unwrap();
                 let first = accepted.accept().await.unwrap();
                 first_accepted_tx.send(()).unwrap();
@@ -740,7 +757,7 @@ mod tests {
                         .as_ref()
                         .map(|result| result.as_ref().map(|session| session.peer_addr()))
                 );
-                (first, second)
+                (first, second, accepted, controller, listener)
             });
 
             let first_connection = endpoint
@@ -768,7 +785,9 @@ mod tests {
                 .send(ZCPacket::new_with_payload(b"second QUIC connection ready"))
                 .await
                 .unwrap();
-            let (first_server, second_server) = server_task.await.unwrap();
+            let (first_server, second_server, accepted, controller, listener) =
+                server_task.await.unwrap();
+            let mut accepted = keep_accepting.then_some((accepted, listener));
 
             drop(first_send);
             drop(first_read);
@@ -779,6 +798,17 @@ mod tests {
             let mut recv = FramedReader::new(second_read, 4500);
             let ready = recv.next().await.unwrap().unwrap();
             assert_eq!(ready.payload(), b"second QUIC connection ready".as_slice());
+            if let Some((acceptor, _)) = &mut accepted {
+                assert!(
+                    tokio::time::timeout(
+                        QUIC_SESSION_IDLE_GRACE + Duration::from_millis(250),
+                        acceptor.accept()
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(controller.try_admit().is_none());
+            }
             second_send
                 .send(ZCPacket::new_with_payload(
                     b"second QUIC connection after first closed",
@@ -794,6 +824,18 @@ mod tests {
             echo_task.await.unwrap();
             second_connection.close(0u32.into(), b"second connection done");
             endpoint.close(0u32.into(), b"test done");
+            let Some((mut acceptor, _listener)) = accepted else {
+                return;
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), acceptor.accept()).await;
+            assert!(matches!(result, Ok(Err(TunnelError::Shutdown))));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while controller.try_admit().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("session permit retained");
         })
         .await
         .unwrap();
