@@ -130,7 +130,7 @@ impl ConfigServerEndpoint {
         }
 
         let mut connect_url = endpoint;
-        if !matches!(connect_url.scheme(), "ws" | "wss") {
+        if !matches!(connect_url.scheme(), "ws" | "wss" | "http" | "https") {
             connect_url.set_path("");
         }
         Ok(Self { connect_url, token })
@@ -675,11 +675,21 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_normalizes_non_websocket_paths() {
+    fn endpoint_strips_udp_path() {
         let endpoint =
             ConfigServerEndpoint::parse("udp://example.com/team%2Ftoken", |_| true).unwrap();
         assert_eq!(endpoint.token(), "team/token");
         assert_eq!(endpoint.connect_url().as_str(), "udp://example.com");
+    }
+
+    #[test]
+    fn endpoint_preserves_http_short_link_path_and_query() {
+        for scheme in ["http", "https"] {
+            let input = format!("{scheme}://example.com/join/team%2Ftoken?region=west");
+            let endpoint = ConfigServerEndpoint::parse(&input, |_| true).unwrap();
+            assert_eq!(endpoint.token(), "team/token");
+            assert_eq!(endpoint.connect_url().as_str(), input);
+        }
     }
 
     #[test]
