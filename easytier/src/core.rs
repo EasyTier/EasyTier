@@ -663,6 +663,10 @@ impl NetworkOptions {
                         format!("invalid virtual CIDR for vpn portal client {name}: {virtual_ip}")
                     })?,
                     groups: Vec::new(),
+                    public_key: None,
+                    preshared_key: None,
+                    full_tunnel: false,
+                    mtu: None,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

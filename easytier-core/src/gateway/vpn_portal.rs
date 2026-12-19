@@ -3,7 +3,8 @@
 mod runtime;
 
 pub use runtime::{
-    MAX_VPN_PORTAL_CLIENTS, PortalClientConfig, PortalClientConfigPlan, PortalClientInfoSnapshot,
-    PortalClientState, PortalHost, PortalInfoSnapshot, PortalListener, PortalModule,
-    PortalRuntimeConfig, PortalSession, validate_clients,
+    DEFAULT_MAGIC_DNS_IP, DEFAULT_WIREGUARD_MTU, MAX_VPN_PORTAL_CLIENTS, PortalClientConfig,
+    PortalClientConfigPlan, PortalClientInfoSnapshot, PortalClientState, PortalHost,
+    PortalInfoSnapshot, PortalListener, PortalModule, PortalRuntimeConfig, PortalSession,
+    validate_clients,
 };

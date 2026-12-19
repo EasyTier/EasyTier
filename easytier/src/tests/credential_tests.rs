@@ -725,6 +725,10 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
             name: "portal-client".to_owned(),
             virtual_ip: "10.154.0.10/24".parse().unwrap(),
             groups: Vec::new(),
+            public_key: None,
+            preshared_key: None,
+            full_tunnel: false,
+            mtu: None,
         }],
     });
     let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());

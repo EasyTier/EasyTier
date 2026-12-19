@@ -19,7 +19,8 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use easytier_core::gateway::vpn_portal::{PortalClientConfig, PortalSession};
-use rand::rngs::OsRng;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use tokio::{
     sync::{Mutex, mpsc, watch},
     task::JoinSet,
@@ -37,8 +38,11 @@ const PORTAL_PACKET_CAPACITY: usize = 128;
 #[derive(Clone)]
 pub(super) struct DerivedClient {
     pub(super) config: PortalClientConfig,
-    pub(super) wireguard_private: [u8; 32],
+    /// `None` when the client uses BYOK (`public_key` supplied by the client).
+    pub(super) wireguard_private: Option<[u8; 32]>,
     pub(super) wireguard_public: PublicKey,
+    /// Optional 32-byte preshared key for post-quantum HNDL protection.
+    pub(super) preshared_key: Option<[u8; 32]>,
 }
 
 struct PortalChannels {
@@ -407,13 +411,16 @@ impl PortalEngine {
         });
         ClientSession {
             generation,
-            identity_private_key: new_attached_identity_private_key(),
+            identity_private_key: derive_attached_identity_private_key(
+                &self.server_private.to_bytes(),
+                &slot.client.config.name,
+            ),
             endpoint: Some(Endpoint { socket, remote }),
             endpoint_updates,
             tunnel: Tunn::new(
                 self.server_private.clone(),
                 slot.client.wireguard_public,
-                None,
+                slot.client.preshared_key,
                 None,
                 slot.index,
                 Some(self.rate_limiter.clone()),
@@ -528,8 +535,18 @@ impl PortalEngine {
     }
 }
 
-fn new_attached_identity_private_key() -> [u8; 32] {
-    StaticSecret::random_from_rng(OsRng).to_bytes()
+pub(super) fn derive_attached_identity_private_key(
+    portal_private_key: &[u8; 32],
+    client_name: &str,
+) -> [u8; 32] {
+    let mut info = Vec::with_capacity(b"et-wg-attached-id-v1".len() + client_name.len());
+    info.extend_from_slice(b"et-wg-attached-id-v1");
+    info.extend_from_slice(client_name.as_bytes());
+    let hkdf = Hkdf::<Sha256>::new(None, portal_private_key);
+    let mut output = [0u8; 32];
+    hkdf.expand(&info, &mut output)
+        .expect("32-byte HKDF-SHA256 output is always valid");
+    output
 }
 
 fn is_handshake_initiation(packet: &[u8]) -> bool {
@@ -555,17 +572,28 @@ mod tests {
                 name: name.to_owned(),
                 virtual_ip: "10.82.0.2/24".parse().unwrap(),
                 groups: Vec::new(),
+                public_key: None,
+                preshared_key: None,
+                full_tunnel: false,
+                mtu: None,
             },
-            wireguard_private: secret.to_bytes(),
+            wireguard_private: Some(secret.to_bytes()),
             wireguard_public: PublicKey::from(&secret),
+            preshared_key: None,
         }
     }
 
     #[test]
-    fn attached_identity_is_unique_to_each_live_session() {
+    fn attached_identity_is_deterministic_per_client_across_reconnects() {
+        let portal_key = [42u8; 32];
+        let alice_first = derive_attached_identity_private_key(&portal_key, "alice");
+        let alice_second = derive_attached_identity_private_key(&portal_key, "alice");
+        let bob = derive_attached_identity_private_key(&portal_key, "bob");
+        assert_eq!(alice_first, alice_second);
+        assert_ne!(alice_first, bob);
         assert_ne!(
-            new_attached_identity_private_key(),
-            new_attached_identity_private_key()
+            alice_first,
+            derive_attached_identity_private_key(&[99u8; 32], "alice")
         );
     }
 

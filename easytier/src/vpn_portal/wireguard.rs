@@ -215,6 +215,10 @@ impl WireGuardPortalHost {
                     name: client.name.clone(),
                     virtual_ip: client.virtual_ip,
                     groups: client.groups.clone(),
+                    public_key: client.public_key.clone(),
+                    preshared_key: client.preshared_key.clone(),
+                    full_tunnel: client.full_tunnel,
+                    mtu: client.mtu,
                 };
                 clients.insert(client.name.clone(), derive_client(server_private, &client)?);
             }
@@ -305,12 +309,44 @@ impl WireGuardPortalHost {
     }
 }
 
+fn decode_key_32(encoded: &str, label: &str) -> anyhow::Result<[u8; 32]> {
+    let decoded = BASE64_STANDARD
+        .decode(encoded)
+        .with_context(|| format!("invalid base64 {label}"))?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{label} must be 32 bytes"))
+}
+
 fn derive_client(master: [u8; 32], client: &PortalClientConfig) -> anyhow::Result<DerivedClient> {
-    let wireguard_private = derive_named_key(&master, b"wireguard-client", &client.name)?;
+    let (wireguard_private, wireguard_public) =
+        match client.public_key.as_deref().filter(|key| !key.is_empty()) {
+            Some(encoded_public) => {
+                let public_bytes = decode_key_32(encoded_public, "WireGuard client public_key")?;
+                (None, PublicKey::from(public_bytes))
+            }
+            None => {
+                let private_bytes = derive_named_key(&master, b"wireguard-client", &client.name)?;
+                let public = PublicKey::from(&StaticSecret::from(private_bytes));
+                (Some(private_bytes), public)
+            }
+        };
+    let preshared_key = match client
+        .preshared_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        Some(encoded_psk) => Some(decode_key_32(
+            encoded_psk,
+            "WireGuard client preshared_key",
+        )?),
+        None => None,
+    };
     Ok(DerivedClient {
         config: client.clone(),
         wireguard_private,
-        wireguard_public: PublicKey::from(&StaticSecret::from(wireguard_private)),
+        wireguard_public,
+        preshared_key,
     })
 }
 fn secondary_ipv6_bind_address(address: SocketAddr, primary_port: u16) -> Option<SocketAddr> {
@@ -369,6 +405,16 @@ impl PortalHost for WireGuardPortalHost {
     }
 
     fn render_client_config(&self, plan: &PortalClientConfigPlan) -> String {
+        self.render_config(plan, false)
+    }
+
+    fn render_client_config_with_secrets(&self, plan: &PortalClientConfigPlan) -> String {
+        self.render_config(plan, true)
+    }
+}
+
+impl WireGuardPortalHost {
+    fn render_config(&self, plan: &PortalClientConfigPlan, include_secrets: bool) -> String {
         let setup = self
             .setup
             .as_ref()
@@ -378,14 +424,44 @@ impl PortalHost for WireGuardPortalHost {
             return String::new();
         };
         let endpoint = &plan.listener_url[url::Position::BeforeHost..url::Position::AfterPort];
-        format!(
-            "[Interface]\nPrivateKey = {}\nAddress = {}/32\n\n[Peer]\nPublicKey = {}\nAllowedIPs = {}\nEndpoint = {} # replace wildcard with the public address\nPersistentKeepalive = 25\n",
-            BASE64_STANDARD.encode(client.wireguard_private),
+        let private_key_value = match client.wireguard_private {
+            None => "<YOUR_CLIENT_PRIVATE_KEY>".to_owned(),
+            Some(key) if include_secrets => BASE64_STANDARD.encode(key),
+            Some(_) => "<REDACTED>".to_owned(),
+        };
+        let mut allowed_ips = plan.allowed_ips.clone();
+        if (plan.full_tunnel || client.config.full_tunnel)
+            && !allowed_ips.iter().any(|cidr| cidr == "0.0.0.0/0")
+        {
+            allowed_ips.push("0.0.0.0/0".to_owned());
+        }
+        let mtu = client.config.mtu.unwrap_or(plan.mtu);
+        let mut out = format!(
+            "[Interface]\nPrivateKey = {private_key_value}\nAddress = {}/32\n",
             plan.address,
+        );
+        if let Some(dns) = plan.dns {
+            out.push_str(&format!("DNS = {dns}\n"));
+        }
+        out.push_str(&format!("MTU = {mtu}\n\n[Peer]\n"));
+        out.push_str(&format!(
+            "PublicKey = {}\n",
             BASE64_STANDARD.encode(setup.server_public.as_bytes()),
-            plan.allowed_ips.join(", "),
+        ));
+        if let Some(psk) = client.preshared_key {
+            let psk_value = if include_secrets {
+                BASE64_STANDARD.encode(psk)
+            } else {
+                "<REDACTED>".to_owned()
+            };
+            out.push_str(&format!("PresharedKey = {psk_value}\n"));
+        }
+        out.push_str(&format!(
+            "AllowedIPs = {}\nEndpoint = {} # replace wildcard with the public address\nPersistentKeepalive = 25\n",
+            allowed_ips.join(", "),
             endpoint,
-        )
+        ));
+        out
     }
 }
 
@@ -571,5 +647,194 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("UDP receive failed"));
+    }
+
+    fn test_host_with_clients(
+        server_key: [u8; 32],
+        clients: Vec<easytier_core::config::toml::VpnPortalClientConfig>,
+    ) -> Arc<WireGuardPortalHost> {
+        let global_ctx = Arc::new(crate::common::global_ctx::GlobalCtx::new(
+            crate::common::config::TomlConfigLoader::default(),
+        ));
+        WireGuardPortalHost::new(
+            global_ctx,
+            VpnPortalConfig {
+                enabled: Some(true),
+                wireguard_listen: "0.0.0.0:51820".parse().unwrap(),
+                wireguard_private_key: Some(BASE64_STANDARD.encode(server_key)),
+                clients,
+            },
+        )
+    }
+
+    #[test]
+    fn byok_public_key_mode_never_derives_private_key_and_renders_placeholder() {
+        let client_secret = StaticSecret::from([33u8; 32]);
+        let client_public = PublicKey::from(&client_secret);
+        let client_public_b64 = BASE64_STANDARD.encode(client_public.as_bytes());
+        let host = test_host_with_clients(
+            [9u8; 32],
+            vec![easytier_core::config::toml::VpnPortalClientConfig {
+                name: "byok-laptop".to_owned(),
+                virtual_ip: "10.144.144.10/24".parse().unwrap(),
+                groups: Vec::new(),
+                public_key: Some(client_public_b64),
+                preshared_key: None,
+                full_tunnel: false,
+                mtu: None,
+            }],
+        );
+        let setup = host.setup.as_ref().unwrap();
+        let derived = setup
+            .clients
+            .read()
+            .unwrap()
+            .get("byok-laptop")
+            .unwrap()
+            .clone();
+        assert!(derived.wireguard_private.is_none());
+        assert_eq!(
+            derived.wireguard_public.as_bytes(),
+            client_public.as_bytes()
+        );
+
+        let plan = PortalClientConfigPlan {
+            name: "byok-laptop".to_owned(),
+            address: "10.144.144.10".parse().unwrap(),
+            allowed_ips: vec!["10.144.144.0/24".to_owned()],
+            listener_url: "wg://0.0.0.0:51820".parse().unwrap(),
+            dns: Some("100.100.100.101".parse().unwrap()),
+            mtu: 1320,
+            full_tunnel: false,
+        };
+        let redacted = host.render_client_config(&plan);
+        let exported = host.render_client_config_with_secrets(&plan);
+        assert!(redacted.contains("PrivateKey = <YOUR_CLIENT_PRIVATE_KEY>"));
+        assert!(exported.contains("PrivateKey = <YOUR_CLIENT_PRIVATE_KEY>"));
+        assert!(!exported.contains(&BASE64_STANDARD.encode(client_secret.to_bytes())));
+    }
+
+    #[test]
+    fn read_only_config_redacts_secrets_while_privileged_export_includes_them() {
+        let psk = [55u8; 32];
+        let psk_b64 = BASE64_STANDARD.encode(psk);
+        let server_key = [12u8; 32];
+        let host = test_host_with_clients(
+            server_key,
+            vec![easytier_core::config::toml::VpnPortalClientConfig {
+                name: "phone".to_owned(),
+                virtual_ip: "10.144.144.11/24".parse().unwrap(),
+                groups: Vec::new(),
+                public_key: None,
+                preshared_key: Some(psk_b64.clone()),
+                full_tunnel: true,
+                mtu: None,
+            }],
+        );
+        let plan = PortalClientConfigPlan {
+            name: "phone".to_owned(),
+            address: "10.144.144.11".parse().unwrap(),
+            allowed_ips: vec!["10.144.144.0/24".to_owned()],
+            listener_url: "wg://0.0.0.0:51820".parse().unwrap(),
+            dns: Some("100.100.100.101".parse().unwrap()),
+            mtu: 1320,
+            full_tunnel: true,
+        };
+
+        let read_only = host.render_client_config(&plan);
+        assert!(read_only.contains("PrivateKey = <REDACTED>"));
+        assert!(read_only.contains("PresharedKey = <REDACTED>"));
+        assert!(!read_only.contains(&psk_b64));
+        assert!(read_only.contains("DNS = 100.100.100.101"));
+        assert!(read_only.contains("MTU = 1320"));
+        assert!(read_only.contains("0.0.0.0/0"));
+
+        let privileged = host.render_client_config_with_secrets(&plan);
+        let expected_client_priv =
+            derive_named_key(&server_key, b"wireguard-client", "phone").unwrap();
+        assert!(privileged.contains(&format!(
+            "PrivateKey = {}",
+            BASE64_STANDARD.encode(expected_client_priv)
+        )));
+        assert!(privileged.contains(&format!("PresharedKey = {psk_b64}")));
+        assert!(!privileged.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn preshared_key_is_enforced_by_wireguard_tunn() {
+        let server_secret = StaticSecret::from([21u8; 32]);
+        let server_public = PublicKey::from(&server_secret);
+        let client_secret = StaticSecret::from([22u8; 32]);
+        let client_public = PublicKey::from(&client_secret);
+        let psk = [0xABu8; 32];
+
+        let cfg = PortalClientConfig {
+            name: "pq-client".to_owned(),
+            virtual_ip: "10.144.144.12/24".parse().unwrap(),
+            groups: Vec::new(),
+            public_key: Some(BASE64_STANDARD.encode(client_public.as_bytes())),
+            preshared_key: Some(BASE64_STANDARD.encode(psk)),
+            full_tunnel: false,
+            mtu: Some(1280),
+        };
+        let derived = derive_client(server_secret.to_bytes(), &cfg).unwrap();
+        assert_eq!(derived.preshared_key, Some(psk));
+
+        let mut server_tunn = boringtun::noise::Tunn::new(
+            server_secret.clone(),
+            derived.wireguard_public,
+            derived.preshared_key,
+            None,
+            1,
+            None,
+        );
+        let mut client_matching = boringtun::noise::Tunn::new(
+            client_secret.clone(),
+            server_public,
+            Some(psk),
+            None,
+            2,
+            None,
+        );
+        let mut client_no_psk =
+            boringtun::noise::Tunn::new(client_secret, server_public, None, None, 3, None);
+
+        // Handshake with matching PSK completes.
+        let mut init_buf = [0u8; 256];
+        let boringtun::noise::TunnResult::WriteToNetwork(init_pkt) =
+            client_matching.format_handshake_initiation(&mut init_buf, false)
+        else {
+            panic!("expected handshake initiation");
+        };
+        let mut resp_buf = [0u8; 256];
+        let boringtun::noise::TunnResult::WriteToNetwork(resp_pkt) =
+            server_tunn.decapsulate(None, init_pkt, &mut resp_buf)
+        else {
+            panic!("expected handshake response");
+        };
+        let mut done_buf = [0u8; 256];
+        assert!(matches!(
+            client_matching.decapsulate(None, resp_pkt, &mut done_buf),
+            boringtun::noise::TunnResult::WriteToNetwork(_) | boringtun::noise::TunnResult::Done
+        ));
+
+        // Handshake without PSK fails to verify the response from server with PSK.
+        let mut bad_init = [0u8; 256];
+        let boringtun::noise::TunnResult::WriteToNetwork(bad_init_pkt) =
+            client_no_psk.format_handshake_initiation(&mut bad_init, false)
+        else {
+            panic!("expected handshake initiation");
+        };
+        let mut bad_resp = [0u8; 256];
+        let boringtun::noise::TunnResult::WriteToNetwork(bad_resp_pkt) =
+            server_tunn.decapsulate(None, bad_init_pkt, &mut bad_resp)
+        else {
+            panic!("expected handshake response");
+        };
+        let mut verify_buf = [0u8; 256];
+        assert!(matches!(
+            client_no_psk.decapsulate(None, bad_resp_pkt, &mut verify_buf),
+            boringtun::noise::TunnResult::Err(_)
+        ));
     }
 }
