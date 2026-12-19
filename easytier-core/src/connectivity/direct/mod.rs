@@ -15,7 +15,7 @@ use url::{Host, Url};
 
 use crate::{
     config::PeerId,
-    connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
+    connectivity::hole_punch::policy::should_p2p_with_peer,
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
@@ -240,23 +240,17 @@ where
     }
 
     pub fn run_as_server(&self) {
-        self.data
-            .peer_manager
-            .get_peer_rpc_mgr()
-            .rpc_server()
-            .registry()
-            .register(
-                GeneratedDirectConnectorRpcServer::new(
-                    DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
-                        self.data.host.clone(),
-                        Some(Arc::downgrade(&self.data.peer_manager)),
-                        self.data.running_listeners.clone(),
-                        self.data.options.udp_bind.context.clone(),
-                        Some(self.data.stun.clone()),
-                    ),
+        self.data.peer_manager.register_p2p_rpc_service(
+            GeneratedDirectConnectorRpcServer::new(
+                DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
+                    self.data.host.clone(),
+                    Some(Arc::downgrade(&self.data.peer_manager)),
+                    self.data.running_listeners.clone(),
+                    self.data.options.udp_bind.context.clone(),
+                    Some(self.data.stun.clone()),
                 ),
-                self.data.peer_manager.network_name(),
-            );
+            ),
+        );
     }
 
     pub fn run_as_client(&self) {
@@ -332,21 +326,13 @@ where
             .await
             .into_iter()
             .filter(|route| {
-                let static_allowed = should_background_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.lazy_p2p,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                );
-                let dynamic_allowed = should_try_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
+                    && should_p2p_with_peer(
+                        &policy,
+                        route.feature_flag.as_ref(),
+                        data.options.allow_public_server,
+                        data.peer_manager.has_recent_traffic(route.peer_id, now),
+                    )
                     && !data.peer_manager.has_directly_connected_conn(route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)
             })

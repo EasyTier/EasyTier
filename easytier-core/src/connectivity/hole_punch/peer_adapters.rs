@@ -179,10 +179,7 @@ impl HolePunchRpcRegistry for PeerManagerCore {
     where
         H: Handler<Controller = BaseController>,
     {
-        PeerManagerCore::get_peer_rpc_mgr(self)
-            .rpc_server()
-            .registry()
-            .register(service, PeerManagerCore::network_name(self));
+        self.register_p2p_rpc_service(service);
     }
 
     fn unregister_rpc_service<H>(&self, service: H)

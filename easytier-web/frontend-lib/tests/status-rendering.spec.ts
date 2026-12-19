@@ -22,6 +22,7 @@ async function render(localStun: unknown, peerStun: unknown, lossRate?: number) 
         version: 'test',
         peer_id: 1,
         stun_info: localStun,
+        feature_flag: { p2p_zones: 'zone-a,zone-b' },
       },
       peer_route_pairs: [{
         route: {
@@ -29,6 +30,7 @@ async function render(localStun: unknown, peerStun: unknown, lossRate?: number) 
           version: 'test',
           cost: 1,
           stun_info: peerStun,
+          feature_flag: { p2p_zones: 'zone-peer' },
         },
         peer: {
           conns: [{
@@ -63,6 +65,8 @@ describe('status protobuf JSON rendering', () => {
     expect(rows[0].text()).not.toContain('0%')
     expect(rows[1].text()).toContain('Port Restricted')
     expect(rows[1].text()).toContain('0%')
+    expect(rows[0].text()).toContain('zone-a,zone-b')
+    expect(rows[1].text()).toContain('zone-peer')
     await wrapper.findAll('button').find(button => button.text() === 'show_node_details')!.trigger('click')
     expect(wrapper.text()).toContain('UDP NAT Type: Full Cone')
     expect(wrapper.text()).not.toContain('UDP NAT Type: undefined')

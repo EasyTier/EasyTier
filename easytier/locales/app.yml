@@ -191,6 +191,9 @@ core_clap:
   need_p2p:
     en: "announce that other peers should proactively establish p2p connections to this node even when they enable lazy-p2p"
     zh-CN: "声明即使其他节点启用了 lazy-p2p，也应主动与当前节点建立P2P连接"
+  p2p_zones:
+    en: "comma-separated zones for automatic P2P (default: main). Nodes only start automatic P2P with peers sharing a zone; manual peers and relaying are unaffected."
+    zh-CN: "以逗号分隔的自动 P2P 区域（默认：main）。节点仅与共享至少一个区域的对等节点自动建立 P2P；手动连接和中转不受影响。"
   disable_tcp_hole_punching:
     en: "disable tcp hole punching"
     zh-CN: "禁用TCP打洞功能"

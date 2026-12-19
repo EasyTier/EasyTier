@@ -30,6 +30,7 @@ use crate::{
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
         toml::ManagedCredentialConfig,
     },
+    connectivity::hole_punch::policy::share_p2p_zone,
     events::CoreEventSink,
     foundation::task::ExternalTaskSignal,
     host::packet::{HostPacket, HostPacketSender},
@@ -39,6 +40,12 @@ use crate::{
     },
     proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
     proto::core_peer::peer::{ListPublicIpv6InfoResponse, PeerConnInfo, Route as CoreRoute},
+    proto::rpc_types::{
+        self,
+        controller::{BaseController, Controller as _},
+        descriptor::ServiceDescriptor,
+        handler::Handler,
+    },
     tunnel::{
         Tunnel, TunnelError,
         encrypt::{
@@ -783,6 +790,44 @@ pub struct PeerManagerCore {
     counters: PeerManagerTrafficCounters,
 }
 
+#[derive(Clone)]
+struct P2pZoneGuardedHandler<H> {
+    inner: H,
+    context: Weak<CorePeerContext>,
+    route: Weak<dyn Route + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl<H> Handler for P2pZoneGuardedHandler<H>
+where
+    H: Handler<Controller = BaseController>,
+{
+    type Descriptor = H::Descriptor;
+    type Controller = BaseController;
+
+    async fn call(
+        &self,
+        ctrl: Self::Controller,
+        method: <Self::Descriptor as ServiceDescriptor>::Method,
+        input: bytes::Bytes,
+    ) -> rpc_types::error::Result<bytes::Bytes> {
+        if let Some(peer_id) = ctrl.get_from_peer_id() {
+            let (Some(context), Some(route)) = (self.context.upgrade(), self.route.upgrade())
+            else {
+                return Err(anyhow::anyhow!("peer manager is shutting down").into());
+            };
+            let info = route.get_peer_info(peer_id).await.unwrap_or_default();
+            let zones = info.feature_flag.unwrap_or_default().p2p_zones;
+            if !share_p2p_zone(&context.flags().p2p_zones, &zones) {
+                return Err(
+                    anyhow::anyhow!("peer {} does not share a p2p zone", peer_id).into(),
+                );
+            }
+        }
+        self.inner.call(ctrl, method, input).await
+    }
+}
+
 fn check_resolved_remote_addr_not_from_virtual_network(
     context: &ArcPeerContext,
     resolved_remote_addr: Option<ProtoUrl>,
@@ -1161,6 +1206,22 @@ impl PeerManagerCore {
         self.my_peer_id
     }
 
+    /// Registers an automatic-P2P RPC service guarded by `p2p_zones`.
+    pub fn register_p2p_rpc_service<H>(&self, service: H)
+    where
+        H: Handler<Controller = BaseController>,
+    {
+        let guarded = P2pZoneGuardedHandler {
+            inner: service,
+            context: Arc::downgrade(&self.context),
+            route: Arc::downgrade(&self.route),
+        };
+        self.peer_rpc_mgr
+            .rpc_server()
+            .registry()
+            .register(guarded, &self.network_name);
+    }
+
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
         self.context.credential_manager()
     }
@@ -1505,6 +1566,7 @@ impl PeerManagerCore {
             lazy_p2p: flags.lazy_p2p,
             disable_p2p: flags.disable_p2p,
             need_p2p: flags.need_p2p,
+            p2p_zones: flags.p2p_zones,
         }
     }
 
