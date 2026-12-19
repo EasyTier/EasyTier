@@ -345,6 +345,71 @@ fn ordinary_routes_keep_legacy_weights_until_an_overlay_is_reachable() {
 }
 
 #[tokio::test]
+async fn redundant_release_requires_direct_route_and_closes_exact_connection() {
+    let source = Device::start(1, false).await;
+    let target = Device::start(2, false).await;
+    let no_alternative = Device::start(3, false).await;
+    let first = source.connect_overlay(&target).await;
+    let second = source.connect_overlay(&target).await;
+    let retained = source.connect_overlay(&no_alternative).await;
+    let peer = target.overlay.peer_id();
+    let retained_peer = no_alternative.overlay.peer_id();
+
+    assert_eq!(
+        source
+            .ingress
+            .release_redundant(&[(peer, first), (retained_peer, retained)])
+            .await,
+        0
+    );
+    source.connect_direct(&target).await;
+    let owner = target.core.my_peer_id();
+    wait_until(async || {
+        source.core.get_route().get_next_hop(owner).await == Some(owner)
+            && source.core.has_directly_connected_conn(owner)
+    })
+    .await;
+
+    assert_eq!(
+        source
+            .ingress
+            .release_redundant(&[(peer, uuid::Uuid::new_v4())])
+            .await,
+        0
+    );
+    assert_eq!(
+        source
+            .ingress
+            .release_redundant(&[(peer, first), (retained_peer, retained)])
+            .await,
+        1
+    );
+    wait_until(async || {
+        let conns = source
+            .overlay
+            .node
+            .peers
+            .list_peer_conns(peer)
+            .await
+            .unwrap();
+        conns.len() == 1 && conns[0].conn_id == second.to_string()
+    })
+    .await;
+    let conns = source
+        .overlay
+        .node
+        .peers
+        .list_peer_conns(retained_peer)
+        .await
+        .unwrap();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].conn_id, retained.to_string());
+    source.stop().await;
+    target.stop().await;
+    no_alternative.stop().await;
+}
+
+#[tokio::test]
 async fn six_nodes_share_routes_and_switch_actual_traffic() {
     let source = Device::start(1, false).await;
     let mut bridge = Device::start(2, false).await;
