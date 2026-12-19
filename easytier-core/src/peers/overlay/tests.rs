@@ -344,6 +344,118 @@ fn ordinary_routes_keep_legacy_weights_until_an_overlay_is_reachable() {
     );
 }
 
+#[cfg(feature = "derp")]
+#[tokio::test(start_paused = true)]
+async fn a_stalled_direct_connection_loses_eligibility_before_it_closes() {
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let source = Device::start(1, false).await;
+    let target = Device::start(2, false).await;
+    let overlay = (
+        target.overlay.peer_id(),
+        source.connect_overlay(&target).await,
+    );
+    let (client, server) = create_ring_tunnel_pair();
+    let (stream, sink) = client.split();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let drop_rx = stalled.clone();
+    let stream = stream.filter_map(move |packet| {
+        std::future::ready((!drop_rx.load(Ordering::Relaxed)).then_some(packet))
+    });
+    let tunnel = crate::tunnel::wrapper::TunnelWrapper::new(stream, sink, client.info());
+    let (sent, received) = tokio::join!(
+        source.core.add_client_tunnel(Box::new(tunnel)),
+        target.core.add_tunnel_as_server(server)
+    );
+    sent.unwrap();
+    received.unwrap();
+    let ingress = &source.ingress;
+    wait_until(async || ingress.direct_path(overlay).await.is_some()).await;
+    let mut path = ingress.direct_path(overlay).await.unwrap();
+    wait_until(async || path.stable(ingress, Duration::from_secs(1))).await;
+    stalled.store(true, Ordering::Relaxed);
+    assert!(!path.confirmed(ingress));
+    sleep(Duration::from_secs(4)).await;
+    assert!(
+        source
+            .core
+            .has_directly_connected_conn(target.core.my_peer_id())
+    );
+    assert!(!path.confirmed(ingress));
+    assert!(!path.stable(ingress, Duration::from_secs(3)));
+    assert!(source.overlay.neighbors().await.contains(&overlay.0));
+    source.stop().await;
+    target.stop().await;
+}
+
+#[cfg(feature = "derp")]
+#[tokio::test]
+async fn redundant_release_requires_direct_route_and_closes_exact_connection() {
+    let source = Device::start(1, false).await;
+    let target = Device::start(2, false).await;
+    let no_alternative = Device::start(3, false).await;
+    let first = source.connect_overlay(&target).await;
+    let second = source.connect_overlay(&target).await;
+    let retained = source.connect_overlay(&no_alternative).await;
+    let peer = target.overlay.peer_id();
+    let retained_peer = no_alternative.overlay.peer_id();
+
+    let ingress = &source.ingress;
+    assert!(ingress.direct_path((peer, first)).await.is_none());
+    assert!(
+        ingress
+            .direct_path((retained_peer, retained))
+            .await
+            .is_none()
+    );
+    source.connect_direct(&target).await;
+    let owner = target.core.my_peer_id();
+    wait_until(async || {
+        source.core.get_route().get_next_hop(owner).await == Some(owner)
+            && source.core.has_directly_connected_conn(owner)
+    })
+    .await;
+
+    assert!(
+        ingress
+            .direct_path((peer, uuid::Uuid::new_v4()))
+            .await
+            .is_none()
+    );
+    let path = ingress.direct_path((peer, first)).await.unwrap();
+    assert!(!path.stable(ingress, Duration::from_secs(1)));
+    wait_until(async || path.stable(ingress, Duration::from_secs(1))).await;
+    assert!(ingress.direct_route(&path, Some((peer, first))).await);
+    assert!(ingress.retire((peer, first)));
+    assert!(!ingress.direct_route(&path, Some((peer, first))).await);
+    source.core.get_peer_map().close_peer(owner).await.unwrap();
+    source.connect_direct(&target).await;
+    assert!(!path.stable(ingress, Duration::from_secs(1)));
+    wait_until(async || {
+        let conns = source
+            .overlay
+            .node
+            .peers
+            .list_peer_conns(peer)
+            .await
+            .unwrap();
+        conns.len() == 1 && conns[0].conn_id == second.to_string()
+    })
+    .await;
+    let conns = source
+        .overlay
+        .node
+        .peers
+        .list_peer_conns(retained_peer)
+        .await
+        .unwrap();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].conn_id, retained.to_string());
+    source.stop().await;
+    target.stop().await;
+    no_alternative.stop().await;
+}
+
 #[tokio::test]
 async fn six_nodes_share_routes_and_switch_actual_traffic() {
     let source = Device::start(1, false).await;
