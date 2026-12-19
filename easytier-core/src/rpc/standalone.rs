@@ -78,13 +78,12 @@ where
 
     async fn serve_loop(
         listener: &mut L,
+        client_tasks: &mut JoinSet<()>,
         inflight: Arc<AtomicU32>,
         registry: Arc<ServiceRegistry>,
         hook: Arc<dyn RpcServerHook>,
         rx_timeout: Option<Duration>,
     ) -> Result<(), Error> {
-        let mut client_tasks = JoinSet::new();
-
         loop {
             let accepted = {
                 let accept = listener.accept();
@@ -131,9 +130,12 @@ where
     ) where
         G: Send + 'static,
     {
+        // Existing clients must still run their disconnect hooks after an accept error.
+        let mut client_tasks = JoinSet::new();
         loop {
             let ret = Self::serve_loop(
                 &mut bound_listener.listener,
+                &mut client_tasks,
                 inflight_server.clone(),
                 registry.clone(),
                 hook.clone(),
@@ -612,6 +614,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hook.connected.load(Ordering::Relaxed), 1);
+
+        drop(client);
+        timeout(Duration::from_secs(1), async {
+            while server.inflight_server() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hook.disconnected.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn accept_error_preserves_existing_client_until_disconnect() {
+        let (sender, receiver) = mpsc::channel(1);
+        let tracker = Arc::new(AcceptTracker::default());
+        let hook = Arc::new(CountingHook::default());
+        let mut server = StandAloneServer::new(TestListener {
+            accepted: receiver,
+            accept_tracker: Some(tracker.clone()),
+        });
+        server.set_hook(hook.clone());
+        server.serve().await.unwrap();
+
+        let (client, accepted) = create_ring_tunnel_pair();
+        sender.send(accepted).await.unwrap();
+        // The second accept fails when the channel closes. Wait for the retry.
+        drop(sender);
+        timeout(Duration::from_secs(5), async {
+            while tracker.started.load(Ordering::Relaxed) < 3 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.inflight_server(), 1);
+        assert_eq!(hook.disconnected.load(Ordering::Relaxed), 0);
 
         drop(client);
         timeout(Duration::from_secs(1), async {
