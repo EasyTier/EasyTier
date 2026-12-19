@@ -686,6 +686,27 @@ where
     }
 }
 
+/// Sample each destination on the same candidate before handing receive ownership to the puncher.
+pub(crate) async fn sample_udp_mappings<S: VirtualUdpSocket>(
+    socket: Arc<S>,
+    servers: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut clients = StunClientBuilder::new(socket);
+    let probes = servers.iter().map(|server| {
+        let mut client = clients.new_stun_client(*server);
+        client.resp_timeout = Duration::from_millis(600);
+        client.bind_request(false, false)
+    });
+    let replies = futures::future::join_all(probes).await;
+    clients.stop().await;
+    replies
+        .into_iter()
+        .flatten()
+        .filter(|r| r.recv_from_addr == r.stun_server_addr)
+        .filter_map(|r| r.mapped_socket_addr)
+        .collect()
+}
+
 pub(super) async fn udp_bind_request<S>(
     socket: Arc<S>,
     stun_server: SocketAddr,

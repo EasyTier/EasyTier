@@ -32,6 +32,7 @@
 ### Advanced Capabilities
 
 - 🔌 **Efficient NAT Traversal**: Supports UDP and IPv6 traversal, works with NAT4-NAT4 networks  
+  - [UDP hole punching on networks with multiple Internet uplinks](docs/udp-hole-punching.md)
 - 🌐 **Subnet Proxy**: Nodes can share subnets for other nodes to access  
 - 🔄 **Intelligent Routing**: Latency priority and automatic route selection for best network experience  
 - ⚡ **High Performance**: Zero-copy throughout the entire link, supports TCP/UDP/WSS/WG protocols  
