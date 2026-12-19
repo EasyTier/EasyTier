@@ -160,7 +160,8 @@ impl Session {
             if now >= reset {
                 reset = now + Duration::from_secs(1);
                 budget = 32;
-                self.links.retain(|_, link| !link.sender.is_closed());
+                self.links
+                    .retain(|_, link| !link.sender.is_closed() || link.connection.is_none());
                 self.release_pressure(now).await;
                 self.offers.retain(|_, offer| offer.expires > now);
             }
@@ -546,6 +547,66 @@ mod tests {
         left.stop().await;
         right.stop().await;
         no_alternative.stop().await;
+    }
+
+    #[tokio::test]
+    async fn derp_cleanup_retains_closed_pending_link_until_admission_completes() {
+        let device = super::super::tests::device(1).await;
+        let network = &device.network;
+        let admission = network.admission.clone();
+        let (sender, _sent) = mpsc::channel(16);
+        let mut session = Session::new(network, sender);
+        let pending = [200; 32];
+        let authenticated = [201; 32];
+        for (source, connection) in [
+            (pending, None),
+            (authenticated, Some((42, uuid::Uuid::new_v4()))),
+        ] {
+            let reservation = admission.reserve(source).unwrap();
+            let mut member = reservation.member;
+            if connection.is_some() {
+                member.mark_authenticated();
+            }
+            let (sender, receiver) = mpsc::channel(1);
+            drop(receiver);
+            session.links.insert(
+                source,
+                Link {
+                    member,
+                    sender,
+                    connection,
+                },
+            );
+        }
+        session
+            .admissions
+            .spawn(async move { (pending, Ok::<_, anyhow::Error>((42, uuid::Uuid::new_v4()))) });
+        let (_inbox_sender, inbox) = mpsc::channel(1);
+        let (_hello_sender, hellos) = mpsc::channel(1);
+        let (discovery, discovery_receiver) = watch::channel(301);
+        let running =
+            tokio::spawn(session.run(inbox, hellos, watch::channel(0).1, 301, discovery_receiver));
+
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                {
+                    let state = admission.state.lock().unwrap();
+                    if state.pending == 0
+                        && state.members.contains(&pending)
+                        && !state.members.contains(&authenticated)
+                    {
+                        break;
+                    }
+                }
+                assert!(!running.is_finished());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(discovery);
+        running.await.unwrap();
+        device.stop().await;
     }
 
     #[tokio::test(start_paused = true)]
