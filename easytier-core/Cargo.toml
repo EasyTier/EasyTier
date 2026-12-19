@@ -55,7 +55,7 @@ prost.workspace = true
 prost-types.workspace = true
 rand.workspace = true
 quanta.workspace = true
-ring = { version = "0.17", optional = true }
+ring = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 serde = { workspace = true, features = ["derive"] }
@@ -101,7 +101,7 @@ openssl = { version = "0.10", optional = true, features = ["vendored"] }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom-02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
 getrandom-03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"] }
-ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"], optional = true }
+ring = { workspace = true, features = ["wasm32_unknown_unknown_js"], optional = true }
 rustls-pki-types = { version = "1.15.1", features = ["web"], optional = true }
 uuid = { workspace = true, features = ["js"] }
 wasm-bindgen = "0.2"
