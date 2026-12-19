@@ -1,8 +1,0 @@
-{
-  "Regions": {
-    "301": { "RegionID": 301, "RegionCode": "nyc", "Nodes": [{ "RegionID": 301, "HostName": "tc301a.ipn.dev" }] },
-    "302": { "RegionID": 302, "RegionCode": "sfo", "Nodes": [{ "RegionID": 302, "HostName": "tc302a.ipn.dev" }] },
-    "303": { "RegionID": 303, "RegionCode": "fra", "Nodes": [{ "RegionID": 303, "HostName": "tc303a.ipn.dev" }] },
-    "304": { "RegionID": 304, "RegionCode": "tok", "Nodes": [{ "RegionID": 304, "HostName": "tc304a.ipn.dev" }] }
-  }
-}

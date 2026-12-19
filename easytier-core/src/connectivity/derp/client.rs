@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -6,7 +6,7 @@ use crypto_box::{
     PublicKey, SalsaBox, SecretKey,
     aead::{Aead, AeadCore, OsRng},
 };
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::Empty;
 use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,96 +46,56 @@ pub struct Dialer<H> {
 #[async_trait::async_trait]
 pub(super) trait RelayConnector: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
-    async fn fetch_map(&self, url: &Url) -> Result<Bytes>;
-    async fn connect(&self, url: &Url, key: &SecretKey) -> Result<Self::Stream>;
-}
-
-impl<H: VirtualTcpSocketFactory> Dialer<H> {
-    async fn request(
-        &self,
-        url: &Url,
-        upgrade: bool,
-    ) -> Result<(
-        hyper::Response<hyper::body::Incoming>,
-        AbortOnDropHandle<hyper::Result<()>>,
-    )> {
-        ensure!(url.scheme() == "https", "DERP requires HTTPS");
-        let addresses =
-            resolve_url_addrs(url, 443, self.bind.context.clone(), self.dns.as_ref()).await?;
-        let mut connected = None;
-        for address in addresses.into_iter().take(8) {
-            let dial = connect_tcp(
-                self.host.clone(),
-                address,
-                Vec::new(),
-                self.bind.clone(),
-                TcpSocketPurpose::ManualConnect,
-            );
-            if let Ok(Ok(socket)) = timeout(Duration::from_secs(3), dial).await {
-                connected = Some(socket);
-                break;
-            }
-        }
-        let tls = connect_tls(url, connected.context("cannot connect to DERP host")?).await?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-        let task = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
-        let mut request = Request::get(&url[url::Position::BeforePath..url::Position::AfterQuery])
-            .header(
-                header::HOST,
-                &url[url::Position::BeforeHost..url::Position::AfterPort],
-            );
-        if upgrade {
-            request = request
-                .header(header::CONNECTION, "Upgrade")
-                .header(header::UPGRADE, "DERP");
-        }
-        Ok((
-            sender
-                .send_request(request.body(Empty::<Bytes>::new())?)
-                .await?,
-            task,
-        ))
-    }
+    async fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>>;
+    async fn open(&self, url: &Url, address: SocketAddr) -> Result<(Self::Stream, Key)>;
 }
 
 #[async_trait::async_trait]
 impl<H: VirtualTcpSocketFactory> RelayConnector for Dialer<H> {
     type Stream = TokioIo<hyper::upgrade::Upgraded>;
 
-    async fn fetch_map(&self, url: &Url) -> Result<Bytes> {
-        timeout(IO_TIMEOUT, async {
-            let (response, _task) = self.request(url, false).await?;
-            ensure!(
-                response.status() == StatusCode::OK,
-                "DERP map HTTP {}",
-                response.status()
-            );
-            let body = Limited::new(response.into_body(), 256 * 1024)
-                .collect()
-                .await
-                .map_err(anyhow::Error::from_boxed)?;
-            Ok(body.to_bytes())
-        })
-        .await?
+    async fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>> {
+        resolve_url_addrs(url, 443, self.bind.context.clone(), self.dns.as_ref()).await
     }
 
-    async fn connect(&self, url: &Url, key: &SecretKey) -> Result<Self::Stream> {
-        timeout(IO_TIMEOUT, async {
-            let (response, _task) = self.request(url, true).await?;
-            ensure!(
-                response.status() == StatusCode::SWITCHING_PROTOCOLS
-                    && response
-                        .headers()
-                        .get(header::UPGRADE)
-                        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"derp")),
-                "DERP upgrade rejected"
-            );
-            let mut stream = TokioIo::new(hyper::upgrade::on(response).await?);
-            handshake(&mut stream, key).await?;
-            Ok(stream)
-        })
-        .await?
+    async fn open(&self, url: &Url, address: SocketAddr) -> Result<(Self::Stream, Key)> {
+        let dial = connect_tcp(
+            self.host.clone(),
+            address,
+            Vec::new(),
+            self.bind.clone(),
+            TcpSocketPurpose::ManualConnect,
+        );
+        let socket = timeout(Duration::from_secs(3), dial).await??;
+        let tls = connect_tls(url, socket).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        let _task = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
+        let request = Request::get("/derp")
+            .header(
+                header::HOST,
+                &url[url::Position::BeforeHost..url::Position::AfterPort],
+            )
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "DERP");
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new())?)
+            .await?;
+        ensure!(
+            response.status() == StatusCode::SWITCHING_PROTOCOLS
+                && response
+                    .headers()
+                    .get(header::UPGRADE)
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"derp")),
+            "DERP upgrade rejected"
+        );
+        let mut stream = TokioIo::new(hyper::upgrade::on(response).await?);
+        let (kind, body) = read_frame(&mut stream).await?;
+        ensure!(
+            kind == SERVER_KEY && body.starts_with("DERP🔑".as_bytes()) && body.len() >= 40,
+            "invalid DERP server key"
+        );
+        Ok((stream, body[8..40].try_into()?))
     }
 }
 
@@ -159,16 +119,12 @@ async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), kind: u8, body: &[u
     Ok(())
 }
 
-async fn handshake(
+pub(super) async fn handshake(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    server: Key,
     key: &SecretKey,
 ) -> Result<()> {
-    let (kind, body) = read_frame(stream).await?;
-    ensure!(
-        kind == SERVER_KEY && body.starts_with("DERP🔑".as_bytes()) && body.len() >= 40,
-        "invalid DERP server key"
-    );
-    let server = PublicKey::from_slice(&body[8..40])?;
+    let server = PublicKey::from(server);
     let cipher = SalsaBox::new(&server, key);
     let nonce = SalsaBox::generate_nonce(&mut OsRng);
     let sealed = cipher
