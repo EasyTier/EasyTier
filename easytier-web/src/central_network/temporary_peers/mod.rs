@@ -181,7 +181,7 @@ pub(crate) fn extract_temporary_peers(
             && let Some(credential) = credential
         {
             info.credential_id = Some(credential.credential_id.clone());
-            info.credential_expiry_unix = Some(credential.expiry_unix);
+            info.credential_expiry_unix = super::model::api_expiry_unix(credential.expiry_unix);
         }
     }
 
@@ -461,5 +461,29 @@ mod tests {
                 .iter()
                 .any(|peer| peer.peer_id == 7 && peer.credential_id.is_none())
         );
+    }
+
+    #[test]
+    fn extraction_omits_expiry_for_non_expiring_credentials() {
+        let (_, public, fingerprint) = credential();
+        let credentials = HashMap::from([(
+            fingerprint,
+            CredentialRef {
+                credential_id: "credential-forever".to_owned(),
+                expiry_unix: super::super::model::CREDENTIAL_NO_EXPIRY_UNIX,
+            },
+        )]);
+        let conns = vec![ConnObservation {
+            peer_id: 55,
+            remote_static_pubkey: public,
+        }];
+
+        let peers = extract_temporary_peers(&conns, &HashMap::new(), &credentials);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].credential_id.as_deref(),
+            Some("credential-forever")
+        );
+        assert_eq!(peers[0].credential_expiry_unix, None);
     }
 }

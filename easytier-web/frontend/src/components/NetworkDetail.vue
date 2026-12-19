@@ -113,13 +113,16 @@ const openAddMember = async () => {
     addMemberVisible.value = true;
 };
 
+type CredentialTtlChoice = number | 'never';
+
 const addTemporary = ref(false);
-const addTtlHours = ref(7 * 24);
-const addTtlOptions = [
-    { label: t('web.network_detail.ttl_24h'), value: 24 },
-    { label: t('web.network_detail.ttl_7d'), value: 7 * 24 },
-    { label: t('web.network_detail.ttl_30d'), value: 30 * 24 },
-];
+const addTtlHours = ref<CredentialTtlChoice>(7 * 24);
+const addTtlOptions = computed(() => [
+    { label: t('web.network_detail.ttl_24h'), value: 24 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_7d'), value: 7 * 24 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_30d'), value: 30 * 24 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_never'), value: 'never' as CredentialTtlChoice },
+]);
 
 const addMembers = async () => {
     const deviceIds = selectedDevices.value.map((device) => device.machine_id);
@@ -128,11 +131,13 @@ const addMembers = async () => {
     }
     adding.value = true;
     try {
+        const neverExpires = addTemporary.value && addTtlHours.value === 'never';
         await api?.add_network_members(
             networkId.value,
             deviceIds,
             addTemporary.value,
-            addTemporary.value ? addTtlHours.value * 3600 : undefined,
+            addTemporary.value && typeof addTtlHours.value === 'number' ? addTtlHours.value * 3600 : undefined,
+            neverExpires,
         );
         addMemberVisible.value = false;
         await loadAll();
@@ -672,16 +677,20 @@ const switchTabWithCredentials = async (tab: string) => {
     }
 };
 
-const ttlOptions = [
-    { label: t('web.network_detail.ttl_1h'), value: 1 },
-    { label: t('web.network_detail.ttl_24h'), value: 24 },
-    { label: t('web.network_detail.ttl_7d'), value: 168 },
-    { label: t('web.network_detail.ttl_30d'), value: 720 },
-];
+const ttlOptions = computed(() => [
+    { label: t('web.network_detail.ttl_1h'), value: 1 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_24h'), value: 24 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_7d'), value: 168 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_30d'), value: 720 as CredentialTtlChoice },
+    { label: t('web.network_detail.ttl_never'), value: 'never' as CredentialTtlChoice },
+]);
+
+const isCredentialActive = (expiryUnix: number | null) =>
+    expiryUnix === null || expiryUnix > Date.now() / 1000;
 
 const generateVisible = ref(false);
 const generating = ref(false);
-const generateForm = ref({ ttl_hours: 24, reusable: true });
+const generateForm = ref<{ ttl_hours: CredentialTtlChoice; reusable: boolean }>({ ttl_hours: 24, reusable: true });
 const generatedCredential = ref<NetworkCredential | null>(null);
 
 const openGenerateCredential = () => {
@@ -693,9 +702,10 @@ const openGenerateCredential = () => {
 const generateCredential = async () => {
     generating.value = true;
     try {
+        const ttlSeconds = generateForm.value.ttl_hours === 'never' ? null : generateForm.value.ttl_hours * 3600;
         const created = await api?.generate_credential(
             networkId.value,
-            generateForm.value.ttl_hours * 3600,
+            ttlSeconds,
             generateForm.value.reusable,
         );
         if (created) {
@@ -978,6 +988,8 @@ const switchTab = async (tab: string) => {
                                     <span v-if="member.temporary && member.credential_expiry_unix"
                                         class="text-xs muted">{{ t('web.network_detail.expires_at') }}
                                         {{ new Date(member.credential_expiry_unix * 1000).toLocaleDateString() }}</span>
+                                    <span v-else-if="member.temporary"
+                                        class="text-xs muted">{{ t('web.network_detail.ttl_never') }}</span>
                                     <Tag v-if="member.running === true" :value="t('web.network_detail.running')" severity="success" />
                                     <Tag v-else-if="member.running === false" :value="t('web.network_detail.stopped')" severity="warn" />
                                     <span v-if="member.runtime_virtual_ipv4" class="font-mono">{{ member.runtime_virtual_ipv4 }}</span>
@@ -1036,6 +1048,7 @@ const switchTab = async (tab: string) => {
                         <Column :header="t('web.network_detail.credential_expiry')" style="width: 8rem">
                             <template #body="{ data }">
                                 <span v-if="data.credential_expiry_unix" class="muted">{{ new Date(data.credential_expiry_unix * 1000).toLocaleDateString() }}</span>
+                                <span v-else-if="data.credential_id" class="muted">{{ t('web.network_detail.ttl_never') }}</span>
                                 <span v-else class="muted">—</span>
                             </template>
                         </Column>
@@ -1066,6 +1079,9 @@ const switchTab = async (tab: string) => {
                                     <span v-if="peer.credential_expiry_unix" class="text-xs muted">
                                         · {{ t('web.network_detail.expires_at') }}
                                         {{ new Date(peer.credential_expiry_unix * 1000).toLocaleDateString() }}
+                                    </span>
+                                    <span v-else class="text-xs muted">
+                                        · {{ t('web.network_detail.ttl_never') }}
                                     </span>
                                     <Button :label="t('web.network_detail.locate_credential')" text size="small" severity="secondary"
                                         @click="locateCredential(peer.credential_id!)" />
@@ -1108,7 +1124,7 @@ const switchTab = async (tab: string) => {
                         </div>
                     </template></Column>
                     <Column :header="t('web.network_detail.credential_expiry')"><template #body="{ data }">
-                        {{ new Date(data.expiry_unix * 1000).toLocaleString() }}
+                        {{ data.expiry_unix === null ? t('web.network_detail.ttl_never') : new Date(data.expiry_unix * 1000).toLocaleString() }}
                     </template></Column>
                     <Column :header="t('web.network_detail.credential_online_devices')"><template #body="{ data }">
                         <span v-if="!data.online_peers?.length" class="text-500">—</span>
@@ -1120,8 +1136,8 @@ const switchTab = async (tab: string) => {
                         </div>
                     </template></Column>
                     <Column :header="t('web.network_detail.credential_status')"><template #body="{ data }">
-                        <Tag :value="data.expiry_unix > Date.now() / 1000 ? t('web.network_detail.credential_active') : t('web.network_detail.credential_expired')"
-                            :severity="data.expiry_unix > Date.now() / 1000 ? 'success' : 'danger'" />
+                        <Tag :value="isCredentialActive(data.expiry_unix) ? t('web.network_detail.credential_active') : t('web.network_detail.credential_expired')"
+                            :severity="isCredentialActive(data.expiry_unix) ? 'success' : 'danger'" />
                     </template></Column>
                     <Column :header="t('web.network_detail.credential_reusable')"><template #body="{ data }">
                         {{ data.reusable ? t('web.common.confirm') : '—' }}
@@ -1229,10 +1245,10 @@ const switchTab = async (tab: string) => {
                         ? t('web.network_detail.add_temporary_hint')
                         : t('web.network_detail.add_temporary_needs_secure')"></span>
                 </div>
-                <div v-if="addTemporary" class="flex items-center gap-2">
+                <div v-if="addTemporary" class="flex flex-wrap items-center gap-2">
                     <label for="add-ttl" class="text-sm">{{ t('web.network_detail.credential_ttl') }}</label>
                     <SelectButton v-model="addTtlHours" :options="addTtlOptions"
-                        optionLabel="label" optionValue="value" size="small" />
+                        optionLabel="label" optionValue="value" :allow-empty="false" size="small" />
                 </div>
             </div>
             <template #footer>
