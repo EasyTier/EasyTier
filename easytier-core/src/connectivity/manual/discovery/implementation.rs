@@ -185,32 +185,44 @@ where
     })?;
 
     if request.url.scheme() == "https" {
-        let server_name = tls_server_name(&request.url)?;
-        // A host application can enable another rustls backend through Cargo
-        // feature unification. Select ring explicitly instead of requiring a
-        // process-wide provider to have been initialized first (#2607).
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .context("selecting HTTPS protocol versions failed")?;
-        #[cfg(feature = "system-certificates")]
-        let tls_config = tls_config
-            .with_platform_verifier()
-            .context("loading platform TLS verifier failed")?;
-        #[cfg(not(feature = "system-certificates"))]
-        let tls_config = tls_config.with_root_certificates(rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        });
-        let tls_config = tls_config.with_no_client_auth();
-        let stream = TlsConnector::from(Arc::new(tls_config))
-            .connect(server_name, socket)
-            .await
-            .with_context(|| format!("HTTPS handshake failed for {}", request.url))?;
+        let stream = connect_tls(&request.url, socket).await?;
         send_http_discovery_request(stream, request).await
     } else {
         send_http_discovery_request(socket, request).await
     }
+}
+
+pub(crate) async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    url: &Url,
+    socket: S,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<S>> {
+    let server_name = tls_server_name(url)?;
+    // A host application can enable another rustls backend through Cargo
+    // feature unification. Select ring explicitly instead of requiring a
+    // process-wide provider to have been initialized first (#2607).
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("selecting HTTPS protocol versions failed")?;
+    #[cfg(feature = "system-certificates")]
+    let tls_config = tls_config
+        .with_platform_verifier()
+        .context("loading platform TLS verifier failed")?;
+    #[cfg(not(feature = "system-certificates"))]
+    let tls_config = tls_config.with_root_certificates(rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    });
+    let tls_config = tls_config.with_no_client_auth();
+    TlsConnector::from(Arc::new(tls_config))
+        .connect(server_name, socket)
+        .await
+        .with_context(|| {
+            format!(
+                "HTTPS handshake failed for {}",
+                url.origin().ascii_serialization()
+            )
+        })
 }
 
 pub(super) fn tls_server_name(url: &Url) -> anyhow::Result<ServerName<'static>> {
