@@ -292,6 +292,9 @@ connection state, route state, manager services, and finally foreign-network
 and peer-center composition. Callers consume the public surface declared by
 the domain rather than reaching into a parallel native peer owner.
 
+[Overlay peers](overlay-peers.md) describe how a transport can attach an
+addressless routing node to the same graph through a local Ring tunnel.
+
 `rpc/` owns the peer-flavoured RPC transport, packet fragmentation, client and
 server lifecycle, handler registry, and standalone listener/client lifecycle.
 Generated service descriptors and message types remain in `easytier-proto`.

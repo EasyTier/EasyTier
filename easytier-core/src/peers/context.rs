@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use cidr::{Ipv4Cidr, Ipv4Inet, Ipv6Cidr, Ipv6Inet};
 use dashmap::DashMap;
 use easytier_proto::{
@@ -31,7 +31,9 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-    foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
+    foundation::token_bucket::{
+        ArcByteLimiter, BucketConfig, ByteLimiter, TokenBucket, TokenBucketManager,
+    },
     peers::{
         conn::fec::PeerConnFecMetrics,
         credential_manager::{CredentialManager, CredentialStorage},
@@ -197,6 +199,12 @@ impl PeerRuntimeSnapshot {
     fn traffic_limits(&self) -> PeerTrafficLimits {
         PeerTrafficLimits::from_portable(&self.runtime, &self.flags)
     }
+
+    fn instance_recv_bucket(&self) -> Option<Arc<TokenBucket>> {
+        self.traffic_limits()
+            .instance_recv_bps
+            .map(|bps| TokenBucket::new_from_cfg(BucketConfig::with_default_capacity(bps)))
+    }
 }
 
 fn peer_acl_groups(acl: Option<&Acl>) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupIdentity>) {
@@ -265,9 +273,11 @@ pub(crate) struct CorePeerContextAdapters {
 /// runtime resources.
 pub(crate) struct CorePeerContext {
     config: CoreRuntimeConfigStore,
+    foreign_parent: Option<CoreRuntimeConfigStore>,
     avoid_relay_data_preference: AtomicBool,
     stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
+    instance_recv_limiter: Arc<ArcSwapOption<TokenBucket>>,
     limiter_state: Mutex<CoreLimiterState>,
     stats_manager: Arc<StatsManager>,
     credentials: Arc<CredentialManager>,
@@ -299,7 +309,10 @@ impl CorePeerContext {
         adapters: CorePeerContextAdapters,
         parent: &CorePeerContext,
     ) -> Self {
-        Self::new_with_stats_manager(config, Arc::new(()), adapters, parent.stats_manager())
+        let mut context =
+            Self::new_with_stats_manager(config, Arc::new(()), adapters, parent.stats_manager());
+        context.foreign_parent = Some(parent.runtime_config_store());
+        context
     }
 
     fn new_with_stats_manager(
@@ -316,7 +329,11 @@ impl CorePeerContext {
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
         Self {
+            instance_recv_limiter: Arc::new(ArcSwapOption::new(
+                config.snapshot().peer.instance_recv_bucket(),
+            )),
             config,
+            foreign_parent: None,
             avoid_relay_data_preference,
             stun_info_source: adapters.stun_info_source,
             public_ipv6_state,
@@ -370,6 +387,21 @@ impl CorePeerContext {
         Some(manager.get_or_create(key, BucketConfig::with_default_capacity(bps)))
     }
 
+    pub(crate) fn update_recv_limit(
+        &self,
+        previous: &PeerRuntimeSnapshot,
+        next: &PeerRuntimeSnapshot,
+    ) {
+        if previous.traffic_limits().instance_recv_bps != next.traffic_limits().instance_recv_bps {
+            self.instance_recv_limiter
+                .store(next.instance_recv_bucket());
+        }
+    }
+
+    pub(super) fn share_receive_budget(&mut self, owner: &Self) {
+        self.instance_recv_limiter = owner.instance_recv_limiter.clone();
+    }
+
     pub(crate) async fn stop(&self) {
         let manager = {
             let mut state = self.limiter_state.lock().unwrap();
@@ -379,6 +411,20 @@ impl CorePeerContext {
         if let Some(manager) = manager {
             manager.stop().await;
         }
+    }
+}
+
+impl ByteLimiter for ArcSwapOption<TokenBucket> {
+    fn try_consume(&self, bytes: u64) -> bool {
+        self.load()
+            .as_ref()
+            .is_none_or(|bucket| bucket.try_consume(bytes))
+    }
+
+    fn metered_bytes(&self) -> u64 {
+        self.load()
+            .as_ref()
+            .map_or(0, |bucket| bucket.metered_bytes())
     }
 }
 
@@ -738,6 +784,14 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn connection_recv_limiter(
+        &self,
+        network_name: &str,
+        is_foreign_network: bool,
+    ) -> Option<ArcByteLimiter> {
+        self.recv_limiter(network_name, is_foreign_network)
+    }
+
     fn foreign_forward_limiter(&self, _network_name: &str) -> Option<ArcByteLimiter> {
         None
     }
@@ -861,8 +915,12 @@ impl PeerContext for CorePeerContext {
     fn feature_flags(&self) -> PeerFeatureFlag {
         let snapshot = self.snapshot();
         let mut flags = snapshot.runtime.feature_flags;
-        flags.avoid_relay_data = snapshot.flags.disable_relay_data
-            || self.avoid_relay_data_preference.load(Ordering::Acquire);
+        flags.disable_relay_data = snapshot.flags.disable_relay_data
+            || self.foreign_parent.as_ref().is_some_and(|parent| {
+                parent.with_snapshot(|config| config.peer.flags.disable_relay_data)
+            });
+        flags.avoid_relay_data =
+            flags.disable_relay_data || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags
     }
@@ -1045,13 +1103,26 @@ impl PeerContext for CorePeerContext {
     }
 
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
-        let limits = self.snapshot().traffic_limits();
-        let (key, bps) = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
-            (format!("peer:foreign:{network_name}:recv"), limit)
-        } else {
-            ("peer:instance:recv".to_owned(), limits.instance_recv_bps?)
-        };
-        self.get_or_create_limiter(&key, bps)
+        if self.limiter_state.lock().unwrap().stopped {
+            return None;
+        }
+        if is_foreign_network
+            && let Some(limit) = self.snapshot().traffic_limits().foreign_relay_bps
+        {
+            return self.get_or_create_limiter(&format!("peer:foreign:{network_name}:recv"), limit);
+        }
+        Some(self.instance_recv_limiter.load_full()?)
+    }
+
+    fn connection_recv_limiter(
+        &self,
+        network_name: &str,
+        is_foreign_network: bool,
+    ) -> Option<ArcByteLimiter> {
+        if is_foreign_network && self.snapshot().traffic_limits().foreign_relay_bps.is_some() {
+            return self.recv_limiter(network_name, true);
+        }
+        Some(self.instance_recv_limiter.clone())
     }
 
     fn foreign_forward_limiter(&self, network_name: &str) -> Option<ArcByteLimiter> {

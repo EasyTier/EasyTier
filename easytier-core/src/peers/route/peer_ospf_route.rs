@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{EdgeRef, IntoNodeReferences, VisitMap, Visitable},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -49,7 +49,7 @@ use crate::{
         util::shrink_dashmap,
     },
     proto::{
-        common::{NatType, RuntimeTimestamp as Timestamp, TimestampExt},
+        common::{NatType, PeerFeatureFlag, RuntimeTimestamp as Timestamp, TimestampExt},
         core_peer::peer::{
             ListPublicIpv6InfoResponse as CoreListPublicIpv6InfoResponse,
             PublicIpv6LeaseInfo as CorePublicIpv6LeaseInfo, Route as CoreRouteInfo,
@@ -85,6 +85,7 @@ pub type Version = u32;
 // the cost (latency between two peers) is i32, i32::MAX is large enough.
 // Accumulating two penalized edges can exceed u32::MAX.
 const AVOID_RELAY_COST: u64 = i32::MAX as u64;
+const DISABLED_RELAY_COST: u64 = 8 * AVOID_RELAY_COST;
 
 /// Check if `child` CIDR is a subset of `parent` CIDR.
 /// Returns true if `child` is contained within `parent`, or if they are equal.
@@ -186,17 +187,9 @@ impl OspfRouteSnapshotLookup<'_> {
         self.peer_infos.get(&peer_id).copied()
     }
 
-    fn connected_peers<T: FromIterator<PeerId>>(&self, peer_id: PeerId) -> Option<T> {
-        self.conn_map
-            .get(&peer_id)
-            .map(|entry| entry.connected_peers.iter().copied().collect())
-    }
-
-    fn get_avoid_relay_data(&self, peer_id: PeerId) -> bool {
-        // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
+    fn feature_flags(&self, peer_id: PeerId) -> PeerFeatureFlag {
         self.peer_info(peer_id)
-            .and_then(|x| x.feature_flag)
-            .map(|x| x.avoid_relay_data)
+            .and_then(|info| info.feature_flag)
             .unwrap_or_default()
     }
 }
@@ -326,54 +319,77 @@ impl OspfRouteTable {
         lookup: &OspfRouteSnapshotLookup<'_>,
         cost_calc: &T,
     ) -> (PeerGraph, NodeIndex) {
-        let mut graph: PeerGraph = PeerGraph::new();
-
-        let mut start_node_idx = None;
-        let mut peer_id_to_node_index = PeerIdToNodeIdxMap::new();
+        let mut graph = PeerGraph::with_capacity(snapshot.peer_infos.len(), 0);
+        let mut peer_id_to_node_index =
+            PeerIdToNodeIdxMap::with_capacity(snapshot.peer_infos.len());
         for entry in &snapshot.peer_infos {
-            let peer_id = entry.peer_id;
-
-            if entry.info.version == 0 {
-                continue;
-            }
-
-            let node_idx = graph.add_node(peer_id);
-
-            peer_id_to_node_index.insert(peer_id, node_idx);
-            if peer_id == my_peer_id {
-                start_node_idx = Some(node_idx);
+            if entry.info.version != 0 {
+                peer_id_to_node_index.insert(entry.peer_id, graph.add_node(entry.peer_id));
             }
         }
 
-        if start_node_idx.is_none() {
+        let Some(&start_node_idx) = peer_id_to_node_index.get(&my_peer_id) else {
             return (graph, NodeIndex::end());
-        }
+        };
 
-        for (&src_peer_id, src_node_idx) in &peer_id_to_node_index {
+        let mut discovered = graph.visit_map();
+        discovered.visit(start_node_idx);
+        let mut pending = vec![start_node_idx];
+        let mut has_overlay = false;
+        let mut pending_penalties = Vec::new();
+        while let Some(src) = pending.pop() {
+            let src_peer_id = graph[src];
+            let flags = lookup.feature_flags(src_peer_id);
+            has_overlay |= flags.overlay_owner_peer_id.is_some();
             if src_peer_id != my_peer_id && snapshot.suppressed_peer_ids.contains(&src_peer_id) {
                 continue;
             }
-            let connected_peers: BTreeSet<_> =
-                lookup.connected_peers(src_peer_id).unwrap_or_default();
+            let Some(connections) = lookup.conn_map.get(&src_peer_id) else {
+                continue;
+            };
 
-            // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
-            let peer_avoid_relay_data = lookup.get_avoid_relay_data(src_peer_id);
-
-            for dst_peer_id in connected_peers.iter() {
-                let Some(dst_node_idx) = peer_id_to_node_index.get(dst_peer_id) else {
+            // Each outgoing edge from an avoiding peer or a normal overlay adds AVOID_RELAY_COST,
+            // so crossing two overlays adds it twice. With overlays, a disabled relay costs eight
+            // times as much instead. An owner's restriction allows its own traffic and delivery
+            // back to the owner, so neither use of its overlay incurs the higher penalty.
+            let restricted_owner = flags.overlay_owner_peer_id.filter(|owner| {
+                *owner != my_peer_id && lookup.feature_flags(*owner).disable_relay_data
+            });
+            let penalty = if flags.avoid_relay_data {
+                AVOID_RELAY_COST
+            } else {
+                0
+            };
+            for &dst_peer_id in &connections.connected_peers {
+                let Some(&dst) = peer_id_to_node_index.get(&dst_peer_id) else {
                     continue;
                 };
-
-                let mut cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as u64;
-                if peer_avoid_relay_data {
-                    cost += AVOID_RELAY_COST;
+                if discovered.visit(dst) {
+                    pending.push(dst);
                 }
 
-                graph.add_edge(*src_node_idx, *dst_node_idx, cost);
+                let cost = cost_calc.calculate_cost(src_peer_id, dst_peer_id) as u64;
+                let disabled = flags.disable_relay_data
+                    || restricted_owner.is_some_and(|owner| owner != dst_peer_id);
+                if disabled && has_overlay {
+                    graph.add_edge(src, dst, cost + DISABLED_RELAY_COST);
+                } else {
+                    let edge = graph.add_edge(src, dst, cost + penalty);
+                    if disabled {
+                        pending_penalties.push((edge, DISABLED_RELAY_COST - penalty));
+                    }
+                }
             }
         }
 
-        (graph, start_node_idx.unwrap())
+        // Without a reachable overlay, match older peers' avoid-only weights to prevent routing loops.
+        if has_overlay {
+            for (edge, extra) in pending_penalties {
+                graph[edge] += extra;
+            }
+        }
+
+        (graph, start_node_idx)
     }
 
     pub fn clean_expired_route_info(&self) {
@@ -416,11 +432,7 @@ impl OspfRouteTable {
             return;
         }
         let normalize_edge_cost = |e: petgraph::graph::EdgeReference<u64>| {
-            if *e.weight() >= AVOID_RELAY_COST {
-                AVOID_RELAY_COST + 1
-            } else {
-                1
-            }
+            *e.weight() / AVOID_RELAY_COST * AVOID_RELAY_COST + 1
         };
         // Step 1: first Dijkstra, compute shortest hop count.
         let path_len_map = dijkstra(graph, *start_node, None, normalize_edge_cost);
@@ -6509,6 +6521,99 @@ mod tests {
 
         assert!(route.service_impl.sessions.is_empty());
         assert_eq!(route.task_count(), 0);
+    }
+
+    #[test]
+    fn disabled_overlay_transit_does_not_cut_off_its_owner() {
+        let mut owner = peer(2);
+        owner
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .disable_relay_data = true;
+        let overlay = |id, owner| {
+            let mut node = peer(id);
+            let flags = node.info.feature_flag.get_or_insert_default();
+            flags.overlay_owner_peer_id = Some(owner);
+            flags.avoid_relay_data = true;
+            node
+        };
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                peer(1),
+                owner,
+                peer(3),
+                overlay(11, 1),
+                overlay(12, 2),
+                overlay(13, 3),
+                overlay(14, 4),
+                overlay(15, 5),
+            ],
+            conn_map: vec![
+                connected(1, [11]),
+                connected(2, [12]),
+                connected(3, [13]),
+                connected(11, [1, 12, 14]),
+                connected(12, [2, 11, 13]),
+                connected(13, [3, 12, 15]),
+                connected(14, [11, 15]),
+                connected(15, [13, 14]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        table.build_from_snapshot(11, &snapshot, &DefaultRouteCostCalculator);
+        for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
+            let hop = |dst| table.get_next_hop_with_policy(dst, policy.clone()).unwrap();
+            assert_eq!(hop(2).next_hop_peer_id, 12);
+            let detour = hop(3);
+            assert_eq!((detour.next_hop_peer_id, detour.path_latency), (14, 4));
+        }
+    }
+
+    #[test]
+    fn only_reachable_overlays_raise_disabled_relay_costs() {
+        let mut disabled = peer(2);
+        let flags = disabled.info.feature_flag.get_or_insert_default();
+        flags.avoid_relay_data = true;
+        flags.disable_relay_data = true;
+        let mut avoiding = peer(3);
+        avoiding
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .avoid_relay_data = true;
+        let mut overlay = peer(6);
+        overlay
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .overlay_owner_peer_id = Some(2);
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), disabled, avoiding, peer(4), peer(5), overlay],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [5]),
+                connected(3, [4]),
+                connected(4, [5]),
+                connected(6, [2]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        let check_route = |snapshot: &OspfRouteSnapshot, expected| {
+            table.build_from_snapshot(1, snapshot, &DefaultRouteCostCalculator);
+            for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
+                let hop = table.get_next_hop_with_policy(5, policy).unwrap();
+                assert_eq!((hop.next_hop_peer_id, hop.path_latency), expected);
+            }
+        };
+        check_route(&snapshot, (2, 2));
+        snapshot.version += 1;
+        snapshot.conn_map.push(connected(5, [6]));
+        check_route(&snapshot, (3, 3));
     }
 
     #[test]

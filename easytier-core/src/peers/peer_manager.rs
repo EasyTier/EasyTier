@@ -111,7 +111,7 @@ pub struct NodeSnapshot {
     pub ipv6_public_addr_prefix: Option<cidr::Ipv6Inet>,
 }
 
-struct RpcTransport {
+pub(super) struct RpcTransport {
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
 
@@ -189,7 +189,7 @@ pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
     }
 }
 
-fn random_peer_id() -> PeerId {
+pub(super) fn random_peer_id() -> PeerId {
     loop {
         let peer_id = rand::random();
         if peer_id != 0 {
@@ -1391,6 +1391,8 @@ impl PeerManagerCore {
             .replace_with_current(config, |current, next| {
                 retain_runtime_owned_peer_state(current, next, self.my_peer_id);
             });
+        self.context
+            .update_recv_limit(&current.peer, &published.peer);
         if let Some(acl) = next_built_acl.as_ref() {
             self.reload_acl(acl.as_ref());
         }
@@ -1490,6 +1492,10 @@ impl PeerManagerCore {
 
     pub fn network_name(&self) -> &str {
         &self.network_name
+    }
+
+    pub(super) fn peer_context(&self) -> &CorePeerContext {
+        &self.context
     }
 
     pub(crate) fn dns_route_identity(&self) -> (String, Option<crate::proto::common::Ipv4Inet>) {
@@ -2785,7 +2791,15 @@ impl PeerOutboundPacketRouter {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
-            dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
+            for route in self.peers.list_route_infos().await {
+                if route
+                    .feature_flag
+                    .and_then(|flags| flags.overlay_owner_peer_id)
+                    .is_none()
+                {
+                    dst_peers.push(route.peer_id);
+                }
+            }
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local()
@@ -3133,11 +3147,6 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 7 {
-                tracing::warn!(?hdr, "forward counter exceed, drop packet");
-                return;
-            }
-
             // Step 10b: credential nodes don't forward handshake packets
             if self.is_credential_node
                 && (packet_type == PacketType::HandShake as u8
@@ -3149,19 +3158,9 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 2 && hdr.is_latency_first() {
-                tracing::trace!(?hdr, "set_latency_first false because too many hop");
-                hdr.set_latency_first(false);
+            if !advance_forward_counter(&mut ret) {
+                return;
             }
-
-            hdr.forward_counter += 1;
-            let forward_counter = hdr.forward_counter;
-            let latency_first = hdr.is_latency_first();
-            ret.for_each_packet_mut(|packet| {
-                let header = packet.mut_peer_manager_header().unwrap();
-                header.forward_counter = forward_counter;
-                header.set_latency_first(latency_first);
-            });
 
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
@@ -3289,6 +3288,24 @@ impl PeerPacketRouter {
         let pipelines = self.peer_packet_process_pipeline.load_full();
         process_peer_packet(&pipelines, ret).await;
     }
+}
+
+pub(super) fn advance_forward_counter(packet: &mut ZCPacket) -> bool {
+    let Some(hdr) = packet.mut_peer_manager_header() else {
+        return false;
+    };
+    if hdr.forward_counter > 7 {
+        tracing::warn!(?hdr, "forward counter exceed, drop packet");
+        return false;
+    }
+    let forward_counter = hdr.forward_counter + 1;
+    let latency_first = hdr.forward_counter <= 2 && hdr.is_latency_first();
+    packet.for_each_packet_mut(|packet| {
+        let header = packet.mut_peer_manager_header().unwrap();
+        header.forward_counter = forward_counter;
+        header.set_latency_first(latency_first);
+    });
+    true
 }
 
 async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
