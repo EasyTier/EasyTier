@@ -219,6 +219,9 @@ type NextHopMap = DashMap<PeerId, OspfNextHopInfo>;
 pub struct OspfRouteTable {
     peer_infos: DashMap<PeerId, RoutePeerInfo>,
     next_hop_map: NextHopMap,
+    // Both policies use the same topology and peer metadata. Only the
+    // selected next hops and path metrics differ.
+    least_cost_next_hops: NextHopMap,
     suppressed_peer_ids: DashMap<PeerId, ()>,
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
@@ -232,6 +235,7 @@ impl OspfRouteTable {
         OspfRouteTable {
             peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
+            least_cost_next_hops: DashMap::with_shard_amount(small_map_shard_amount()),
             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -242,15 +246,31 @@ impl OspfRouteTable {
     }
 
     pub fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
+        self.get_next_hop_with_policy(dst_peer_id, NextHopPolicy::LeastHop)
+    }
+
+    fn get_next_hop_with_policy(
+        &self,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+    ) -> Option<OspfNextHopInfo> {
         if self.suppressed_peer_ids.contains_key(&dst_peer_id) {
             return None;
         }
-        self.get_topology_next_hop(dst_peer_id)
+        let hops = match policy {
+            NextHopPolicy::LeastHop => &self.next_hop_map,
+            NextHopPolicy::LeastCost => &self.least_cost_next_hops,
+        };
+        self.current_next_hop(hops, dst_peer_id)
     }
 
     pub fn get_topology_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
+        self.current_next_hop(&self.next_hop_map, dst_peer_id)
+    }
+
+    fn current_next_hop(&self, hops: &NextHopMap, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
         let cur_version = self.next_hop_map_version.get();
-        self.next_hop_map.get(&dst_peer_id).and_then(|x| {
+        hops.get(&dst_peer_id).and_then(|x| {
             if x.version >= cur_version {
                 Some(*x)
             } else {
@@ -358,10 +378,10 @@ impl OspfRouteTable {
 
     pub fn clean_expired_route_info(&self) {
         let cur_version = self.next_hop_map_version.get();
-        self.next_hop_map.retain(|_, v| {
-            // remove next hop map for peers we cannot reach.
-            v.version >= cur_version
-        });
+        for hops in [&self.next_hop_map, &self.least_cost_next_hops] {
+            hops.retain(|_, v| v.version >= cur_version);
+            shrink_dashmap(hops, None);
+        }
         self.peer_infos.retain(|k, _| {
             // remove peer info for peers we cannot forward to.
             self.peer_reachable(*k)
@@ -376,7 +396,6 @@ impl OspfRouteTable {
         });
 
         shrink_dashmap(&self.peer_infos, None);
-        shrink_dashmap(&self.next_hop_map, None);
         shrink_dashmap(&self.suppressed_peer_ids, None);
         shrink_dashmap(&self.ipv4_peer_id_map, None);
         shrink_dashmap(&self.ipv6_peer_id_map, None);
@@ -430,11 +449,16 @@ impl OspfRouteTable {
         }
 
         // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
-        self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx.unwrap(), version);
+        Self::gen_next_hop_map_with_least_cost(
+            &self.next_hop_map,
+            &subgraph,
+            &start_node_idx.unwrap(),
+            version,
+        );
     }
 
     fn gen_next_hop_map_with_least_cost(
-        &self,
+        hops: &NextHopMap,
         graph: &PeerGraph,
         start_node: &NodeIndex,
         version: Version,
@@ -457,8 +481,7 @@ impl OspfRouteTable {
                 version,
             };
             let dst_peer_id = *graph.node_weight(*dst).unwrap();
-            self.next_hop_map
-                .entry(dst_peer_id)
+            hops.entry(dst_peer_id)
                 .and_modify(|x| {
                     if x.version < version {
                         *x = info;
@@ -466,15 +489,12 @@ impl OspfRouteTable {
                 })
                 .or_insert(info);
         }
-
-        self.next_hop_map_version.set_if_larger(version);
     }
 
     pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
         &self,
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
-        policy: NextHopPolicy,
         cost_calc: &T,
     ) {
         let version = snapshot.version;
@@ -509,16 +529,29 @@ impl OspfRouteTable {
             return;
         }
 
-        if matches!(policy, NextHopPolicy::LeastHop) {
-            self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
-        } else {
-            self.gen_next_hop_map_with_least_cost(&graph, &start_node, version);
-        };
+        self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
+
+        for entry in &snapshot.peer_infos {
+            if self
+                .get_next_hop(entry.peer_id)
+                .is_some_and(|hop| hop.version >= version)
+            {
+                self.peer_infos.insert(entry.peer_id, entry.info.clone());
+            }
+        }
+
+        Self::gen_next_hop_map_with_least_cost(
+            &self.least_cost_next_hops,
+            &graph,
+            &start_node,
+            version,
+        );
+        self.next_hop_map_version.set_if_larger(version);
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
         let mut new_cidr_v6_prefix_trie = PrefixMap::new();
 
-        // build peer_infos, ipv4_peer_id_map, cidr_peer_id_map
+        // build IP and CIDR indexes
         // only set map for peers we can reach.
         for item in self.next_hop_map.iter() {
             if item.version < version {
@@ -531,11 +564,9 @@ impl OspfRouteTable {
                 continue;
             }
 
-            let Some(info) = lookup.peer_info(*peer_id).cloned() else {
+            let Some(info) = lookup.peer_info(*peer_id) else {
                 continue;
             };
-
-            self.peer_infos.insert(*peer_id, info.clone());
 
             let peer_id_and_version = PeerIdVersion {
                 peer_id: *peer_id,
@@ -672,11 +703,7 @@ impl OspfRouteTable {
         }
     }
 
-    pub fn list_routes(
-        &self,
-        my_peer_id: PeerId,
-        route_table_with_cost: &Self,
-    ) -> Vec<CoreRouteInfo> {
+    pub fn list_routes(&self, my_peer_id: PeerId) -> Vec<CoreRouteInfo> {
         let mut routes = Vec::new();
         for item in self.peer_infos.iter() {
             if *item.key() == my_peer_id {
@@ -685,7 +712,8 @@ impl OspfRouteTable {
             let Some(next_hop_peer) = self.get_next_hop(*item.key()) else {
                 continue;
             };
-            let next_hop_peer_latency_first = route_table_with_cost.get_next_hop(*item.key());
+            let next_hop_peer_latency_first =
+                self.get_next_hop_with_policy(*item.key(), NextHopPolicy::LeastCost);
             let mut route: CoreRouteInfo = item.value().clone().into();
             route.next_hop_peer_id = next_hop_peer.next_hop_peer_id;
             route.cost = next_hop_peer.path_len as i32;
@@ -2369,7 +2397,6 @@ struct PeerRouteServiceImpl {
 
     cost_calculator: std::sync::RwLock<Option<RouteCostCalculator>>,
     route_table: OspfRouteTable,
-    route_table_with_cost: OspfRouteTable,
     foreign_network_owner_map: DashMap<CoreNetworkIdentity, Vec<PeerId>>,
     foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
     synced_route_info: SyncedRouteInfo,
@@ -2396,7 +2423,6 @@ impl Debug for PeerRouteServiceImpl {
             .field("network", &self.context.network_identity())
             .field("sessions", &self.sessions)
             .field("route_table", &self.route_table)
-            .field("route_table_with_cost", &self.route_table_with_cost)
             .field("synced_route_info", &self.synced_route_info)
             .field("foreign_network_owner_map", &self.foreign_network_owner_map)
             .field(
@@ -2427,7 +2453,6 @@ impl PeerRouteServiceImpl {
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
-            route_table_with_cost: OspfRouteTable::new(),
             foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
 
@@ -2836,14 +2861,6 @@ impl PeerRouteServiceImpl {
         self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
-            NextHopPolicy::LeastHop,
-            calc_locked.as_ref().unwrap(),
-        );
-
-        self.route_table_with_cost.build_from_snapshot(
-            self.my_peer_id,
-            &route_snapshot,
-            NextHopPolicy::LeastCost,
             calc_locked.as_ref().unwrap(),
         );
 
@@ -3446,7 +3463,6 @@ impl PeerRouteServiceImpl {
 
         self.refresh_credential_trusts_and_disconnect().await;
         self.route_table.clean_expired_route_info();
-        self.route_table_with_cost.clean_expired_route_info();
     }
 
     fn build_sync_route_raw_req(
@@ -4637,20 +4653,14 @@ impl Route for PeerRoute {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Option<PeerId> {
-        let route_table = if matches!(policy, NextHopPolicy::LeastCost) {
-            &self.service_impl.route_table_with_cost
-        } else {
-            &self.service_impl.route_table
-        };
-        route_table
-            .get_next_hop(dst_peer_id)
+        self.service_impl
+            .route_table
+            .get_next_hop_with_policy(dst_peer_id, policy)
             .map(|x| x.next_hop_peer_id)
     }
 
     async fn list_routes(&self) -> Vec<CoreRouteInfo> {
-        self.service_impl
-            .route_table
-            .list_routes(self.my_peer_id, &self.service_impl.route_table_with_cost)
+        self.service_impl.route_table.list_routes(self.my_peer_id)
     }
 
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
@@ -6522,16 +6532,64 @@ mod tests {
             version: 1,
         };
 
+        let table = OspfRouteTable::new();
+        table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
         for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator);
-
-            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
-            assert_eq!(table.get_next_hop(4).unwrap().next_hop_peer_id, 3);
+            let hop = |dst| table.get_next_hop_with_policy(dst, policy.clone()).unwrap();
+            assert_eq!(hop(2).next_hop_peer_id, 2);
+            assert_eq!(hop(4).next_hop_peer_id, 3);
             // Peer 5 is reachable only through peer 2; neither penalty is latency.
-            let forced = table.get_next_hop(5).unwrap();
+            let forced = hop(5);
             assert_eq!((forced.next_hop_peer_id, forced.path_latency), (2, 2));
         }
+    }
+
+    #[test]
+    fn both_policies_track_suppression_and_topology_changes() {
+        struct ExpensiveDirectLink;
+        impl RouteCostCalculatorInterface for ExpensiveDirectLink {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                if (src, dst) == (1, 3) { 10 } else { 1 }
+            }
+        }
+
+        let table = OspfRouteTable::new();
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3)],
+            conn_map: vec![connected(1, [2, 3]), connected(2, [3])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let least_cost = || table.get_next_hop_with_policy(3, NextHopPolicy::LeastCost);
+        table.build_from_snapshot(1, &snapshot, &ExpensiveDirectLink);
+        let route = table
+            .list_routes(1)
+            .into_iter()
+            .find(|r| r.peer_id == 3)
+            .unwrap();
+        assert_eq!((route.next_hop_peer_id, route.path_latency), (3, 10));
+        assert_eq!(route.next_hop_peer_id_latency_first, Some(2));
+        assert_eq!(route.path_latency_latency_first, Some(2));
+
+        snapshot.version += 1;
+        snapshot.suppressed_peer_ids.insert(3);
+        table.build_from_snapshot(1, &snapshot, &ExpensiveDirectLink);
+        assert!(table.topology_peer_reachable(3));
+        assert!(table.get_next_hop(3).is_none());
+        assert!(least_cost().is_none());
+
+        snapshot.version += 1;
+        snapshot.suppressed_peer_ids.clear();
+        snapshot.conn_map.clear();
+        table.build_from_snapshot(1, &snapshot, &ExpensiveDirectLink);
+        assert!(!table.topology_peer_reachable(3));
+        assert!(least_cost().is_none());
+
+        snapshot.version += 1;
+        snapshot.conn_map.push(connected(1, [3]));
+        table.build_from_snapshot(1, &snapshot, &ExpensiveDirectLink);
+        assert_eq!(table.get_next_hop(3).unwrap().next_hop_peer_id, 3);
+        assert_eq!(least_cost().unwrap().next_hop_peer_id, 3);
     }
 
     #[test]
@@ -6550,12 +6608,7 @@ mod tests {
         };
 
         let table = OspfRouteTable::new();
-        table.build_from_snapshot(
-            1,
-            &snapshot,
-            NextHopPolicy::LeastHop,
-            &DefaultRouteCostCalculator,
-        );
+        table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
 
         let next_hop = table.get_next_hop(3).unwrap();
         assert_eq!(next_hop.next_hop_peer_id, 2);
