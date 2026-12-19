@@ -44,6 +44,8 @@ pub enum CompileError {
     EmptyNetworkName,
     #[error("network secret must not be empty")]
     EmptyNetworkSecret,
+    #[error("invalid DNS configuration: {0}")]
+    InvalidDns(String),
     #[error("invalid network URL: {0}")]
     InvalidUrl(String),
     #[error("manual networking requires at least one peer URL")]
@@ -147,8 +149,15 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 acl: acl.get(&member.id).cloned().flatten(),
                 ..Default::default()
             };
-            let network_config =
+            let mut network_config =
                 apply_member_override(base_config, member.config_override.as_ref());
+            if let Some(policy) = &intent.dns {
+                // The network supplies DNS records; each member decides whether
+                // to accept them. An unset flag retains the core's default off.
+                network_config.enable_magic_dns =
+                    Some(policy.enabled && network_config.enable_magic_dns == Some(true));
+                network_config.dns = Some(policy.dns.clone());
+            }
             validate_member_config(&network_config).map_err(|error| {
                 CompileError::InvalidMemberConfig {
                     member_id: member.id,
@@ -213,6 +222,11 @@ fn apply_member_override(
 }
 
 fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
+    // Validate empty networks too, before accepting or publishing the policy.
+    if let Some(policy) = &intent.dns {
+        easytier_core::config::dns::compile_dns(&policy.dns)
+            .map_err(|error| CompileError::InvalidDns(format!("{error:#}")))?;
+    }
     if intent.display_name.trim().is_empty() {
         return Err(CompileError::EmptyDisplayName);
     }
@@ -860,6 +874,7 @@ mod tests {
                 credential("temporary", Some(temporary.id)),
                 credential("invite", None),
             ],
+            dns: None,
             acl_policy: Some(AclPolicy {
                 default_action: AclAction::Deny,
                 rules: vec![AclRule {
@@ -1294,5 +1309,113 @@ mod tests {
         assert_eq!(permanent.network_config.dhcpv6, None);
         assert_eq!(permanent.network_config.dhcp_ipv6_cidr, None);
         assert!(permanent.network_config.acl.is_some());
+    }
+
+    #[test]
+    fn network_dns_distributes_records_and_preserves_member_opt_out() {
+        let mut candidate = intent();
+        candidate.members[0].config_override = Some(NetworkConfig {
+            enable_magic_dns: Some(false),
+            mtu: Some(1300),
+            ..Default::default()
+        });
+        let policy: super::super::model::NetworkDnsSettings = toml::from_str(
+            r#"
+            enabled = true
+            [dns]
+            domain = "mesh.test."
+            [[dns.zone]]
+            origin = "nas.example.test."
+            records = [{ name = "@", type = "A", value = "192.0.2.10" }]
+        "#,
+        )
+        .unwrap();
+        candidate.dns = Some(policy.clone());
+        assert!(
+            compile(&candidate)
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.network_config.enable_magic_dns == Some(false))
+        );
+        candidate.members[1].config_override = Some(NetworkConfig {
+            enable_magic_dns: Some(true),
+            ..Default::default()
+        });
+        let compiled = compile(&candidate).unwrap();
+        for member in &compiled.members {
+            assert_eq!(
+                member.network_config.enable_magic_dns,
+                Some(member.device_id != "device-b")
+            );
+            assert_eq!(member.network_config.dns.as_ref(), Some(&policy.dns));
+        }
+        assert_eq!(
+            compiled
+                .members
+                .iter()
+                .find(|member| member.device_id == "device-b")
+                .unwrap()
+                .network_config
+                .mtu,
+            Some(1300)
+        );
+        candidate.dns.as_mut().unwrap().enabled = false;
+        candidate.members[1].config_override = Some(NetworkConfig {
+            enable_magic_dns: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            compile(&candidate)
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.network_config.enable_magic_dns == Some(false))
+        );
+        candidate.dns = None;
+        let restored = compile(&candidate).unwrap();
+        assert_eq!(
+            restored
+                .members
+                .iter()
+                .find(|member| member.device_id == "device-b")
+                .unwrap()
+                .network_config
+                .enable_magic_dns,
+            Some(false)
+        );
+        assert!(
+            restored
+                .members
+                .iter()
+                .all(|member| member.network_config.dns.is_none())
+        );
+        assert_eq!(
+            restored.members[0].network_config.enable_magic_dns,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn network_dns_rejects_invalid_records_even_without_members() {
+        let mut candidate = intent();
+        candidate.members.clear();
+        candidate.acl_policy = None;
+        candidate.dns = Some(
+            toml::from_str(
+                r#"
+            enabled = true
+            [dns]
+            [[dns.zone]]
+            origin = "nas.example.test."
+            records = [{ name = "@", type = "A", value = "not-an-ip" }]
+        "#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            compile(&candidate),
+            Err(CompileError::InvalidDns(_))
+        ));
     }
 }
