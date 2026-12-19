@@ -14,6 +14,8 @@ pub(super) const HELLO: u8 = 1;
 pub(super) const OFFER: u8 = 2;
 pub(super) const ACCEPT: u8 = 3;
 pub(super) const DATA: u8 = 4;
+pub(super) const CLOSE: u8 = 5;
+pub(super) const CHECK: u8 = 6;
 pub(super) const OVERHEAD: usize = 1 + 24 + 16;
 
 pub(super) struct Keys {
@@ -21,7 +23,6 @@ pub(super) struct Keys {
     pub addresses: [Key; SLOTS],
     discovery: XChaCha20Poly1305,
     tunnel: XChaCha20Poly1305,
-    order: Key,
 }
 
 fn expand(root: &Key, label: &[u8], context: &[u8]) -> Key {
@@ -58,12 +59,7 @@ impl Keys {
             addresses,
             discovery: XChaCha20Poly1305::new(&expand(&root, b"discovery", &[]).into()),
             tunnel: XChaCha20Poly1305::new(&expand(&root, b"tunnel", &[]).into()),
-            order: expand(&root, b"region order", &[]),
         }
-    }
-
-    pub fn region_rank(&self, id: u32) -> Key {
-        expand(&self.order, b"region", &id.to_be_bytes())
     }
 
     fn cipher(&self, kind: u8) -> &XChaCha20Poly1305 {

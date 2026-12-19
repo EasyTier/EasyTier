@@ -1,44 +1,67 @@
 mod client;
 mod crypto;
-mod map;
 mod session;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Result, ensure};
 use crypto_box::SecretKey;
 use futures::{StreamExt, stream::FuturesUnordered};
+use parking_lot::Mutex;
 use rand::{Rng, rngs::OsRng};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
-    foundation::time::{Duration, Instant, sleep, timeout},
+    foundation::time::{Duration, sleep, timeout},
     host::dns::DnsResolver,
     peers::overlay::{HandshakeRole, OverlayAdapter, OverlayIngress, OverlayPeer},
     socket::tcp::{TcpBindOptions, VirtualTcpSocketFactory},
 };
 use client::{Dialer, RelayConnector};
 use crypto::Keys;
-use map::Region;
+use session::{BackendId, Event, Session};
 
 type Key = [u8; 32];
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DIALS: usize = 4;
 
-fn region_window() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 75
+fn endpoints(entries: Vec<Url>) -> Result<Vec<Url>> {
+    ensure!(!entries.is_empty(), "DERP requires an explicit endpoint");
+    let mut unique = Vec::new();
+    for entry in entries {
+        ensure!(
+            entry.scheme() == "derp"
+                && entry.host().is_some()
+                && entry.port() != Some(0)
+                && entry.username().is_empty()
+                && entry.password().is_none()
+                && matches!(entry.path(), "" | "/")
+                && entry.query().is_none()
+                && entry.fragment().is_none(),
+            "expected derp://host[:port]"
+        );
+        let authority = &entry[url::Position::BeforeHost..url::Position::AfterPort];
+        let url = Url::parse(&format!("https://{authority}/derp"))?;
+        if !unique.contains(&url) {
+            unique.push(url);
+        }
+    }
+    Ok(unique)
 }
 
 pub type DerpPeer<H> = OverlayPeer<DerpAdapter<Dialer<H>>>;
 
 pub struct DerpAdapter<Connector> {
     dialer: Connector,
-    map_url: Option<Url>,
+    endpoints: Vec<Url>,
     keys: Arc<Keys>,
 }
 
@@ -47,17 +70,18 @@ impl<H: VirtualTcpSocketFactory> DerpAdapter<Dialer<H>> {
         host: Arc<H>,
         dns: Arc<dyn DnsResolver>,
         bind: TcpBindOptions,
-        map_url: Option<Url>,
+        entries: Vec<Url>,
         name: String,
         secret: String,
     ) -> Result<Self> {
+        let endpoints = endpoints(entries)?;
         #[cfg(target_arch = "wasm32")]
         let keys = Keys::derive(&name, &secret)?;
         #[cfg(not(target_arch = "wasm32"))]
         let keys = tokio::task::spawn_blocking(move || Keys::derive(&name, &secret)).await??;
         Ok(Self {
             dialer: Dialer { host, dns, bind },
-            map_url,
+            endpoints,
             keys: Arc::new(keys),
         })
     }
@@ -66,44 +90,9 @@ impl<H: VirtualTcpSocketFactory> DerpAdapter<Dialer<H>> {
 #[async_trait::async_trait]
 impl<Connector: RelayConnector> OverlayAdapter for DerpAdapter<Connector> {
     async fn run(&self, ingress: OverlayIngress) -> Result<()> {
-        let url = self.map_url.clone();
-        let keys = self.keys.clone();
-        let dialer = &self.dialer;
-        let initial = if url.is_none() {
-            map::parse(map::BUILTIN, &keys)?
-        } else {
-            Vec::new()
-        };
-        let url = url.unwrap_or(Url::parse(map::DEFAULT_URL)?);
-        let (updates, mut maps) = watch::channel(initial);
-        let refresh = async {
-            loop {
-                let result = dialer
-                    .fetch_map(&url)
-                    .await
-                    .and_then(|bytes| map::parse(&bytes, &keys));
-                let delay = match result {
-                    Ok(regions) => {
-                        updates.send_if_modified(|previous| {
-                            if *previous == regions {
-                                return false;
-                            }
-                            *previous = regions;
-                            true
-                        });
-                        3600
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "DERP map refresh failed, retaining last valid map");
-                        300
-                    }
-                };
-                sleep(Duration::from_secs(delay)).await;
-            }
-        };
-        let network = Network::new(ingress, keys.clone());
-        let connect = connect(dialer, &network, &mut maps);
-        tokio::select! { result = connect => result, _ = refresh => Ok(()) }
+        let network = Network::new(ingress, self.keys.clone());
+        network.run(&self.dialer, &self.endpoints).await;
+        Ok(())
     }
 }
 
@@ -111,7 +100,24 @@ struct Network {
     identity: SecretKey,
     ingress: OverlayIngress,
     keys: Arc<Keys>,
-    admission: Arc<session::Admission>,
+    servers: Mutex<HashMap<Key, CancellationToken>>,
+    dials: Semaphore,
+}
+
+struct Registration<'network> {
+    network: &'network Network,
+    server: Key,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.network
+            .servers
+            .lock()
+            .remove(&self.server)
+            .unwrap()
+            .cancel();
+    }
 }
 
 impl Network {
@@ -120,192 +126,187 @@ impl Network {
             identity: SecretKey::generate(&mut OsRng),
             ingress,
             keys,
-            admission: session::Admission::new(),
-        }
-    }
-}
-
-struct Rotation {
-    window: u64,
-    index: usize,
-    selected: Option<u32>,
-    failures: u32,
-    retry: Instant,
-}
-
-impl Rotation {
-    fn new(window: u64) -> Self {
-        Self {
-            window,
-            index: 0,
-            selected: None,
-            failures: 0,
-            retry: Instant::now(),
+            servers: Mutex::default(),
+            dials: Semaphore::new(MAX_DIALS),
         }
     }
 
-    fn target(&mut self, regions: &[Region], window: u64) -> Option<Region> {
-        self.selected = None;
-        if regions.is_empty() {
-            return None;
+    fn register(&self, server: Key) -> Result<Registration<'_>, CancellationToken> {
+        let mut servers = self.servers.lock();
+        if let Some(existing) = servers.get(&server) {
+            return Err(existing.clone());
         }
-        if window != self.window {
-            self.window = window;
-            self.index = (window % regions.len() as u64) as usize;
-            self.failures = 0;
-            self.retry =
-                Instant::now() + Duration::from_millis(rand::thread_rng().gen_range(500..=2500));
-        }
-        if Instant::now() < self.retry {
-            return None;
-        }
-        let mut region = regions[self.index % regions.len()].clone();
-        let cycle = self.window / regions.len() as u64;
-        let first = (cycle % region.nodes.len() as u64) as usize;
-        region.nodes.rotate_left(first);
-        self.selected = Some(region.id);
-        Some(region)
+        servers.insert(server, CancellationToken::new());
+        Ok(Registration {
+            network: self,
+            server,
+        })
     }
 
-    fn failed(&mut self, region: u32) {
-        if self.selected != Some(region) {
-            return;
-        }
-        self.failures = (self.failures + 1).min(6);
-        self.index += 1;
-        let delay = rand::thread_rng().gen_range(500..=1000) * (1 << self.failures);
-        self.retry = Instant::now() + Duration::from_millis(delay);
-    }
-}
-
-async fn connect<Connector: RelayConnector>(
-    dialer: &Connector,
-    network: &Network,
-    maps: &mut watch::Receiver<Vec<Region>>,
-) -> Result<()> {
-    let (discovery, _) = watch::channel(0);
-    let mut running = HashSet::new();
-    let mut sessions = FuturesUnordered::new();
-    let mut rotation = Rotation::new(region_window());
-    loop {
-        let target = rotation.target(&maps.borrow_and_update(), region_window());
-        if let Some(region) = target {
-            let id = region.id;
-            if *discovery.borrow() != id {
-                discovery.send_replace(id);
-            }
-            if running.insert(id) {
-                let session =
-                    serve_region(dialer, region, network, maps.clone(), discovery.subscribe());
-                sessions.push(async move { (id, session.await) });
-            }
-        }
+    async fn run(&self, dialer: &impl RelayConnector, urls: &[Url]) {
+        let (events, inbox) = mpsc::channel(256);
+        let mut entries: FuturesUnordered<_> = urls
+            .iter()
+            .map(|url| self.maintain(dialer, url, &events))
+            .collect();
         tokio::select! {
-            Some((id, result)) = sessions.next(), if !sessions.is_empty() => {
-                running.remove(&id);
-                if let Err(error) = result {
-                    tracing::warn!(%error, region = id, "DERP connection failed");
-                    rotation.failed(id);
+            _ = entries.next() => {},
+            _ = Session::new(self).run(inbox) => {},
+        }
+    }
+
+    async fn maintain(
+        &self,
+        dialer: &impl RelayConnector,
+        url: &Url,
+        events: &mpsc::Sender<Event>,
+    ) {
+        let (addresses, _) = watch::channel(Vec::new());
+        let mut running = HashSet::new();
+        let mut workers = FuturesUnordered::new();
+        let refresh = async {
+            loop {
+                match timeout(DIAL_TIMEOUT, dialer.resolve(url)).await {
+                    Ok(Ok(addrs)) => {
+                        addresses.send_replace(addrs);
+                        sleep(Duration::from_secs(60)).await;
+                    }
+                    error => {
+                        tracing::warn!(%url, ?error, "DERP resolution failed");
+                        sleep(Duration::from_secs(5)).await;
+                    }
                 }
             }
-            changed = maps.changed() => changed?,
-            _ = sleep(Duration::from_secs(1)) => {}
+        };
+        tokio::pin!(refresh);
+        let mut updates = addresses.subscribe();
+        loop {
+            for &address in updates.borrow_and_update().iter() {
+                if running.insert(address) {
+                    let mut current = addresses.subscribe();
+                    workers.push(async move {
+                        let retry = async {
+                            let mut delay = 1;
+                            loop {
+                                match self.connect(dialer, url, address, events).await {
+                                    Ok(()) => delay = 1,
+                                    Err(error) => {
+                                        tracing::warn!(%address, %url, %error, "DERP dial failed");
+                                        delay = (delay * 2).min(60);
+                                    }
+                                }
+                                let jitter = rand::thread_rng().gen_range(0..1000);
+                                sleep(Duration::from_millis(delay * 1000 + jitter)).await;
+                            }
+                        };
+                        tokio::select! {
+                            _ = current.wait_for(|set| !set.contains(&address)) => {},
+                            _ = retry => {},
+                        }
+                        address
+                    });
+                }
+            }
+            tokio::select! {
+                _ = &mut refresh => return,
+                _ = updates.changed() => {},
+                Some(address) = workers.next(), if !workers.is_empty() => {running.remove(&address);}
+            }
         }
     }
-}
 
-async fn serve_region<Connector: RelayConnector>(
-    dialer: &Connector,
-    region: Region,
-    network: &Network,
-    mut maps: watch::Receiver<Vec<Region>>,
-    mut discovery: watch::Receiver<u32>,
-) -> Result<()> {
-    let mut last_error = None;
-    for url in &region.nodes {
-        let removed = maps.wait_for(|regions| {
-            !regions
-                .iter()
-                .any(|entry| entry.id == region.id && entry.nodes.contains(url))
-        });
-        tokio::pin!(removed);
-        let connection = tokio::select! {
-            biased;
-            _ = &mut removed => return Ok(()),
-            _ = discovery.wait_for(|selected| *selected != region.id) => return Ok(()),
-            result = dialer.connect(url, &network.identity) => result,
-        };
-        let stream = match connection {
-            Ok(stream) => stream,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
+    async fn connect(
+        &self,
+        dialer: &impl RelayConnector,
+        url: &Url,
+        address: SocketAddr,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<()> {
+        let permit = self.dials.acquire().await?;
+        let (mut stream, server) = timeout(DIAL_TIMEOUT, dialer.open(url, address)).await??;
+        let _registration = match self.register(server) {
+            Ok(registration) => registration,
+            Err(active) => {
+                drop(stream);
+                drop(permit);
+                active.cancelled().await;
+                return Ok(());
             }
         };
-        tracing::info!(region = region.id, "connected to DERP");
-        let (incoming, inbox) = mpsc::channel(64);
+        timeout(
+            DIAL_TIMEOUT,
+            client::handshake(&mut stream, server, &self.identity),
+        )
+        .await??;
+        drop(permit);
+        tracing::info!(%url, %address, "connected to DERP");
+        let id = rand::random();
         let (sender, outgoing) = mpsc::channel(64);
-        let (slots, hellos) = mpsc::channel(16);
-        let (selected, slot) = watch::channel(rand::thread_rng().gen_range(0..crypto::SLOTS));
-        let session = session::Session::new(network, sender);
-        let active = discovery.clone();
-        let discovery_listener = async {
-            loop {
-                if discovery
-                    .wait_for(|selected| *selected == region.id)
+        events.send(Event::Connected(id, sender)).await?;
+        let (incoming, mut packets) = mpsc::channel(64);
+        let forward = async {
+            while let Some(packet) = packets.recv().await {
+                if events
+                    .send(Event::Received(id, None, packet))
                     .await
                     .is_err()
                 {
-                    return;
-                }
-                tokio::select! {
-                    _ = listen(dialer, url, &network.keys, slots.clone(), selected.clone()) => return,
-                    _ = discovery.changed() => {}
+                    break;
                 }
             }
         };
         tokio::select! {
-            _ = removed => return Ok(()),
-            result = client::drive(stream, incoming, outgoing) => return result,
-            _ = discovery_listener => return Ok(()),
-            _ = session.run(inbox, hellos, slot, region.id, active) => return Ok(()),
-        }
-    }
-    Err(last_error.context("empty DERP region")?)
-}
-
-async fn listen<Connector: RelayConnector>(
-    dialer: &Connector,
-    url: &Url,
-    keys: &Keys,
-    slots: mpsc::Sender<session::SlotPacket>,
-    selected: watch::Sender<usize>,
-) {
-    loop {
-        let slot = *selected.borrow();
-        let lease = rand::thread_rng().gen_range(25..=40);
-        let result = timeout(Duration::from_secs(lease), async {
-            let stream = dialer.connect(url, &keys.slots[slot]).await?;
-            let (sender, mut packets) = mpsc::channel(8);
-            let (_keep_open, outgoing) = mpsc::channel(1);
-            tokio::select! {
-                result = client::drive(stream, sender, outgoing) => result,
-                _ = async {
-                    while let Some((source, data)) = packets.recv().await {
-                        if data.len() == session::HELLO_SIZE {
-                            let _ = slots.try_send((slot, source, data));
-                        }
-                    }
-                } => Ok(())
+            result = client::drive(stream, incoming, outgoing) => {
+                if let Err(error) = result {tracing::debug!(%address, %error, "DERP disconnected");}
             }
-        })
-        .await;
-        if let Ok(Err(error)) = result {
-            tracing::debug!(%error, "DERP slot unavailable, reselecting");
+            _ = forward => {},
+            _ = self.listen(dialer, url, address, server, id, events) => {},
         }
-        let delay = rand::thread_rng().gen_range(1000..=5000);
-        sleep(Duration::from_millis(delay)).await;
-        selected
-            .send_replace((slot + rand::thread_rng().gen_range(1..crypto::SLOTS)) % crypto::SLOTS);
+        events.send(Event::Disconnected(id)).await?;
+        Ok(())
+    }
+
+    async fn listen(
+        &self,
+        dialer: &impl RelayConnector,
+        url: &Url,
+        address: SocketAddr,
+        server: Key,
+        id: BackendId,
+        events: &mpsc::Sender<Event>,
+    ) {
+        let mut slot = rand::thread_rng().gen_range(0..crypto::SLOTS);
+        loop {
+            let lease = rand::thread_rng().gen_range(25..=40);
+            let result = async {
+                let permit = self.dials.acquire().await?;
+                let stream = timeout(DIAL_TIMEOUT, async {
+                    let (mut stream, key) = dialer.open(url, address).await?;
+                    ensure!(key == server, "DERP discovery backend changed");
+                    client::handshake(&mut stream, key, &self.keys.slots[slot]).await?;
+                    Ok::<_, anyhow::Error>(stream)
+                }).await??;
+                drop(permit);
+                let (sender, mut packets) = mpsc::channel(16);
+                let (_keep_open, outgoing) = mpsc::channel(1);
+                tokio::select! {
+                    result = client::drive(stream, sender, outgoing) => result,
+                    _ = sleep(Duration::from_secs(lease)) => Ok(()),
+                    _ = async {
+                        while let Some((source, data)) = packets.recv().await {
+                            if data.len() == session::HELLO_SIZE {
+                                let _ = events.try_send(Event::Received(id, Some(slot), (source, data)));
+                            }
+                        }
+                    } => Ok(()),
+                }
+            }.await;
+            if let Err(error) = result {
+                tracing::debug!(%address, %error, "DERP slot unavailable");
+            }
+            let delay = rand::thread_rng().gen_range(1000..=5000);
+            sleep(Duration::from_millis(delay)).await;
+            slot = (slot + rand::thread_rng().gen_range(1..crypto::SLOTS)) % crypto::SLOTS;
+        }
     }
 }

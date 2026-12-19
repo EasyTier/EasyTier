@@ -141,14 +141,6 @@ impl OverlayIngress {
     }
 
     #[cfg(feature = "derp")]
-    pub(crate) async fn release_redundant(&self, candidates: &[(PeerId, PeerConnId)]) -> usize {
-        let Some(node) = self.0.upgrade() else {
-            return 0;
-        };
-        node.release_redundant(candidates).await
-    }
-
-    #[cfg(feature = "derp")]
     pub(crate) fn retire(&self, (peer, conn): (PeerId, PeerConnId)) -> bool {
         self.0
             .upgrade()
@@ -272,48 +264,6 @@ impl Node {
             .and_then(|info| info.feature_flag)
             .and_then(|flags| flags.overlay_owner_peer_id)
             .filter(|owner| *owner != self.owner.my_peer_id())
-    }
-
-    async fn has_independent_direct_path(&self, peer_id: PeerId, conn_id: PeerConnId) -> bool {
-        let live = self
-            .peers
-            .list_peer_conns(peer_id)
-            .await
-            .is_some_and(|connections| {
-                connections
-                    .iter()
-                    .any(|info| info.conn_id == conn_id.to_string())
-            });
-        if !live {
-            return false;
-        }
-        let owner = self
-            .peers
-            .get_route_peer_info(peer_id)
-            .await
-            .and_then(|info| info.feature_flag)
-            .and_then(|flags| flags.overlay_owner_peer_id);
-        let Some(owner) = owner.filter(|owner| *owner != self.owner.my_peer_id()) else {
-            return false;
-        };
-        self.owner.has_directly_connected_conn(owner)
-            && self.owner.get_route().get_next_hop(owner).await == Some(owner)
-    }
-
-    async fn release_redundant(&self, candidates: &[(PeerId, PeerConnId)]) -> usize {
-        let _admission = self.admission.lock().await;
-        let mut released = 0;
-        for &(peer_id, conn_id) in candidates {
-            if self.stopping.is_cancelled() {
-                break;
-            }
-            if self.has_independent_direct_path(peer_id, conn_id).await
-                && self.peers.close_peer_conn(peer_id, &conn_id).await.is_ok()
-            {
-                released += 1;
-            }
-        }
-        released
     }
 
     async fn connect_ring(&self) -> Result<()> {

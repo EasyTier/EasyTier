@@ -1,379 +1,637 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::Arc,
 };
 
 use bytes::BytesMut;
 use futures::{sink, stream};
+use rand::Rng;
 use tokio::{
-    sync::{Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;
 
 use super::{
     HandshakeRole, Key, OverlayIngress,
     client::{MAX_PACKET, Packet},
-    crypto::{ACCEPT, DATA, HELLO, Keys, OFFER, OVERHEAD},
+    crypto::{ACCEPT, CHECK, CLOSE, DATA, HELLO, Keys, OFFER, OVERHEAD},
 };
 use crate::{
     config::PeerId,
-    foundation::time::{Duration, Instant, sleep},
-    packet::{ZCPacket, ZCPacketType},
-    peers::conn::peer_conn::PeerConnId,
+    foundation::time::{Duration, Instant, interval},
+    packet::{PacketType, ZCPacket, ZCPacketType},
+    peers::{conn::peer_conn::PeerConnId, overlay::DirectPath},
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, wrapper::TunnelWrapper},
 };
 
 type Challenge = [u8; 16];
-pub(super) type SlotPacket = (usize, Key, Vec<u8>);
+type Connection = (PeerId, PeerConnId);
+pub(super) type BackendId = u64;
 pub(super) const HELLO_SIZE: usize = OVERHEAD + 16;
 const OFFER_SIZE: usize = HELLO_SIZE + 16;
 const MAX_RESERVATIONS: usize = 64;
 const MAX_HANDSHAKES: usize = 4;
-const MAX_DATA: usize = MAX_PACKET - OVERHEAD;
-const QUEUE_PRESSURE_DELAY: Duration = Duration::from_secs(3);
+const MAX_DATA: usize = MAX_PACKET - OVERHEAD - 16;
+const PRESSURE_DELAY: Duration = Duration::from_secs(3);
+const RECOVERY_DELAY: Duration = Duration::from_secs(10);
+const MSG1_TIMEOUT: Duration = Duration::from_secs(2);
+const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct AdmissionState {
-    members: HashSet<Key>,
-    pending: usize,
+pub(super) enum Event {
+    Connected(BackendId, mpsc::Sender<Packet>),
+    Received(BackendId, Option<usize>, Packet),
+    Disconnected(BackendId),
 }
 
-pub(super) struct Admission {
-    state: Mutex<AdmissionState>,
-    handshakes: Arc<Semaphore>,
+struct Backend {
+    sender: mpsc::Sender<Packet>,
+    challenges: VecDeque<(Challenge, Instant)>,
+    probe: Instant,
+    budget: usize,
+    full_since: Option<Instant>,
+    recovering: Option<Instant>,
+    pressured: bool,
 }
 
-impl Admission {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(AdmissionState {
-                members: HashSet::new(),
-                pending: 0,
-            }),
-            handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
-        })
-    }
-
-    fn reserve(self: &Arc<Self>, remote: Key) -> Option<Reservation> {
-        let mut state = self.state.lock().unwrap();
-        if state.pending >= MAX_RESERVATIONS || state.members.contains(&remote) {
-            return None;
-        }
-        state.pending += 1;
-        state.members.insert(remote);
-        Some(Reservation {
-            member: Member {
-                admission: self.clone(),
-                remote,
-                pending: true,
-            },
-        })
-    }
-}
-
-struct Member {
-    admission: Arc<Admission>,
-    remote: Key,
-    pending: bool,
-}
-
-impl Member {
-    fn mark_authenticated(&mut self) {
-        if self.pending {
-            self.pending = false;
-            self.admission.state.lock().unwrap().pending -= 1;
+impl Backend {
+    fn new(sender: mpsc::Sender<Packet>) -> Self {
+        Self {
+            sender,
+            challenges: VecDeque::new(),
+            probe: Instant::now(),
+            budget: 32,
+            full_since: None,
+            recovering: None,
+            pressured: false,
         }
     }
-}
 
-impl Drop for Member {
-    fn drop(&mut self) {
-        let mut state = self.admission.state.lock().unwrap();
-        state.members.remove(&self.remote);
-        if self.pending {
-            state.pending -= 1;
+    fn sample(&mut self, now: Instant) {
+        let free = self.sender.capacity();
+        if free == 0 {
+            let since = *self.full_since.get_or_insert(now);
+            self.pressured |= now.duration_since(since) >= PRESSURE_DELAY;
+        } else {
+            self.full_since = None;
         }
+        if self.pressured && free * 2 > self.sender.max_capacity() {
+            let since = *self.recovering.get_or_insert(now);
+            if now.duration_since(since) >= RECOVERY_DELAY {
+                self.pressured = false;
+            }
+        } else {
+            self.recovering = None;
+        }
+    }
+
+    fn can_release(&self) -> bool {
+        self.pressured
+            && self.sender.capacity() == 0
+            && self
+                .full_since
+                .is_some_and(|since| since.elapsed() >= PRESSURE_DELAY)
     }
 }
 
-struct Reservation {
-    member: Member,
+enum Phase {
+    Offered(Instant),
+    Accepted(Instant, OwnedSemaphorePermit),
+    Handshaking(mpsc::Sender<ZCPacket>, CancellationToken),
+    Live(mpsc::Sender<ZCPacket>, Connection),
 }
 
-struct Offer {
-    challenge: Challenge,
+struct Neighbor {
+    backend: BackendId,
+    generation: Challenge,
+    phase: Phase,
+    path: Option<DirectPath>,
+}
+
+struct Released {
+    backend: BackendId,
+    generation: Challenge,
+    path: DirectPath,
+    suppressed: bool,
+    pending_close: bool,
     expires: Instant,
-    reservation: Reservation,
 }
 
-struct Link {
-    member: Member,
-    sender: mpsc::Sender<ZCPacket>,
-    connection: Option<(PeerId, PeerConnId)>,
+struct Inspection {
+    remote: Key,
+    generation: Challenge,
+    connection: Option<Connection>,
+    path: Option<DirectPath>,
 }
 
 pub(super) struct Session {
     ingress: OverlayIngress,
     keys: Arc<Keys>,
     local: Key,
-    sender: mpsc::Sender<Packet>,
-    challenges: VecDeque<Challenge>,
-    offers: HashMap<Key, Offer>,
-    links: HashMap<Key, Link>,
-    admission: Arc<Admission>,
-    admissions: JoinSet<(Key, anyhow::Result<(PeerId, PeerConnId)>)>,
-    queue_full_since: Option<Instant>,
-    pressure_released: bool,
+    backends: HashMap<BackendId, Backend>,
+    neighbors: HashMap<Key, Neighbor>,
+    released: HashMap<Key, Released>,
+    permits: Arc<Semaphore>,
+    admissions: JoinSet<(Key, Challenge, anyhow::Result<Connection>)>,
+    inspections: JoinSet<Vec<Inspection>>,
 }
 
 impl Session {
-    pub fn new(network: &super::Network, sender: mpsc::Sender<Packet>) -> Self {
+    pub fn new(network: &super::Network) -> Self {
         Self {
             ingress: network.ingress.clone(),
             keys: network.keys.clone(),
             local: *network.identity.public_key().as_bytes(),
-            sender,
-            admission: network.admission.clone(),
-            challenges: VecDeque::new(),
-            offers: HashMap::new(),
-            links: HashMap::new(),
+            backends: HashMap::new(),
+            neighbors: HashMap::new(),
+            released: HashMap::new(),
+            permits: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             admissions: JoinSet::new(),
-            queue_full_since: None,
-            pressure_released: false,
+            inspections: JoinSet::new(),
         }
     }
 
-    pub async fn run(
-        mut self,
-        mut inbox: mpsc::Receiver<Packet>,
-        mut hellos: mpsc::Receiver<SlotPacket>,
-        slot: watch::Receiver<usize>,
-        region: u32,
-        mut discovery: watch::Receiver<u32>,
-    ) {
-        let mut probe = Instant::now();
-        let mut reset = Instant::now();
-        let mut budget = 0;
+    pub async fn run(mut self, mut events: mpsc::Receiver<Event>) {
+        let mut ticks = interval(Duration::from_secs(1));
         loop {
-            let now = Instant::now();
-            let active = *discovery.borrow_and_update() == region;
-            if now >= reset {
-                reset = now + Duration::from_secs(1);
-                budget = 32;
-                self.links
-                    .retain(|_, link| !link.sender.is_closed() || link.connection.is_none());
-                self.release_pressure(now).await;
-                self.offers.retain(|_, offer| offer.expires > now);
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(Event::Connected(id, sender)) => {
+                        self.backends.insert(id, Backend::new(sender));
+                        self.probe(id);
+                    }
+                    Some(Event::Received(id, slot, (source, mut packet))) => self.receive(id, slot, source, &mut packet),
+                    Some(Event::Disconnected(id)) => self.disconnect(id),
+                    None => break,
+                },
+                Some(result) = self.admissions.join_next() => {
+                    let (remote, generation, result) = result.expect("DERP admission task panicked");
+                    self.finish(remote, generation, result);
+                }
+                Some(result) = self.inspections.join_next() => {
+                    self.review(result.expect("DERP path inspection panicked"));
+                }
+                _ = ticks.tick() => self.tick(),
             }
-            if !active && self.links.is_empty() && self.offers.is_empty() {
+        }
+    }
+
+    fn disconnect(&mut self, id: BackendId) {
+        self.backends.remove(&id);
+        let affected: Vec<_> = self
+            .neighbors
+            .iter()
+            .filter_map(|(key, neighbor)| (neighbor.backend == id).then_some(*key))
+            .collect();
+        for remote in affected {
+            self.close(remote, false);
+        }
+        for backend in self.backends.values_mut() {
+            backend.probe = Instant::now();
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let closed: Vec<_> = self
+            .backends
+            .iter()
+            .filter_map(|(id, backend)| backend.sender.is_closed().then_some(*id))
+            .collect();
+        for id in closed {
+            self.disconnect(id);
+        }
+        let mut probes = Vec::new();
+        for (&id, backend) in &mut self.backends {
+            backend.budget = 32;
+            backend.sample(now);
+            if now >= backend.probe {
+                probes.push(id);
+            }
+        }
+        let mut expired = Vec::new();
+        let mut checks = Vec::new();
+        for (&remote, neighbor) in &mut self.neighbors {
+            match &neighbor.phase {
+                Phase::Offered(deadline) | Phase::Accepted(deadline, _) if *deadline <= now => {
+                    expired.push(remote)
+                }
+                Phase::Live(input, _) if input.is_closed() => expired.push(remote),
+                Phase::Live(_, connection) => {
+                    if !self.backends[&neighbor.backend].pressured {
+                        neighbor.path = None;
+                    } else if self.inspections.is_empty() {
+                        checks.push(Inspection {
+                            remote,
+                            generation: neighbor.generation,
+                            connection: Some(*connection),
+                            path: neighbor.path.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for remote in expired {
+            self.close(remote, true);
+        }
+        for (&remote, released) in &mut self.released {
+            if released.pending_close
+                && let Some(backend) = self.backends.get(&released.backend)
+                && let Ok(permit) = backend.sender.try_reserve()
+            {
+                permit.send((
+                    remote,
+                    self.keys
+                        .seal(CLOSE, &self.local, &remote, &released.generation),
+                ));
+                released.pending_close = false;
+            }
+            if self.inspections.is_empty() {
+                checks.push(Inspection {
+                    remote,
+                    generation: released.generation,
+                    connection: None,
+                    path: Some(released.path.clone()),
+                });
+            }
+        }
+        if !checks.is_empty() {
+            let ingress = self.ingress.clone();
+            self.inspections.spawn(async move {
+                for check in &mut checks {
+                    if let Some(path) = &check.path {
+                        if !ingress.direct_route(path, check.connection).await {
+                            check.path = None;
+                        }
+                    } else if let Some(connection) = check.connection {
+                        check.path = ingress.direct_path(connection).await;
+                    }
+                }
+                checks
+            });
+        }
+        for id in probes {
+            self.probe(id);
+        }
+    }
+
+    fn review(&mut self, checks: Vec<Inspection>) {
+        let now = Instant::now();
+        let mut released = Vec::new();
+        for check in checks {
+            let remote = check.remote;
+            if check.connection.is_none() {
+                let Some(previous) = self.released.get_mut(&remote) else {
+                    continue;
+                };
+                if previous.generation != check.generation {
+                    continue;
+                }
+                if check.path.is_none()
+                    || !previous.path.stable(&self.ingress, Duration::from_secs(3))
+                    || (!previous.suppressed && now >= previous.expires)
+                {
+                    self.released.remove(&remote);
+                    for backend in self.backends.values_mut() {
+                        backend.probe = now;
+                    }
+                } else if previous.suppressed
+                    && !self
+                        .backends
+                        .get(&previous.backend)
+                        .is_some_and(|backend| backend.pressured)
+                {
+                    previous.suppressed = false;
+                    previous.expires = now + Duration::from_secs(30);
+                }
+                continue;
+            }
+            let Some(neighbor) = self.neighbors.get_mut(&remote) else {
+                continue;
+            };
+            if neighbor.generation != check.generation {
+                continue;
+            }
+            let id = neighbor.backend;
+            neighbor.path = check.path;
+            if let Some(path) = &mut neighbor.path
+                && !released.contains(&id)
+                && self.backends[&id].can_release()
+                && path.confirmed(&self.ingress)
+            {
+                self.released.insert(
+                    remote,
+                    Released {
+                        backend: id,
+                        generation: neighbor.generation,
+                        path: path.clone(),
+                        suppressed: true,
+                        pending_close: true,
+                        expires: now,
+                    },
+                );
+                self.close(remote, false);
+                released.push(id);
+            }
+        }
+    }
+
+    fn send(&self, id: BackendId, kind: u8, destination: Key, data: &[u8]) -> bool {
+        let Some(backend) = self.backends.get(&id) else {
+            return false;
+        };
+        let payload = self.keys.seal(kind, &self.local, &destination, data);
+        backend.sender.try_send((destination, payload)).is_ok()
+    }
+
+    fn probe(&mut self, id: BackendId) {
+        let challenge: Challenge = rand::random();
+        let backend = self.backends.get_mut(&id).unwrap();
+        backend.probe = Instant::now() + Duration::from_secs(rand::thread_rng().gen_range(5..=8));
+        backend
+            .challenges
+            .push_front((challenge, Instant::now() + OFFER_TIMEOUT));
+        backend.challenges.truncate(3);
+        for &address in &self.keys.addresses {
+            self.send(id, HELLO, address, &challenge);
+        }
+    }
+
+    fn reserve(&mut self, remote: Key) -> bool {
+        if self
+            .released
+            .get(&remote)
+            .is_some_and(|record| record.suppressed)
+        {
+            return false;
+        }
+        if self
+            .neighbors
+            .values()
+            .filter(|neighbor| !matches!(neighbor.phase, Phase::Live(..)))
+            .count()
+            < MAX_RESERVATIONS
+        {
+            return true;
+        }
+        if self.released.contains_key(&remote) {
+            return false;
+        }
+        let replace = self.neighbors.iter().find_map(|(key, neighbor)| {
+            (matches!(neighbor.phase, Phase::Offered(_)) && self.released.contains_key(key))
+                .then_some(*key)
+        });
+        if let Some(key) = replace {
+            self.neighbors.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    fn receive(&mut self, id: BackendId, slot: Option<usize>, remote: Key, packet: &mut [u8]) {
+        if remote == self.local || packet.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backends.get_mut(&id) else {
+            return;
+        };
+        let kind = packet[0];
+        if slot.is_some() != (kind == HELLO) {
+            return;
+        }
+        if kind != DATA {
+            if backend.budget == 0 || !matches!(packet.len(), HELLO_SIZE | OFFER_SIZE) {
                 return;
             }
-            if active && now >= probe {
-                let alone = self.admission.state.lock().unwrap().members.is_empty();
-                probe = now + Duration::from_secs(if alone { 6 } else { 30 });
-                self.probe(*slot.borrow());
-            }
-            tokio::select! {
-                changed = discovery.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    self.challenges.clear();
-                }
-                Some((slot, source, mut packet)) = hellos.recv() => {
-                    if active && budget > 0 {
-                        budget -= 1;
-                        self.hello(slot, source, &mut packet);
-                    }
-                }
-                Some((source, mut packet)) = inbox.recv() => {
-                    if packet.first() == Some(&DATA) {
-                        self.receive(source, &mut packet);
-                    } else if budget > 0 && (active || self.offers.contains_key(&source)) {
-                        budget -= 1;
-                        self.negotiate(source, &mut packet);
-                    }
-                }
-                Some(result) = self.admissions.join_next() => {
-                    if let Ok((source, result)) = result {
-                        self.finish_admission(source, result);
-                    }
-                }
-                _ = sleep(reset.saturating_duration_since(now)) => {}
-            }
+            backend.budget -= 1;
         }
-    }
-
-    async fn release_pressure(&mut self, now: Instant) -> bool {
-        if self.sender.capacity() > 0 {
-            self.queue_full_since = None;
-            self.pressure_released = false;
-            return false;
-        }
-        let since = *self.queue_full_since.get_or_insert(now);
-        if now.duration_since(since) < QUEUE_PRESSURE_DELAY || self.pressure_released {
-            return false;
-        }
-        let candidates: Vec<_> = self
-            .links
-            .values()
-            .filter_map(|link| link.connection)
-            .collect();
-        let released = self.ingress.release_redundant(&candidates).await;
-        self.pressure_released = released > 0;
-        self.pressure_released
-    }
-
-    fn send(&mut self, kind: u8, destination: Key, data: &[u8]) -> bool {
-        let payload = self.keys.seal(kind, &self.local, &destination, data);
-        match self.sender.try_send((destination, payload)) {
-            Ok(()) => {
-                self.queue_full_since = None;
-                self.pressure_released = false;
-                true
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.queue_full_since.get_or_insert_with(Instant::now);
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-
-    fn probe(&mut self, listening: usize) {
-        let challenge: Challenge = rand::random();
-        self.challenges.push_front(challenge);
-        self.challenges.truncate(3);
-        for index in 0..self.keys.addresses.len() {
-            if index != listening {
-                let address = self.keys.addresses[index];
-                self.send(HELLO, address, &challenge);
-            }
-        }
-    }
-
-    fn hello(&mut self, slot: usize, source: Key, packet: &mut [u8]) {
-        if source == self.local
-            || packet.first() != Some(&HELLO)
-            || self.offers.contains_key(&source)
-            || self.links.contains_key(&source)
-        {
-            return;
-        }
-        let Some(challenge) = self.keys.open(&source, &self.keys.addresses[slot], packet) else {
+        let destination = slot.map_or(&self.local, |index| &self.keys.addresses[index]);
+        let Some(data) = self.keys.open(&remote, destination, packet) else {
             return;
         };
-        let Some(reservation) = self.admission.reserve(source) else {
+        let Some((first, rest)) = data.split_first_chunk::<16>() else {
             return;
         };
-        let reply: Challenge = rand::random();
-        if self.send(OFFER, source, &[challenge, &reply].concat()) {
-            self.offers.insert(
-                source,
-                Offer {
-                    challenge: reply,
-                    expires: Instant::now() + Duration::from_secs(10),
-                    reservation,
-                },
-            );
-        }
-    }
-
-    fn negotiate(&mut self, source: Key, packet: &mut [u8]) {
-        if source == self.local
-            || self.links.contains_key(&source)
-            || !matches!(packet.len(), HELLO_SIZE | OFFER_SIZE)
-        {
-            return;
-        }
-        let kind = packet[0];
-        let Some(data) = self.keys.open(&source, &self.local, packet) else {
-            return;
-        };
-        let Reservation { member } = match kind {
+        let now = Instant::now();
+        match kind {
+            HELLO if rest.is_empty() => {
+                if let Some(neighbor) = self.neighbors.get(&remote) {
+                    if matches!(neighbor.phase, Phase::Live(..)) {
+                        self.send(id, CHECK, remote, &neighbor.generation);
+                    }
+                    return;
+                }
+                if !self.reserve(remote) {
+                    return;
+                }
+                let generation: Challenge = rand::random();
+                if self.send(id, OFFER, remote, &[&first[..], &generation].concat()) {
+                    self.neighbors.insert(
+                        remote,
+                        Neighbor {
+                            backend: id,
+                            generation,
+                            phase: Phase::Offered(now + OFFER_TIMEOUT),
+                            path: None,
+                        },
+                    );
+                }
+            }
             OFFER
-                if data.len() == 32
-                    && self
+                if rest.len() == 16
+                    && backend
                         .challenges
                         .iter()
-                        .any(|challenge| challenge == &data[..16]) =>
+                        .any(|(challenge, expiry)| challenge == first && *expiry > now) =>
             {
-                let reservation = self
-                    .offers
-                    .remove(&source)
-                    .map(|offer| offer.reservation)
-                    .or_else(|| self.admission.reserve(source));
-                let Some(reservation) = reservation else {
-                    return;
-                };
-                if !self.send(ACCEPT, source, &data[16..]) {
+                if let Some(neighbor) = self.neighbors.get(&remote) {
+                    if !matches!(neighbor.phase, Phase::Offered(_)) || self.local < remote {
+                        return;
+                    }
+                    self.neighbors.remove(&remote);
+                } else if !self.reserve(remote) {
                     return;
                 }
-                reservation
+                let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                    return;
+                };
+                let generation: Challenge = rand::random();
+                self.neighbors.insert(
+                    remote,
+                    Neighbor {
+                        backend: id,
+                        generation,
+                        phase: Phase::Accepted(now + MSG1_TIMEOUT, permit),
+                        path: None,
+                    },
+                );
+                if !self.send(id, ACCEPT, remote, &[rest, &generation].concat()) {
+                    self.neighbors.remove(&remote);
+                }
             }
-            ACCEPT
-                if self.offers.get(&source).is_some_and(|offer| {
-                    offer.challenge == data && offer.expires > Instant::now()
-                }) =>
+            ACCEPT if rest.len() == 16 => {
+                let Some(neighbor) = self.neighbors.get(&remote) else {
+                    return;
+                };
+                if neighbor.backend != id
+                    || neighbor.generation != *first
+                    || !matches!(neighbor.phase, Phase::Offered(deadline) if deadline > now)
+                {
+                    return;
+                }
+                self.neighbors.remove(&remote);
+                let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                    self.send(id, CLOSE, remote, rest);
+                    return;
+                };
+                self.start(id, remote, rest.try_into().unwrap(), permit, None);
+            }
+            CHECK
+                if rest.is_empty()
+                    && self
+                        .neighbors
+                        .get(&remote)
+                        .is_none_or(|neighbor| neighbor.generation != *first) =>
             {
-                self.offers.remove(&source).unwrap().reservation
+                self.send(id, CLOSE, remote, first);
             }
-            _ => return,
-        };
+            CLOSE
+                if rest.is_empty()
+                    && self
+                        .neighbors
+                        .get(&remote)
+                        .is_some_and(|neighbor| neighbor.generation == *first) =>
+            {
+                let retry = now + Duration::from_millis(rand::thread_rng().gen_range(500..=2000));
+                backend.probe = backend.probe.min(retry);
+                self.close(remote, false);
+            }
+            DATA => {
+                let Some(neighbor) = self.neighbors.get(&remote) else {
+                    return;
+                };
+                if neighbor.backend != id || neighbor.generation != *first {
+                    return;
+                }
+                let packet =
+                    ZCPacket::new_from_buf(BytesMut::from(rest), ZCPacketType::DummyTunnel);
+                let Some(header) = packet.peer_manager_header() else {
+                    return;
+                };
+                match &neighbor.phase {
+                    Phase::Accepted(deadline, _)
+                        if now < *deadline
+                            && header.packet_type == PacketType::NoiseHandshakeMsg1 as u8 =>
+                    {
+                        let Phase::Accepted(_, permit) =
+                            self.neighbors.remove(&remote).unwrap().phase
+                        else {
+                            unreachable!()
+                        };
+                        self.start(id, remote, *first, permit, Some(packet));
+                    }
+                    Phase::Handshaking(input, _) | Phase::Live(input, _) => {
+                        let _ = input.try_send(packet);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start(
+        &mut self,
+        id: BackendId,
+        remote: Key,
+        generation: Challenge,
+        permit: OwnedSemaphorePermit,
+        first: Option<ZCPacket>,
+    ) {
         let (input, receiver) = mpsc::channel(32);
-        self.links.insert(
-            source,
-            Link {
-                member,
-                sender: input,
-                connection: None,
+        let role = if let Some(packet) = first {
+            input.try_send(packet).unwrap();
+            HandshakeRole::Responder
+        } else {
+            HandshakeRole::Initiator
+        };
+        let cancelled = CancellationToken::new();
+        self.neighbors.insert(
+            remote,
+            Neighbor {
+                backend: id,
+                generation,
+                phase: Phase::Handshaking(input, cancelled.clone()),
+                path: None,
             },
         );
         let tunnel = tunnel(
             self.keys.clone(),
             self.local,
-            source,
-            self.sender.clone(),
+            remote,
+            generation,
+            self.backends[&id].sender.clone(),
             receiver,
         );
         let ingress = self.ingress.clone();
-        let role = if self.local < source {
-            HandshakeRole::Initiator
-        } else {
-            HandshakeRole::Responder
-        };
-        let admission = self.admission.clone();
         self.admissions.spawn(async move {
-            let _permit = admission.handshakes.clone().acquire_owned().await.unwrap();
-            let result = ingress.admit(tunnel, role).await;
-            (source, result)
+            let _permit = permit;
+            (
+                remote,
+                generation,
+                ingress.admit_until(tunnel, role, cancelled).await,
+            )
         });
     }
 
-    fn finish_admission(&mut self, source: Key, result: anyhow::Result<(PeerId, PeerConnId)>) {
+    fn finish(&mut self, remote: Key, generation: Challenge, result: anyhow::Result<Connection>) {
+        if let Some(neighbor) = self.neighbors.get_mut(&remote)
+            && neighbor.generation == generation
+            && let Phase::Handshaking(input, cancelled) = &neighbor.phase
+        {
+            if let Ok(connection) = result
+                && !cancelled.is_cancelled()
+                && !input.is_closed()
+            {
+                neighbor.phase = Phase::Live(input.clone(), connection);
+                self.released.remove(&remote);
+                return;
+            }
+            let id = neighbor.backend;
+            self.neighbors.remove(&remote);
+            self.send(id, CLOSE, remote, &generation);
+        }
         match result {
-            Ok((peer, conn)) => {
-                let link = self.links.get_mut(&source).unwrap();
-                link.member.mark_authenticated();
-                link.connection = Some((peer, conn));
+            Ok(connection) => {
+                self.ingress.retire(connection);
             }
-            Err(error) => {
-                self.links.remove(&source);
-                tracing::debug!(%error, "DERP peer admission failed");
-            }
+            Err(error) => tracing::debug!(%error, "DERP peer admission failed"),
         }
     }
 
-    fn receive(&self, source: Key, packet: &mut [u8]) {
-        let Some(link) = self.links.get(&source) else {
+    fn close(&mut self, remote: Key, notify: bool) {
+        let Some(neighbor) = self.neighbors.get(&remote) else {
             return;
         };
-        if let Some(payload) = self.keys.open(&source, &self.local, packet) {
-            let packet = ZCPacket::new_from_buf(BytesMut::from(payload), ZCPacketType::DummyTunnel);
-            if packet.peer_manager_header().is_some() {
-                let _ = link.sender.try_send(packet);
-            }
+        if notify && !matches!(neighbor.phase, Phase::Offered(_)) {
+            self.send(neighbor.backend, CLOSE, remote, &neighbor.generation);
         }
+        match &neighbor.phase {
+            Phase::Handshaking(_, cancelled) => {
+                cancelled.cancel();
+                return;
+            }
+            Phase::Live(_, connection) => {
+                self.ingress.retire(*connection);
+            }
+            _ => {}
+        }
+        self.neighbors.remove(&remote);
     }
 }
 
@@ -390,6 +648,7 @@ fn tunnel(
     keys: Arc<Keys>,
     local: Key,
     remote: Key,
+    generation: Challenge,
     sender: mpsc::Sender<Packet>,
     receiver: mpsc::Receiver<ZCPacket>,
 ) -> Box<dyn Tunnel> {
@@ -409,7 +668,7 @@ fn tunnel(
             if data.len() > MAX_DATA {
                 return Err(TunnelError::ExceedMaxPacketSize(MAX_DATA, data.len()));
             }
-            let payload = keys.seal(DATA, &local, &remote, data);
+            let payload = keys.seal(DATA, &local, &remote, &[&generation[..], data].concat());
             sender
                 .send((remote, payload))
                 .await
@@ -418,264 +677,4 @@ fn tunnel(
         },
     );
     Box::new(TunnelWrapper::new(reader, writer, Some(info)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn derp_authenticated_members_do_not_consume_reservation_budget() {
-        let device = super::super::tests::device(1).await;
-        let admission = &device.network.admission;
-        let mut authenticated = Vec::new();
-        for index in 0..=MAX_RESERVATIONS {
-            let reservation = admission.reserve([index as u8; 32]).unwrap();
-            let mut member = reservation.member;
-            member.mark_authenticated();
-            authenticated.push(member);
-        }
-        assert_eq!(authenticated.len(), 65);
-
-        let mut pending = Vec::new();
-        for index in 0..MAX_RESERVATIONS {
-            pending.push(admission.reserve([100 + index as u8; 32]).unwrap());
-        }
-        assert!(admission.reserve([255; 32]).is_none());
-        assert_eq!(admission.handshakes.available_permits(), MAX_HANDSHAKES);
-        drop(pending.pop());
-        assert!(admission.reserve([255; 32]).is_some());
-        drop((authenticated, pending));
-        device.stop().await;
-    }
-
-    #[tokio::test]
-    async fn derp_limits_only_active_handshakes_to_four() {
-        let device = super::super::tests::device(1).await;
-        let network = &device.network;
-        let admission = &network.admission;
-        let (sender, mut sent) = mpsc::channel(16);
-        let mut session = Session::new(network, sender);
-        for index in 0..6 {
-            let source = [100 + index as u8; 32];
-            let challenge = [index as u8; 16];
-            session.challenges.push_back(challenge);
-            let mut offer = network.keys.seal(
-                OFFER,
-                &source,
-                &session.local,
-                &[challenge, challenge].concat(),
-            );
-            session.negotiate(source, &mut offer);
-            assert_eq!(sent.try_recv().unwrap().1[0], ACCEPT);
-        }
-        assert_eq!(session.admissions.len(), 6);
-        while admission.handshakes.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(session.admissions.len(), 6);
-        assert_eq!(session.links.len(), 6);
-        drop(session);
-        device.stop().await;
-    }
-
-    #[tokio::test]
-    async fn derp_sustained_queue_pressure_releases_only_redundant_links_once() {
-        let left = super::super::tests::device(1).await;
-        let right = super::super::tests::device(2).await;
-        let no_alternative = super::super::tests::device(3).await;
-        let redundant = left.connect_overlay(&right).await;
-        let retained = left.connect_overlay(&no_alternative).await;
-        let (sender, mut sent) = mpsc::channel(1);
-        let mut session = Session::new(&left.network, sender);
-        for (remote, connection) in [
-            (*right.network.identity.public_key().as_bytes(), redundant),
-            (
-                *no_alternative.network.identity.public_key().as_bytes(),
-                retained,
-            ),
-        ] {
-            let reservation = left.network.admission.reserve(remote).unwrap();
-            let (sender, _receiver) = mpsc::channel(1);
-            session.links.insert(
-                remote,
-                Link {
-                    member: reservation.member,
-                    sender,
-                    connection: Some(connection),
-                },
-            );
-        }
-        session.sender.try_send(([0; 32], Vec::new())).unwrap();
-
-        let now = Instant::now();
-        session.queue_full_since = Some(now);
-        assert!(!session.release_pressure(now).await);
-        let now = Instant::now();
-        session.queue_full_since = Some(now - QUEUE_PRESSURE_DELAY);
-        assert!(!session.release_pressure(now).await);
-        assert!(left.overlay.neighbors().await.contains(&redundant.0));
-
-        left.connect_direct(&right).await;
-        let owner = right.owner.my_peer_id();
-        crate::foundation::time::timeout(Duration::from_secs(10), async {
-            while left.owner.get_route().get_next_hop(owner).await != Some(owner)
-                || !left.owner.has_directly_connected_conn(owner)
-            {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        let now = Instant::now();
-        session.queue_full_since = Some(now);
-        assert!(!session.release_pressure(now).await);
-        let now = Instant::now();
-        session.queue_full_since = Some(now - QUEUE_PRESSURE_DELAY);
-        assert!(session.release_pressure(now).await);
-        assert!(!session.release_pressure(now).await);
-        assert!(left.overlay.neighbors().await.contains(&retained.0));
-
-        sent.try_recv().unwrap();
-        let now = Instant::now();
-        assert!(!session.release_pressure(now).await);
-        assert!(session.queue_full_since.is_none());
-        assert!(!session.pressure_released);
-
-        drop(session);
-        left.stop().await;
-        right.stop().await;
-        no_alternative.stop().await;
-    }
-
-    #[tokio::test]
-    async fn derp_cleanup_retains_closed_pending_link_until_admission_completes() {
-        let device = super::super::tests::device(1).await;
-        let network = &device.network;
-        let admission = network.admission.clone();
-        let (sender, _sent) = mpsc::channel(16);
-        let mut session = Session::new(network, sender);
-        let pending = [200; 32];
-        let authenticated = [201; 32];
-        for (source, connection) in [
-            (pending, None),
-            (authenticated, Some((42, uuid::Uuid::new_v4()))),
-        ] {
-            let reservation = admission.reserve(source).unwrap();
-            let mut member = reservation.member;
-            if connection.is_some() {
-                member.mark_authenticated();
-            }
-            let (sender, receiver) = mpsc::channel(1);
-            drop(receiver);
-            session.links.insert(
-                source,
-                Link {
-                    member,
-                    sender,
-                    connection,
-                },
-            );
-        }
-        session
-            .admissions
-            .spawn(async move { (pending, Ok::<_, anyhow::Error>((42, uuid::Uuid::new_v4()))) });
-        let (_inbox_sender, inbox) = mpsc::channel(1);
-        let (_hello_sender, hellos) = mpsc::channel(1);
-        let (discovery, discovery_receiver) = watch::channel(301);
-        let running =
-            tokio::spawn(session.run(inbox, hellos, watch::channel(0).1, 301, discovery_receiver));
-
-        crate::foundation::time::timeout(Duration::from_secs(1), async {
-            loop {
-                {
-                    let state = admission.state.lock().unwrap();
-                    if state.pending == 0
-                        && state.members.contains(&pending)
-                        && !state.members.contains(&authenticated)
-                    {
-                        break;
-                    }
-                }
-                assert!(!running.is_finished());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(discovery);
-        running.await.unwrap();
-        device.stop().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn derp_failed_admission_releases_link_and_reservation() {
-        let device = super::super::tests::device(1).await;
-        let network = &device.network;
-        let admission = &network.admission;
-        let (sender, _sent) = mpsc::channel(16);
-        let mut session = Session::new(network, sender);
-        let source = [200; 32];
-        let challenge = [7; 16];
-        session.challenges.push_back(challenge);
-        let mut offer = network.keys.seal(
-            OFFER,
-            &source,
-            &session.local,
-            &[challenge, challenge].concat(),
-        );
-        session.negotiate(source, &mut offer);
-        assert!(session.links.contains_key(&source));
-        while admission.handshakes.available_permits() != MAX_HANDSHAKES - 1 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::advance(Duration::from_secs(15)).await;
-        let (source, result) = session.admissions.join_next().await.unwrap().unwrap();
-        assert!(result.is_err());
-        session.finish_admission(source, result);
-        assert!(!session.links.contains_key(&source));
-        assert!(admission.reserve(source).is_some());
-        drop(session);
-        device.stop().await;
-    }
-
-    #[tokio::test]
-    async fn derp_reserves_capacity_before_offering_or_accepting_across_regions() {
-        let device = super::super::tests::device(1).await;
-        let network = &device.network;
-        let (sender, mut sent) = mpsc::channel(16);
-        let mut session = Session::new(network, sender);
-        let source = [200; 32];
-        let challenge = [7; 16];
-        session.challenges.push_back(challenge);
-        let hello = network
-            .keys
-            .seal(HELLO, &source, &network.keys.addresses[0], &challenge);
-        let offer = network.keys.seal(OFFER, &source, &session.local, &[7; 32]);
-        let mut expect_silence = || {
-            session.hello(0, source, &mut hello.clone());
-            session.negotiate(source, &mut offer.clone());
-            assert!(sent.try_recv().is_err());
-            assert!(session.links.is_empty() && session.offers.is_empty());
-        };
-        let admission = &network.admission;
-        let pending: Vec<_> = (0..MAX_RESERVATIONS)
-            .map(|index| admission.reserve([index as u8; 32]).unwrap())
-            .collect();
-        expect_silence();
-        assert!(admission.reserve([0; 32]).is_none());
-        drop(pending);
-        session.hello(0, source, &mut hello.clone());
-        assert_eq!(sent.try_recv().unwrap().1[0], OFFER);
-        assert!(admission.reserve(source).is_none());
-        session.negotiate(source, &mut offer.clone());
-        assert_eq!(sent.try_recv().unwrap().1[0], ACCEPT);
-        assert_eq!(session.links.len(), 1);
-        assert!(session.offers.is_empty());
-        assert!(admission.reserve(source).is_none());
-        drop(session);
-        assert!(admission.reserve(source).is_some());
-        device.stop().await;
-    }
 }

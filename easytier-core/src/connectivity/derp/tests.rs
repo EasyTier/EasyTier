@@ -8,43 +8,32 @@ use crate::{
     packet::ZCPacket,
     peers::{peer_center::instance::PeerCenterInstance, peer_manager::PeerManagerCore},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
-    sync::{Mutex, oneshot},
-};
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 #[test]
-fn derp_map_rejects_unusable_regions_and_invalid_nodes() {
-    let keys = Keys::from_root([1; 32]);
-    let regions = map::parse(map::BUILTIN, &keys).unwrap();
-    assert_eq!(regions.len(), 4);
-    for node in [
-        r#"{"RegionID":1,"HostName":"a.org","STUNOnly":true}"#,
-        r#"{"RegionID":2,"HostName":"a.org"}"#,
-        r#"{"RegionID":1,"HostName":"a.org:123"}"#,
-        r#"{"RegionID":1,"HostName":"x@a.org"}"#,
-        r#"{"RegionID":1,"HostName":"a.org","InsecureForTests":true}"#,
-        r#"{"RegionID":1,"HostName":"a.org","DERPPort":65536}"#,
-    ] {
-        let json = format!(r#"{{"Regions":{{"1":{{"RegionID":1,"Nodes":[{node}]}}}}}}"#);
-        assert!(map::parse(json.as_bytes(), &keys).is_err());
-    }
-    let custom = br#"{"Regions":{"304":{"RegionID":304,"Nodes":[{"RegionID":304,"HostName":"example.org","DERPPort":4433}]},"301":{"RegionID":301,"Nodes":[{"RegionID":301,"HostName":"example.com"}]}}}"#;
-    let subset = map::parse(custom, &keys).unwrap();
+fn explicit_endpoints_normalize_authorities_and_reject_map_urls() {
+    let urls = |items: &[&str]| items.iter().map(|item| Url::parse(item).unwrap()).collect();
     assert_eq!(
-        subset.iter().map(|region| region.id).collect::<Vec<_>>(),
-        regions
-            .iter()
-            .map(|region| region.id)
-            .filter(|id| [301, 304].contains(id))
-            .collect::<Vec<_>>()
+        endpoints(urls(&[
+            "derp://EXAMPLE.com",
+            "derp://example.com:443",
+            "derp://[::1]:1234"
+        ]))
+        .unwrap(),
+        urls(&["https://example.com/derp", "https://[::1]:1234/derp"])
     );
-    assert!(
-        subset
-            .iter()
-            .any(|region| region.nodes[0].as_str() == "https://example.org:4433/derp")
-    );
+    assert!(endpoints(Vec::new()).is_err());
+    for invalid in [
+        "https://example.org/derpmap.json",
+        "derp://example.org:0",
+        "derp://user@example.org",
+        "derp://example.org/map",
+        "derp://example.org/?x",
+        "derp://example.org/#x",
+    ] {
+        assert!(endpoints(urls(&[invalid])).is_err());
+    }
 }
 
 #[test]
@@ -92,7 +81,7 @@ pub(super) struct Device {
     pub(super) overlay: OverlayPeer<SessionAdapter>,
     packets: HostPacketReceiver,
     ip: Ipv4Addr,
-    pub network: Network,
+    pub network: Arc<Network>,
 }
 
 impl Device {
@@ -196,68 +185,42 @@ pub(super) async fn device(index: u8) -> Device {
         overlay,
         packets,
         ip,
-        network,
+        network: Arc::new(network),
     }
 }
 
-fn relay_pair(
-    left: &Device,
-    right: &Device,
-    region: u32,
-    discovery: &watch::Sender<u32>,
-) -> AbortOnDropHandle<()> {
-    let (left, right) = (&left.network, &right.network);
-    let keys = left.keys.clone();
-    let left_key = *left.identity.public_key().as_bytes();
-    let right_key = *right.identity.public_key().as_bytes();
-    let (left_out, mut from_left) = mpsc::channel(64);
-    let (right_out, mut from_right) = mpsc::channel(64);
-    let (to_left, left_in) = mpsc::channel(64);
-    let (to_right, right_in) = mpsc::channel(64);
-    let (_, left_hello) = mpsc::channel(8);
-    let (right_slots, right_hello) = mpsc::channel(8);
-    let left_session = session::Session::new(left, left_out).run(
-        left_in,
-        left_hello,
-        watch::channel(0).1,
-        region,
-        discovery.subscribe(),
-    );
-    let right_session = session::Session::new(right, right_out).run(
-        right_in,
-        right_hello,
-        watch::channel(1).1,
-        region,
-        discovery.subscribe(),
-    );
-    let forward = async move {
-        loop {
-            tokio::select! {
-                Some((destination, data)) = from_left.recv() => {
-                    if destination == keys.addresses[1] {
-                        right_slots.send((1, left_key, data)).await.unwrap();
-                    } else if destination == right_key {
-                        to_right.send((left_key, data)).await.unwrap();
-                    } else {
-                        assert_eq!(data[0], crypto::HELLO);
-                        assert_ne!(destination, keys.addresses[0]);
+fn relay_pair(left: &Device, right: &Device) -> AbortOnDropHandle<()> {
+    let left = left.network.clone();
+    let right = right.network.clone();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let left_key = *left.identity.public_key().as_bytes();
+        let right_key = *right.identity.public_key().as_bytes();
+        let (left_out, mut from_left) = mpsc::channel(64);
+        let (right_out, mut from_right) = mpsc::channel(64);
+        let (to_left, left_in) = mpsc::channel(64);
+        let (to_right, right_in) = mpsc::channel(64);
+        to_left.send(Event::Connected(1, left_out)).await.unwrap();
+        to_right.send(Event::Connected(1, right_out)).await.unwrap();
+        let forward = async {
+            loop {
+                tokio::select! {
+                    Some((destination, data)) = from_left.recv() => {
+                        if destination == left.keys.addresses[0] || destination == right_key {
+                            to_right.send(Event::Received(1, (destination != right_key).then_some(0), (left_key, data))).await.unwrap();
+                        }
                     }
-                }
-                Some((destination, data)) = from_right.recv() => {
-                    if destination == left_key {
-                        to_left.send((right_key, data)).await.unwrap();
-                    } else {
-                        assert_eq!(data[0], crypto::HELLO);
+                    Some((destination, data)) = from_right.recv() => {
+                        if destination == left_key {
+                            to_left.send(Event::Received(1, None, (right_key, data))).await.unwrap();
+                        }
                     }
                 }
             }
-        }
-    };
-    AbortOnDropHandle::new(tokio::spawn(async move {
+        };
         tokio::select! {
             _ = forward => unreachable!(),
-            _ = left_session => {},
-            _ = right_session => {},
+            _ = Session::new(&left).run(left_in) => {},
+            _ = Session::new(&right).run(right_in) => {},
         }
     }))
 }
@@ -280,8 +243,7 @@ async fn wait_for_routes(left: &Device, right: &Device) {
 async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
     let mut left = device(1).await;
     let mut right = device(2).await;
-    let (discovery, _) = watch::channel(301);
-    let relay = relay_pair(&left, &right, 301, &discovery);
+    let relay = relay_pair(&left, &right);
     timeout(Duration::from_secs(10), wait_for_routes(&left, &right))
         .await
         .unwrap();
@@ -302,7 +264,7 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
     })
     .await
     .unwrap();
-    let relay = relay_pair(&left, &right, 301, &discovery);
+    let relay = relay_pair(&left, &right);
     timeout(Duration::from_secs(10), async {
         while left.overlay.neighbors().await.len() != 2
             || right.overlay.neighbors().await.len() != 2
@@ -319,194 +281,188 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
     right.stop().await;
 }
 
-#[test]
-fn derp_rotation_visits_late_nodes_and_ignores_previous_region_failures() {
-    let keys = Keys::from_root([5; 32]);
-    let mut regions = map::parse(map::BUILTIN, &keys).unwrap();
-    regions[2].nodes = (1..=32)
-        .map(|index| Url::parse(&format!("https://relay{index}.example.org/derp")).unwrap())
-        .collect();
-    let mut rotation = Rotation::new(1);
-    let initial = rotation.target(&regions, 1).unwrap();
-    rotation.failed(initial.id);
-    assert!(rotation.target(&regions, 1).is_none());
-    for (cycle, node) in regions[2].nodes.iter().enumerate() {
-        let window = (cycle * regions.len() + 2) as u64;
-        assert!(rotation.target(&regions, window).is_none());
-        rotation.failed(initial.id);
-        rotation.retry = Instant::now();
-        let target = rotation.target(&regions, window).unwrap();
-        assert_eq!(target.id, regions[2].id);
-        assert_eq!(target.nodes.first(), Some(node));
-    }
-}
+#[cfg(all(feature = "system-certificates", not(target_family = "wasm")))]
+mod interop {
+    use super::*;
+    use crate::{
+        host::dns::DnsQuery,
+        socket::tcp::{TcpConnectOptions, VirtualTcpSocket},
+    };
+    use std::{io, net::IpAddr};
+    use tokio::net::TcpStream;
 
-#[tokio::test]
-async fn derp_window_merges_two_linked_groups_through_a_third_region() {
-    let [west, west_bridge, east_bridge, mut east] = [
-        device(1).await,
-        device(2).await,
-        device(3).await,
-        device(4).await,
-    ];
-    let regions = map::parse(map::BUILTIN, &west.network.keys).unwrap();
-    let (west_window, _) = watch::channel(regions[0].id);
-    let (east_window, _) = watch::channel(regions[1].id);
-    let west_relay = relay_pair(&west, &west_bridge, regions[0].id, &west_window);
-    let east_relay = relay_pair(&east_bridge, &east, regions[1].id, &east_window);
-    timeout(Duration::from_secs(12), async {
-        wait_for_routes(&west, &west_bridge).await;
-        wait_for_routes(&east_bridge, &east).await;
-        let mut rotation = Rotation::new(1);
-        assert!(rotation.target(&regions, 2).is_none());
-        rotation.retry = Instant::now();
-        let common = rotation.target(&regions, 2).unwrap().id;
-        assert_eq!(common, regions[2].id);
-        west_window.send_replace(common);
-        east_window.send_replace(common);
-        let bridge = relay_pair(&west_bridge, &east_bridge, common, &west_window);
-        wait_for_routes(&west, &east).await;
-        Box::pin(west.deliver_to(&mut east, 5)).await;
-        assert!(!west_relay.is_finished() && !east_relay.is_finished());
-        for node in [&west_bridge, &east_bridge] {
-            let peers = node.overlay.neighbors().await;
-            assert_eq!(peers.len(), 3);
+    struct Loopback;
+
+    impl VirtualTcpSocket for TcpStream {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            TcpStream::local_addr(self)
         }
-        drop(bridge);
-        while west_bridge
-            .overlay
-            .neighbors()
-            .await
-            .contains(&east_bridge.overlay.peer_id())
-        {
-            sleep(Duration::from_millis(20)).await;
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            TcpStream::peer_addr(self)
         }
-        wait_for_routes(&west, &west_bridge).await;
-        wait_for_routes(&east_bridge, &east).await;
-    })
-    .await
-    .unwrap();
-    drop((west_relay, east_relay));
-    for node in [west, west_bridge, east_bridge, east] {
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualTcpSocketFactory for Loopback {
+        type Socket = TcpStream;
+        async fn connect_tcp(&self, options: TcpConnectOptions) -> Result<TcpStream> {
+            ensure!(options.remote_addr.ip().is_loopback());
+            Ok(TcpStream::connect(options.remote_addr).await?)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DnsResolver for Loopback {
+        async fn resolve(&self, query: DnsQuery) -> Result<Vec<IpAddr>> {
+            let hosts = match query.host.as_str() {
+                "relay.test" => vec![3, 4, 5, 6, 7, 8, 9, 10, 1, 2],
+                "alias.test" => vec![1],
+                _ => anyhow::bail!("unexpected DNS query"),
+            };
+            Ok(hosts
+                .into_iter()
+                .map(|last| IpAddr::from([127, 0, 0, last]))
+                .collect())
+        }
+    }
+
+    fn entries(hosts: &[&str]) -> Vec<Url> {
+        let port: u16 = std::env::var("DERPER_TEST_PORT").unwrap().parse().unwrap();
+        endpoints(
+            hosts
+                .iter()
+                .map(|host| Url::parse(&format!("derp://{host}:{port}")).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn run(node: &Device, hosts: &[&str]) -> AbortOnDropHandle<()> {
+        let urls = entries(hosts);
+        let network = node.network.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            let dialer = Dialer {
+                host: Arc::new(Loopback),
+                dns: Arc::new(Loopback),
+                bind: Default::default(),
+            };
+            network.run(&dialer, &urls).await;
+        }))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires two trusted TLS derpers on 127.0.0.{1,2} at DERPER_TEST_PORT"]
+    async fn official_derper_reconnects_only_the_disconnected_backend() {
+        let node = device(1).await;
+        let urls = entries(&["127.0.0.1", "127.0.0.2"]);
+        let dialer = Dialer {
+            host: Arc::new(Loopback),
+            dns: Arc::new(Loopback),
+            bind: Default::default(),
+        };
+        let (events, mut inbox) = mpsc::channel(8);
+        let test = async {
+            let Some(Event::Connected(first, sender)) = inbox.recv().await else {
+                panic!()
+            };
+            let Some(Event::Connected(second, retained)) = inbox.recv().await else {
+                panic!()
+            };
+            assert_ne!(first, second);
+            drop(sender);
+            assert!(matches!(inbox.recv().await, Some(Event::Disconnected(id)) if id == first));
+            let Some(Event::Connected(replacement, _sender)) = inbox.recv().await else {
+                panic!()
+            };
+            assert_ne!(first, replacement);
+            assert!(!retained.is_closed());
+            assert_eq!(node.network.servers.lock().len(), 2);
+        };
+        tokio::select! {
+            _ = node.network.maintain(&dialer, &urls[0], &events) => unreachable!(),
+            _ = node.network.maintain(&dialer, &urls[1], &events) => unreachable!(),
+            result = timeout(Duration::from_secs(10), test) => result.unwrap(),
+        }
+        assert!(node.network.servers.lock().is_empty());
         node.stop().await;
     }
-}
 
-struct LocalRelay(mpsc::Sender<(Key, DuplexStream)>);
-
-#[async_trait::async_trait]
-impl RelayConnector for LocalRelay {
-    type Stream = DuplexStream;
-
-    async fn fetch_map(&self, url: &Url) -> Result<bytes::Bytes> {
-        assert_eq!(url.host_str(), Some("map.invalid"));
-        Ok(bytes::Bytes::from_static(br#"{"Regions":{"1":{"RegionID":1,"Nodes":[{"RegionID":1,"HostName":"relay.invalid"}]}}}"#))
-    }
-
-    async fn connect(&self, url: &Url, key: &SecretKey) -> Result<DuplexStream> {
-        assert_eq!(url.host_str(), Some("relay.invalid"));
-        let (client, server) = tokio::io::duplex(65536);
-        self.0
-            .send((*key.public_key().as_bytes(), server))
-            .await
-            .unwrap();
-        Ok(client)
-    }
-}
-
-#[tokio::test]
-async fn discovery_reaches_a_fifth_region_while_earlier_offers_are_live() {
-    let node = device(1).await;
-    let (sender, mut incoming) = mpsc::channel(12);
-    let relay = LocalRelay(sender);
-    let mut regions: Vec<_> = (1..=5)
-        .map(|id| Region {
-            id,
-            nodes: vec![Url::parse("https://relay.invalid/derp").unwrap()],
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires two independent TLS derpers on 127.0.0.{1,2} at DERPER_TEST_PORT with trusted relay.test and alias.test certificates"]
+    async fn official_derper_multi_address_and_alias() {
+        let mut bridge = device(1).await;
+        let mut west = device(2).await;
+        let mut east = device(3).await;
+        let tasks = [
+            run(&bridge, &["relay.test", "alias.test"]),
+            run(&west, &["127.0.0.1"]),
+            run(&east, &["127.0.0.2"]),
+        ];
+        timeout(Duration::from_secs(60), async {
+            wait_for_routes(&bridge, &west).await;
+            wait_for_routes(&bridge, &east).await;
+            wait_for_routes(&west, &east).await;
         })
-        .collect();
-    let (maps, mut updates) = watch::channel(regions.clone());
-    let keys = &node.network.keys;
-    let check = async {
-        let mut streams = Vec::new();
-        for index in 1..=5 {
-            let (_, mut stream) = incoming.recv().await.unwrap();
-            let (slot, mut listener) = incoming.recv().await.unwrap();
-            assert!(keys.addresses.contains(&slot));
-            if index == 5 {
-                break;
-            }
-            let remote = [index; 32];
-            let hello = keys.seal(crypto::HELLO, &remote, &slot, &[index; 16]);
-            listener.write_u8(5).await.unwrap();
-            listener.write_u32((32 + hello.len()) as u32).await.unwrap();
-            listener.write_all(&remote).await.unwrap();
-            listener.write_all(&hello).await.unwrap();
-            loop {
-                assert_eq!(stream.read_u8().await.unwrap(), 4);
-                let mut body = vec![0; stream.read_u32().await.unwrap() as usize];
-                stream.read_exact(&mut body).await.unwrap();
-                if body[..32] == remote && body[32] == crypto::OFFER {
-                    break;
-                }
-            }
-            streams.push(stream);
-            regions.rotate_left(1);
-            maps.send_replace(regions.clone());
-        }
-        for mut stream in streams {
-            assert!(
-                timeout(
-                    Duration::from_millis(20),
-                    stream.read_to_end(&mut Vec::new())
-                )
-                .await
-                .is_err()
-            );
-        }
-    };
-    tokio::select! {
-        result = connect(&relay, &node.network, &mut updates) => panic!("discovery stopped: {result:?}"),
-        result = timeout(Duration::from_secs(6), check) => result.unwrap(),
-    }
-    node.stop().await;
-}
-
-#[tokio::test]
-async fn adapter_reconnects_identity_and_releases_streams_on_stop() {
-    let (owner, _packets, _) = owner(1).await;
-    let (sender, mut incoming) = mpsc::channel(8);
-    let keys = Arc::new(Keys::from_root([7; 32]));
-    let adapter = DerpAdapter {
-        dialer: LocalRelay(sender),
-        map_url: Some(Url::parse("https://map.invalid/").unwrap()),
-        keys: keys.clone(),
-    };
-    let costs = PeerCenterInstance::new(owner.clone()).get_cost_calculator();
-    let overlay = Box::pin(OverlayPeer::start(owner.clone(), costs, adapter))
         .await
         .unwrap();
-    let id = overlay.peer_id();
-    timeout(Duration::from_secs(12), async {
-        let (key, stream) = incoming.recv().await.unwrap();
-        assert!(!keys.addresses.contains(&key));
-        let (slot, _) = incoming.recv().await.unwrap();
-        assert!(keys.addresses.contains(&slot));
-        drop(stream);
-        let (next, mut stream) = loop {
-            let (next, stream) = incoming.recv().await.unwrap();
-            if !keys.addresses.contains(&next) {
-                break (next, stream);
+        let west_key = *west.network.servers.lock().keys().next().unwrap();
+        let east_key = *east.network.servers.lock().keys().next().unwrap();
+        assert_ne!(west_key, east_key);
+        for key in [west_key, east_key] {
+            assert!(bridge.network.servers.lock().contains_key(&key));
+            assert!(bridge.network.register(key).is_err());
+        }
+        assert_eq!(bridge.overlay.neighbors().await.len(), 3);
+        for _ in 0..5 {
+            Box::pin(west.deliver_to(&mut bridge, 3)).await;
+            Box::pin(bridge.deliver_to(&mut west, 3)).await;
+            Box::pin(east.deliver_to(&mut west, 4)).await;
+            Box::pin(west.deliver_to(&mut east, 4)).await;
+            sleep(Duration::from_secs(1)).await;
+        }
+        drop(tasks);
+        for node in [bridge, west, east] {
+            node.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a trusted TLS derper on 127.0.0.1 at DERPER_TEST_PORT"]
+    async fn official_derper_more_nodes_than_slots() {
+        let mut nodes = Vec::new();
+        let mut tasks = Vec::new();
+        let start = std::time::Instant::now();
+        for index in 1..=10 {
+            let node = device(index).await;
+            tasks.push(run(&node, &["127.0.0.1"]));
+            nodes.push(node);
+        }
+        timeout(Duration::from_secs(180), async {
+            loop {
+                let mut counts = Vec::new();
+                for node in &nodes {
+                    counts.push(node.overlay.neighbors().await.len() - 1);
+                }
+                eprintln!("{:?} DERP neighbors {counts:?}", start.elapsed());
+                if counts.iter().all(|&count| count == nodes.len() - 1) {
+                    break;
+                }
+                sleep(Duration::from_secs(3)).await;
             }
-        };
-        assert_eq!(next, key);
-        assert!(owner.has_directly_connected_conn(id));
-        overlay.stop().await;
-        assert!(!owner.has_directly_connected_conn(id));
-        assert!(incoming.is_closed());
-        stream.read_to_end(&mut Vec::new()).await.unwrap();
-    })
-    .await
-    .unwrap();
-    owner.clear_resources().await;
+        })
+        .await
+        .unwrap();
+        let (first, rest) = nodes.split_first_mut().unwrap();
+        for target in rest {
+            timeout(Duration::from_secs(10), wait_for_routes(first, target))
+                .await
+                .unwrap();
+            Box::pin(first.deliver_to(target, 3)).await;
+            Box::pin(target.deliver_to(first, 3)).await;
+        }
+        drop(tasks);
+        for node in nodes {
+            node.stop().await;
+        }
+    }
 }
