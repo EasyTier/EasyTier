@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n'
 const props = defineProps<{
     placeholder?: string
     protos: { [proto: string]: number }
+    allowZeroPort?: boolean
 }>()
 
 const { t } = useI18n()
@@ -186,7 +187,7 @@ const onProtoChange = (newProto: string) => {
                 <InputGroupAddon>
                     <span style="font-weight: bold">:</span>
                 </InputGroupAddon>
-                <InputNumber v-model="internalValue.port" :format="false" :min="1" :max="65535" class="max-w-24"
+                <InputNumber v-model="internalValue.port" :format="false" :min="allowZeroPort ? 0 : 1" :max="65535" class="max-w-24"
                     :placeholder="String(protos[internalValue.proto] ?? 11010)" fluid />
             </template>
             <template v-if="supportsPath">
@@ -220,7 +221,7 @@ const onProtoChange = (newProto: string) => {
                 </div>
                 <div v-if="!isNoPortProto" class="flex flex-col gap-2">
                     <label>{{ t('port') }}</label>
-                    <InputNumber v-model="internalValue.port" :format="false" :min="1" :max="65535" class="w-full"
+                    <InputNumber v-model="internalValue.port" :format="false" :min="allowZeroPort ? 0 : 1" :max="65535" class="w-full"
                         :placeholder="String(protos[internalValue.proto] ?? 11010)" />
                 </div>
                 <div v-if="supportsPath" class="flex flex-col gap-2">
