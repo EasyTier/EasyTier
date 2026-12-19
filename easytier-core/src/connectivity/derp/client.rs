@@ -153,6 +153,34 @@ pub(super) async fn handshake(
 
 pub(super) type Packet = (Key, Vec<u8>);
 
+#[cfg(test)]
+pub(super) async fn accept_test_connection(
+    stream: &mut tokio::io::DuplexStream,
+    server: &SecretKey,
+) -> Key {
+    let (kind, info) = read_frame(stream).await.unwrap();
+    assert_eq!(kind, CLIENT_INFO);
+    let client = PublicKey::from_slice(&info[..32]).unwrap();
+    let cipher = SalsaBox::new(&client, server);
+    let nonce = SalsaBox::generate_nonce(&mut OsRng);
+    let sealed = cipher
+        .encrypt(&nonce, br#"{"version":2}"#.as_slice())
+        .unwrap();
+    let mut body = nonce.to_vec();
+    body.extend_from_slice(&sealed);
+    write_frame(stream, SERVER_INFO, &body).await.unwrap();
+    let ping = rand::random::<[u8; 8]>();
+    write_frame(stream, PING, &ping).await.unwrap();
+    loop {
+        let (kind, body) = read_frame(stream).await.unwrap();
+        if kind == PONG {
+            assert_eq!(body, ping);
+            return *client.as_bytes();
+        }
+        assert_eq!(kind, SEND_PACKET);
+    }
+}
+
 pub(super) async fn drive(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     incoming: mpsc::Sender<Packet>,

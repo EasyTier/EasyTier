@@ -8,6 +8,7 @@ use crate::{
     packet::ZCPacket,
     peers::{peer_center::instance::PeerCenterInstance, peer_manager::PeerManagerCore},
 };
+use tokio::io::{AsyncReadExt, DuplexStream};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -279,6 +280,75 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
     drop(relay);
     left.stop().await;
     right.stop().await;
+}
+
+struct LocalRelay {
+    server: Key,
+    incoming: mpsc::Sender<DuplexStream>,
+}
+
+#[async_trait::async_trait]
+impl RelayConnector for LocalRelay {
+    type Stream = DuplexStream;
+
+    async fn resolve(&self, _url: &Url) -> Result<Vec<SocketAddr>> {
+        Ok(vec!["127.0.0.1:443".parse()?])
+    }
+
+    async fn open(&self, _url: &Url, _address: SocketAddr) -> Result<(DuplexStream, Key)> {
+        let (client, server) = tokio::io::duplex(4096);
+        self.incoming.send(server).await?;
+        Ok((client, self.server))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn adapter_reconnects_identity_and_releases_streams_on_stop() {
+    let (owner, _packets, _) = owner(1).await;
+    let costs = PeerCenterInstance::new(owner.clone()).get_cost_calculator();
+    let server = SecretKey::generate(&mut OsRng);
+    let (sender, mut incoming) = mpsc::channel(4);
+    let keys = Arc::new(Keys::from_root([7; 32]));
+    let adapter = DerpAdapter {
+        dialer: LocalRelay {
+            server: *server.public_key().as_bytes(),
+            incoming: sender,
+        },
+        endpoints: endpoints(vec![Url::parse("derp://relay.test").unwrap()]).unwrap(),
+        keys: keys.clone(),
+    };
+    let overlay = Box::pin(OverlayPeer::start(owner.clone(), costs, adapter))
+        .await
+        .unwrap();
+    let id = overlay.peer_id();
+    let accept = async |incoming: &mut mpsc::Receiver<DuplexStream>| {
+        let mut stream = incoming.recv().await.unwrap();
+        let key = client::accept_test_connection(&mut stream, &server).await;
+        (key, stream)
+    };
+    timeout(Duration::from_secs(10), async {
+        let (identity, stream) = accept(&mut incoming).await;
+        assert!(!keys.addresses.contains(&identity));
+        let (slot, mut listener) = accept(&mut incoming).await;
+        assert!(keys.addresses.contains(&slot));
+        drop(stream);
+        listener.read_to_end(&mut Vec::new()).await.unwrap();
+
+        let (replacement, mut stream) = accept(&mut incoming).await;
+        assert_eq!(replacement, identity);
+        let (slot, mut listener) = accept(&mut incoming).await;
+        assert!(keys.addresses.contains(&slot));
+        assert!(owner.has_directly_connected_conn(id));
+
+        overlay.stop().await;
+        assert!(!owner.has_directly_connected_conn(id));
+        stream.read_to_end(&mut Vec::new()).await.unwrap();
+        listener.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(incoming.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+    owner.clear_resources().await;
 }
 
 #[cfg(all(feature = "system-certificates", not(target_family = "wasm")))]
