@@ -301,12 +301,17 @@ impl PeerConnPinger {
         let controller_loss_counter = loss_counter.clone();
         let max_interval = self.max_interval;
         let fast_ping = self.fast_ping.clone();
+        #[cfg(feature = "derp")]
+        let liveness = self.liveness.clone();
         controller_tasks.spawn(async move {
             let mut controller =
                 PingIntervalController::new(throughput, controller_loss_counter, max_interval);
             loop {
                 controller.tick().await;
-                controller.max_interval = if fast_ping.load(Ordering::Relaxed) {
+                let fast = fast_ping.load(Ordering::Relaxed);
+                #[cfg(feature = "derp")]
+                let fast = fast || liveness.observed();
+                controller.max_interval = if fast {
                     Duration::from_secs(1)
                 } else {
                     max_interval
@@ -338,6 +343,9 @@ impl PeerConnPinger {
                 .do_pingpong_once(&mut receiver, req_seq, liveness_token)
                 .await;
             req_seq = req_seq.wrapping_add(1);
+            #[cfg(feature = "derp")]
+            self.liveness
+                .record_pong(matches!(ret, Ok(PingResponse::Pong(_))));
 
             if let Ok(response) = &ret {
                 // A liveness echo proves reachability, not prompt delivery of a
