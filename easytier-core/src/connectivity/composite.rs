@@ -13,7 +13,7 @@ use url::Url;
 use crate::{
     connectivity::{
         direct::DirectConnectorHost,
-        manual::{ManualConnectorHost, ManualInterfaceAddrs},
+        manual::{ExternalTunnelConnector, ManualConnectorHost, ManualInterfaceAddrs},
         transport::ConnectedByteStream,
     },
     proto::peer_rpc::GetIpListResponse,
@@ -168,6 +168,9 @@ pub struct ConnectorHostAdapter<S, E> {
     sockets: Arc<S>,
     environment: Arc<E>,
     interface_addrs: InterfaceAddrCache,
+    /// Instance-scoped transport that owns its sockets (for example iroh).
+    /// Consulted before the process-wide runtime.
+    external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
 }
 
 impl<S, E> ConnectorHostAdapter<S, E> {
@@ -176,7 +179,25 @@ impl<S, E> ConnectorHostAdapter<S, E> {
             sockets,
             environment,
             interface_addrs: InterfaceAddrCache::new(INTERFACE_ADDR_CACHE_TTL),
+            external_tunnel_connector: None,
         }
+    }
+
+    /// Attaches an optional host-supplied [`ExternalTunnelConnector`] for custom
+    /// URL schemes.
+    pub fn with_external_tunnel_connector(
+        mut self,
+        connector: Arc<dyn ExternalTunnelConnector>,
+    ) -> Self {
+        self.external_tunnel_connector = Some(connector);
+        self
+    }
+
+    fn native_external_connector(&self, scheme: &str) -> Option<&dyn ExternalTunnelConnector> {
+        (!crate::connectivity::manual::is_builtin_connector_scheme(scheme))
+            .then(|| self.external_tunnel_connector.as_deref())
+            .flatten()
+            .filter(|connector| connector.supports_scheme(scheme))
     }
 }
 
@@ -239,13 +260,22 @@ where
     E: ConnectorEnvironment,
 {
     fn supports_external_tunnel(&self, scheme: &str) -> bool {
-        self.sockets.supports_external_tunnel(scheme)
+        self.native_external_connector(scheme).is_some()
+            || self.sockets.supports_external_tunnel(scheme)
+    }
+
+    fn external_connect_timeout(&self, scheme: &str) -> Option<Duration> {
+        self.native_external_connector(scheme)
+            .and_then(|connector| connector.connect_timeout(scheme))
     }
 
     async fn connect_external_tunnel(
         &self,
         url: &Url,
     ) -> anyhow::Result<Option<Box<dyn crate::tunnel::Tunnel>>> {
+        if let Some(connector) = self.native_external_connector(url.scheme()) {
+            return Ok(Some(connector.connect(url).await?));
+        }
         self.sockets.connect_external_tunnel(url).await
     }
 

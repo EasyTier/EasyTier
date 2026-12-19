@@ -58,6 +58,15 @@ pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     }
 }
 
+/// Checks a connector URL for one host: schemes the host connects as external
+/// tunnels are valid even when core has no built-in transport for them.
+pub(crate) fn validate_connector_url(url: &Url, external_supported: bool) -> anyhow::Result<()> {
+    if external_supported {
+        return Ok(());
+    }
+    validate_manual_url(url)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManualTransport {
     Tcp(TcpSocketPurpose),
@@ -101,6 +110,10 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
         false
     }
 
+    fn external_connect_timeout(&self, _scheme: &str) -> Option<Duration> {
+        None
+    }
+
     async fn connect_external_tunnel(&self, _url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
         Ok(None)
     }
@@ -121,10 +134,25 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
     }
 }
 
+/// Host-supplied outbound connector for external transport schemes (for example
+/// QUIC-based transports that manage their own sockets and NAT traversal).
+///
+/// Scheme names passed to methods are lowercase as normalized by [`Url::scheme`].
+/// Returned tunnels should report the dialed URL in `TunnelInfo.remote_addr` so
+/// [`ManualConnectorManager`] can track connection liveness.
 #[async_trait]
 pub trait ExternalTunnelConnector: Send + Sync + 'static {
+    /// Returns `true` if this connector handles the given lowercase URL scheme.
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// Optional total connect + handshake timeout budget for the given scheme.
+    ///
+    /// When `None`, [`ManualConnectorOptions::connect_timeout`] is used.
+    fn connect_timeout(&self, _scheme: &str) -> Option<Duration> {
+        None
+    }
+
+    /// Establishes an outbound [`Tunnel`] to `url`.
     async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
@@ -181,10 +209,12 @@ where
         requested_url: Url,
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        validate_manual_url(&requested_url)?;
+        let is_external = self.host.supports_external_tunnel(requested_url.scheme());
+        validate_connector_url(&requested_url, is_external)?;
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
+            requested_url.clone(),
+            |scheme| self.host.supports_external_tunnel(scheme),
         )
         .await?;
         if endpoint.url.scheme() == "ring" {
@@ -200,7 +230,9 @@ where
             ));
         }
 
-        if let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await? {
+        if self.host.supports_external_tunnel(endpoint.url.scheme())
+            && let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await?
+        {
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -506,7 +538,7 @@ where
     }
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
-        validate_manual_url(&url)?;
+        validate_connector_url(&url, self.data.host.supports_external_tunnel(url.scheme()))?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -677,18 +709,24 @@ fn configured_or_dialed_url_is_alive(url: &Url, is_alive: impl Fn(&Url) -> bool)
         || convert_idn_to_ascii(url.clone()).is_ok_and(|dialed| dialed != *url && is_alive(&dialed))
 }
 
+/// Follows discovery URLs until one names a transport: a built-in one, or a
+/// scheme the host connects as an external tunnel (`is_external`).
 async fn resolve_manual_endpoint(
     resolver: &dyn ManualEndpointResolver,
     requested_url: Url,
+    is_external: impl Fn(&str) -> bool,
 ) -> anyhow::Result<ResolvedManualEndpoint> {
     let mut url = requested_url;
     let mut tunnel_prefixes = Vec::new();
     let mut visited = BTreeSet::new();
     loop {
+        if !is_external(url.scheme()) {
+            url = convert_idn_to_ascii(url)?;
+        }
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
-        if ManualTransport::from_url(&url).is_ok() {
+        if ManualTransport::from_url(&url).is_ok() || is_external(url.scheme()) {
             return Ok(ResolvedManualEndpoint {
                 url,
                 tunnel_prefixes,
@@ -701,7 +739,7 @@ async fn resolve_manual_endpoint(
             anyhow::bail!("manual endpoint resolution exceeded {MAX_MANUAL_ENDPOINT_HOPS} hops");
         }
         tunnel_prefixes.push(url.scheme().to_owned());
-        url = convert_idn_to_ascii(resolver.resolve_endpoint(&url).await?)?;
+        url = resolver.resolve_endpoint(&url).await?;
     }
 }
 
@@ -777,21 +815,37 @@ async fn resolve_reconnect_ip_versions(
     Ok(ip_versions)
 }
 
+fn connector_dial_timeout<H: ManualConnectorHost>(
+    data: &ManualConnectorData<H>,
+    url: &Url,
+    is_external: bool,
+) -> Duration {
+    is_external
+        .then(|| data.host.external_connect_timeout(url.scheme()))
+        .flatten()
+        .unwrap_or_else(|| data.options.connect_timeout(url, data.protocol.as_ref()))
+}
+
 async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
-    validate_manual_url(&url)?;
-    let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
+    let is_external = data.host.supports_external_tunnel(url.scheme());
+    validate_connector_url(&url, is_external)?;
+    let connect_timeout = connector_dial_timeout(&data, &url, is_external);
     tracing::debug!(%url, "manual reconnect start");
-    let normalized_url = match convert_idn_to_ascii(url.clone()) {
-        Ok(url) => url,
-        Err(error) => {
-            emit_connect_error(&data, &url, IpVersion::Both, &error);
-            return Err(error);
+    let normalized_url = if is_external {
+        url.clone()
+    } else {
+        match convert_idn_to_ascii(url.clone()) {
+            Ok(url) => url,
+            Err(error) => {
+                emit_connect_error(&data, &url, IpVersion::Both, &error);
+                return Err(error);
+            }
         }
     };
-    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme()) {
+    let ip_versions = match if is_external {
         Ok(vec![IpVersion::Both])
     } else {
         resolve_reconnect_ip_versions(
@@ -847,14 +901,23 @@ where
     let endpoint = with_timeout_budget(
         "discover",
         started_at,
-        connect_timeout,
+        data.options.endpoint_discovery_timeout,
         resolve_manual_endpoint(
             data.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
+            requested_url.clone(),
+            |scheme| data.host.supports_external_tunnel(scheme),
         ),
     )
     .await?;
     let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let (started_at, connect_timeout) = if endpoint.tunnel_prefixes.is_empty() {
+        (started_at, connect_timeout)
+    } else {
+        (
+            Instant::now(),
+            connector_dial_timeout(&data, &endpoint.url, uses_external_tunnel),
+        )
+    };
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -1121,6 +1184,25 @@ pub(crate) async fn resolve_url_addrs(
     Ok(addrs)
 }
 
+pub(crate) fn is_builtin_connector_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "tcp"
+            | "udp"
+            | "ws"
+            | "wss"
+            | "wg"
+            | "quic"
+            | "faketcp"
+            | "unix"
+            | "ring"
+            | "txt"
+            | "srv"
+            | "http"
+            | "https"
+    )
+}
+
 pub(crate) fn convert_idn_to_ascii(mut url: Url) -> anyhow::Result<Url> {
     if url.is_special() {
         return Ok(url);
@@ -1165,6 +1247,9 @@ where
         .await
         .map_err(|_| anyhow::anyhow!("{stage} timeout after {remaining:?}"))?
 }
+
+#[cfg(test)]
+mod external_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1361,6 +1446,16 @@ mod tests {
     }
 
     #[test]
+    fn connector_url_accepts_external_scheme_only_when_host_supports_it() {
+        let url: Url = "memext://0123456789abcdef".parse().unwrap();
+        assert!(validate_connector_url(&url, true).is_ok());
+        assert!(validate_connector_url(&url, false).is_err());
+
+        let tcp: Url = "tcp://127.0.0.1:11010".parse().unwrap();
+        assert!(validate_connector_url(&tcp, false).is_ok());
+    }
+
+    #[test]
     fn manual_transport_maps_ip_protocols_to_their_socket_boundary() {
         let cases = [
             (
@@ -1410,6 +1505,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &ChainedEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1426,6 +1522,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &PlainRedirectChainResolver,
             "https://alias.example/".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1439,6 +1536,7 @@ mod tests {
         let error = resolve_manual_endpoint(
             &CyclingEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap_err();
