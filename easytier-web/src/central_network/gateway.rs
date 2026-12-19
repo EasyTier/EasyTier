@@ -533,6 +533,8 @@ mod tests {
             },
             virtual_cidr: None,
             secure_mode: false,
+            enable_derp: false,
+            derp_map_url: String::new(),
             members: Vec::new(),
             credentials: Vec::new(),
             acl_policy: None,

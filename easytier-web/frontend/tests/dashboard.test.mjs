@@ -91,11 +91,15 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         } else if (path === '/networks') {
             if (method === 'POST') {
                 result = { ...payload.settings, network_id: `created-${state.networks.length}`, network_secret: payload.network_secret ?? 'new-secret', member_count: 0, online_member_count: 0 };
+                result.network_name ??= `team-${state.networks.length}`;
                 state.networks.push(result);
             } else result = { networks: state.networks };
         } else if (/^\/networks\/[^/]+$/.test(path)) {
             const network = state.networks.find(n => n.network_id === path.split('/')[2]);
-            if (method === 'PATCH') Object.assign(network, payload.settings, payload.network_secret ? { network_secret: payload.network_secret } : {});
+            if (method === 'PATCH') {
+                const network_name = payload.settings.network_name ?? network.network_name;
+                Object.assign(network, payload.settings, { network_name }, payload.network_secret ? { network_secret: payload.network_secret } : {});
+            }
             if (method === 'DELETE') state.networks = state.networks.filter(n => n !== network);
             result = network ?? {};
         } else if (path.endsWith('/acl-policy')) {
@@ -121,7 +125,9 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             else if (payload.method_name === 'get_logger_config') result = state.loggerConfig;
             else if (payload.method_name === 'set_logger_config') state.loggerConfig = { level: ['DISABLED', 'ERROR', 'WARNING', 'INFO', 'DEBUG', 'TRACE'][payload.payload.level] };
             else if (payload.method_name === 'show_node_info') result = { node_info: { config: '[instance]\nname = "Engineering"' } };
-        } else if (/\/machines\/[^/]+\/networks$/.test(path)) result = { running_inst_ids: [uuid(100)], disabled_inst_ids: [] };
+        } else if (/\/machines\/[^/]+\/networks$/.test(path)) result = state.instanceDisabled
+            ? { running_inst_ids: [], disabled_inst_ids: [uuid(100)] }
+            : { running_inst_ids: [uuid(100)], disabled_inst_ids: [] };
         else if (path.endsWith('/networks/metas')) result = { metas: { [id(100)]: { network_name: 'Engineering', config_permission: 7 } } };
         else if (path.includes('/networks/info/')) result = { info: { map: { [id(100)]: { error_msg: 'Test device is reconnecting' } } } };
         else if (path.includes('/networks/config/')) result = { instance_id: id(100), network_name: 'Engineering', hostname: 'Amsterdam gateway', networking_method: 'Standalone' };
@@ -232,6 +238,31 @@ test('device list card view toggle renders cards and persists across reload', as
     assert.equal(await table.locator('tbody > tr').count(), 6);
 });
 
+test('device save and file generation use the same validated DERP configuration', async t => {
+    const { page, state } = await open(t, `/h/deviceList/device/${id(1)}/${id(100)}`, {}, state => {
+        state.instanceDisabled = true;
+    });
+    await page.locator('label[for="enable_derp"]').click();
+    const save = page.getByRole('button', { name: 'Save Config', exact: true });
+    const run = page.getByRole('button', { name: 'Run Network', exact: true });
+    assert.ok(await save.isDisabled());
+    assert.ok(await run.isDisabled());
+    await page.locator('#network_secret input').fill('éééééééÉ');
+    await page.locator('#enable_derp-map-url').fill('https://example.org/map');
+    assert.ok(await run.isEnabled());
+    const saved = page.waitForResponse(response => response.request().method() === 'PUT');
+    await save.click();
+    await saved;
+    const config = state.writes.find(write => write.method === 'PUT').payload.config;
+    assert.equal(config.enable_derp, true);
+    assert.equal(config.secure_mode.enabled, true);
+    assert.equal(config.derp_map_url, 'https://example.org/map');
+    assert.deepEqual(config.peer_urls ?? [], []);
+    const generated = page.waitForResponse(response => response.url().endsWith('/generate-config'));
+    await page.getByRole('button', { name: 'Edit as File', exact: true }).click();
+    assert.deepEqual((await generated).request().postDataJSON().config, config);
+});
+
 test('network creation retains gateway and advanced standalone modes', async t => {
     const { page, state } = await open(t, '/h/networks');
     await page.locator('.desktop-list').getByRole('button', { name: 'Engineering', exact: true }).waitFor();
@@ -255,6 +286,56 @@ test('network creation retains gateway and advanced standalone modes', async t =
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.waitForURL('**/networks/created-*');
     assert.equal(state.writes.filter(w => w.path === '/networks').at(-1).payload.settings.networking_method, 'Standalone');
+});
+
+test('DERP works without initial nodes and retains manual peers when editing', async t => {
+    const { page, state } = await open(t, '/h/networks', {}, state => { state.gatewayEnabled = false; });
+    await page.getByRole('button', { name: 'Create Network', exact: true }).click();
+    const confirm = page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true });
+    await page.locator('#network-display-name').fill('Research');
+    await page.locator('label[for="create-derp"]').click();
+    assert.ok(await page.locator('#create-secure-mode').isChecked());
+    assert.ok(await page.locator('#create-secure-mode').isDisabled());
+    assert.ok(await confirm.isEnabled());
+    await page.locator('#create-network-secret').fill(' '.repeat(16));
+    assert.ok(await confirm.isDisabled());
+    await page.locator('#create-network-secret').fill('一二三四五6');
+    await page.locator('#create-derp-map-url').fill('http://example.org/map');
+    assert.ok(await confirm.isDisabled());
+    const mapUrl = 'https://example.org/map';
+    await page.locator('#create-derp-map-url').fill(mapUrl);
+    await confirm.click();
+    await page.waitForURL('**/networks/created-*');
+    const created = state.writes.find(write => write.path === '/networks').payload.settings;
+    assert.equal(created.enable_derp, true);
+    assert.equal(created.derp_map_url, mapUrl);
+    assert.equal(created.secure_mode, true);
+    assert.deepEqual(created.peer_urls, []);
+    await page.getByRole('button', { name: 'Add Devices', exact: true }).click();
+    assert.ok(await page.locator('#add-temporary').isDisabled());
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    assert.ok(await page.getByRole('tab', { name: 'Credentials' }).isVisible(), 'existing credentials remain manageable');
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    assert.equal(await page.locator('#settings-derp-map-url').inputValue(), mapUrl);
+    assert.ok(await page.locator('#settings-secure-mode').isDisabled());
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await page.locator('#settings-network-secret').fill('too-short');
+    assert.ok(await save.isDisabled());
+    await page.locator('label[for="regenerate-secret"]').click();
+    await page.locator('#settings-derp-map-url').clear();
+    const nodes = page.locator('#settings-initial-nodes');
+    await nodes.getByText('Add Initial Node', { exact: true }).click();
+    await nodes.locator('.url-input-full input.grow').first().fill('peer.example.org');
+    const saved = page.waitForResponse(response => response.request().method() === 'PATCH');
+    await save.click();
+    await saved;
+    const update = state.writes.at(-1).payload;
+    assert.equal(update.settings.enable_derp, true);
+    assert.equal(update.settings.derp_map_url, '');
+    assert.equal(update.settings.secure_mode, true);
+    assert.equal(update.settings.networking_method, 'Manual');
+    assert.deepEqual(update.settings.peer_urls, ['tcp://peer.example.org:11010']);
+    assert.ok(update.network_secret.length >= 16);
 });
 
 test('network secrets can be entered on creation and edited in settings', async t => {

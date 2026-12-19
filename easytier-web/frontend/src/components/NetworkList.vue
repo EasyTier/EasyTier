@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { Button, Column, DataTable, Dialog, InputSwitch, InputText, Message, Skeleton, Tag, useToast } from 'primevue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
+import { DerpSettings, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
 import ApiClient, { type CentralNetworkSettings, type CentralNetworkSummary, type GatewayInfo } from '../modules/api';
 import { normalizeVirtualSubnet } from '../modules/virtual-subnet';
 
@@ -42,8 +42,11 @@ const networkingMethodLabels: { [method: string]: () => string } = {
     Gateway: () => t('web.network_list.gateway_mode'),
 };
 
-const networkingMethodLabel = (method: string) => {
-    return networkingMethodLabels[method]?.() ?? method;
+const networkingMethodLabel = (network: CentralNetworkSummary) => {
+    const method = network.networking_method;
+    const label = networkingMethodLabels[method]?.() ?? method;
+    if (!network.enable_derp) return label;
+    return method === 'Standalone' ? 'DERP' : `${label} + DERP`;
 };
 
 const createVisible = ref(false);
@@ -53,7 +56,13 @@ const createForm = ref({
     network_secret: '',
     virtual_cidr: '',
     secure_mode: false,
+    enable_derp: false,
+    derp_map_url: '',
 });
+const derpError = computed(() => NetworkTypes.derpConfigError({
+    ...createForm.value,
+    network_name: createForm.value.display_name,
+}, { generateSecret: true }));
 // Initial nodes in advanced mode, same model as the GUI config form.
 const initialNodes = ref<string[]>([]);
 
@@ -101,6 +110,8 @@ const openCreate = () => {
         // peers of advanced networking may not, so secure mode defaults on
         // for gateway networks only.
         secure_mode: gatewayEnabled.value,
+        enable_derp: false,
+        derp_map_url: '',
     };
     advancedMode.value = !gatewayEnabled.value;
     initialNodes.value =
@@ -109,33 +120,25 @@ const openCreate = () => {
 };
 
 const createNetwork = async () => {
+    if (derpError.value) return;
     creating.value = true;
     try {
-        const virtual_cidr = normalizeVirtualSubnet(createForm.value.virtual_cidr) || null;
-        let settings: CentralNetworkSettings;
-        if (!advancedMode.value && gatewayEnabled.value) {
-            settings = {
-                display_name: createForm.value.display_name,
-                network_name: null,
-                networking_method: 'Gateway',
-                public_server_url: null,
-                peer_urls: [],
-                virtual_cidr,
-                secure_mode: createForm.value.secure_mode,
-            };
-        } else {
-            settings = {
-                display_name: createForm.value.display_name,
-                network_name: null,
-                networking_method: initialNodes.value.length > 0 ? 'Manual' : 'Standalone',
-                public_server_url: null,
-                peer_urls: initialNodes.value,
-                virtual_cidr,
-                secure_mode: createForm.value.secure_mode,
-            };
-        }
+        const form = createForm.value;
+        const gateway = !advancedMode.value && gatewayEnabled.value;
+        const settings: CentralNetworkSettings = {
+            display_name: form.display_name,
+            network_name: null,
+            networking_method: gateway ? 'Gateway' : initialNodes.value.length > 0 ? 'Manual' : 'Standalone',
+            public_server_url: null,
+            peer_urls: gateway ? [] : initialNodes.value,
+            virtual_cidr: normalizeVirtualSubnet(form.virtual_cidr) || null,
+            secure_mode: form.enable_derp || form.secure_mode,
+            enable_derp: form.enable_derp,
+            derp_map_url: form.derp_map_url.trim(),
+        };
         // An empty secret lets the server generate one.
-        const detail = await api?.create_network(settings, createForm.value.network_secret.trim() || undefined);
+        const secret = form.enable_derp ? form.network_secret : form.network_secret.trim();
+        const detail = await api?.create_network(settings, secret || undefined);
         createVisible.value = false;
         await loadNetworks();
         if (detail) {
@@ -184,13 +187,13 @@ const openNetwork = (network: CentralNetworkSummary) => {
             <template v-else>
                 <DataTable :value="filteredNetworks" dataKey="network_id" class="console-table desktop-list" size="small" scrollable :paginator="filteredNetworks.length > 20" :rows="20">
                     <Column field="display_name" :header="t('web.network_list.display_name')" sortable><template #body="{ data }"><button class="entity-link" @click="openNetwork(data)"><i class="pi pi-globe entity-icon" aria-hidden="true"></i>{{ data.display_name }}</button></template></Column>
-                    <Column field="networking_method" :header="t('networking_method')"><template #body="{ data }"><Tag :value="networkingMethodLabel(data.networking_method)" severity="secondary" /></template></Column>
+                    <Column field="networking_method" :header="t('networking_method')"><template #body="{ data }"><Tag :value="networkingMethodLabel(data)" severity="secondary" /></template></Column>
                     <Column field="online_member_count" :header="t('web.console.online_members')" sortable><template #body="{ data }">{{ data.online_member_count }} <span class="muted">/ {{ data.member_count }}</span></template></Column>
                     <Column :header="t('web.console.manage')"><template #body="{ data }"><Button icon="pi pi-arrow-up-right" text severity="secondary" :aria-label="`${t('web.console.manage')} ${data.display_name}`" @click="openNetwork(data)" /></template></Column>
                 </DataTable>
                 <div class="mobile-list">
                     <article v-for="network in filteredNetworks" :key="network.network_id" class="mobile-list-item">
-                        <div class="flex items-center justify-between gap-3"><button class="entity-link" @click="openNetwork(network)"><i class="pi pi-globe entity-icon" aria-hidden="true"></i>{{ network.display_name }}</button><Tag :value="networkingMethodLabel(network.networking_method)" severity="secondary" /></div>
+                        <div class="flex items-center justify-between gap-3"><button class="entity-link" @click="openNetwork(network)"><i class="pi pi-globe entity-icon" aria-hidden="true"></i>{{ network.display_name }}</button><Tag :value="networkingMethodLabel(network)" severity="secondary" /></div>
                         <p class="preview-secondary">{{ t('web.console.online_members') }} · {{ network.online_member_count }} / {{ network.member_count }}</p>
                         <details><summary>{{ t('web.console.details') }}</summary><p class="mono-value mt-2">{{ network.network_name }}</p></details>
                     </article>
@@ -226,10 +229,12 @@ const openNetwork = (network: CentralNetworkSummary) => {
                         :placeholder="t('web.network_list.virtual_cidr_placeholder')" />
                 </div>
                 <div class="flex items-center gap-2">
-                    <InputSwitch inputId="create-secure-mode" v-model="createForm.secure_mode" />
+                    <InputSwitch inputId="create-secure-mode" :model-value="createForm.enable_derp || createForm.secure_mode"
+                        :disabled="createForm.enable_derp" @update:model-value="createForm.secure_mode = $event" />
                     <label for="create-secure-mode" class="text-sm">{{ t('web.network_list.secure_mode') }}</label>
-                    <span class="pi pi-question-circle text-sm" v-tooltip.top="t('web.network_list.secure_mode_hint')"></span>
+                    <span class="pi pi-question-circle text-sm" v-tooltip.top="t(createForm.enable_derp ? 'enable_derp_help' : 'web.network_list.secure_mode_hint')"></span>
                 </div>
+                <DerpSettings id="create-derp" v-model:enabled="createForm.enable_derp" v-model:map-url="createForm.derp_map_url" :error="derpError" />
                 <template v-if="advancedMode || !gatewayEnabled">
                     <div class="flex items-center">
                         <label for="initial-nodes">{{ t('initial_nodes') }}</label>
@@ -250,7 +255,7 @@ const openNetwork = (network: CentralNetworkSummary) => {
             </div>
             <template #footer>
                 <Button :label="t('web.common.cancel')" icon="pi pi-times" text severity="secondary" @click="createVisible = false" />
-                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="creating" @click="createNetwork" />
+                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="creating" :disabled="!!derpError" @click="createNetwork" />
             </template>
         </Dialog>
     </div>

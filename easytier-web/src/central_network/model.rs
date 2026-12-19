@@ -14,6 +14,10 @@ pub struct CentralNetworkIntent {
     pub mode: NetworkMode,
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    #[serde(default)]
+    pub enable_derp: bool,
+    #[serde(default)]
+    pub derp_map_url: String,
     pub members: Vec<NetworkMemberIntent>,
     pub credentials: Vec<NetworkCredentialIntent>,
     pub acl_policy: Option<AclPolicy>,

@@ -93,7 +93,7 @@ message Flags {
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
   bool enable_derp = 48 [(easytier.flag) = { default: "false" }];
-  string derp_map_url = 49 [(easytier.flag) = { default: "" }];
+  string derp_map_url = 49 [(easytier.flag) = { default: "", form: true }];
 }
 
 

@@ -199,6 +199,7 @@ export function DEFAULT_NETWORK_CONFIG(): NetworkConfig {
     networking_method: NetworkingMethod.Manual,
     public_server_url: '',
     peer_urls: [],
+    derp_map_url: '',
 
     proxy_cidrs: [],
 
@@ -226,6 +227,48 @@ export function DEFAULT_NETWORK_CONFIG(): NetworkConfig {
     port_forwards: [],
     acl: emptyAcl(),
   }
+}
+
+type DerpConfig = Pick<NetworkConfig, 'enable_derp' | 'derp_map_url' | 'network_name' | 'network_secret' | 'credential_secret'>
+
+export function derpConfigError(config: DerpConfig, { generateSecret = false } = {}): string | undefined {
+  const url = config.derp_map_url?.trim()
+  if (url) {
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.href.includes('#')) {
+        return 'derp_map_url_error'
+      }
+    } catch {
+      return 'derp_map_url_error'
+    }
+  }
+  if (!config.enable_derp) {
+    return
+  }
+  if (config.credential_secret?.trim()) {
+    return 'derp_credential_error'
+  }
+  if (!config.network_name?.trim()) {
+    return 'derp_name_error'
+  }
+
+  const secret = config.network_secret ?? ''
+  if (generateSecret && !secret) {
+    return
+  }
+  if (!secret.trim() || new TextEncoder().encode(secret).length < 16) {
+    return 'derp_secret_error'
+  }
+  const classes = [/\p{Lowercase}/u, /\p{Uppercase}/u, /\p{Number}/u]
+  const present = new Set<number>()
+  for (const character of secret) {
+    present.add(classes.findIndex(pattern => pattern.test(character)))
+    if (present.size >= 2) {
+      return
+    }
+  }
+  return 'derp_secret_error'
 }
 
 function cleanPeerUrls(urls: string[] | undefined): string[] {
@@ -381,6 +424,10 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
   }) as unknown as NetworkConfig
   normalized.dns = dns
 
+  if (normalized.enable_derp) {
+    normalized.secure_mode = { ...normalized.secure_mode, enabled: true }
+  }
+
   applyNetworkingMethod(normalized, { fillPeerUrlsFromPeers: true })
   normalized.mtu = normalizeNumberForInput(normalized.mtu)
   normalized.instance_recv_bps_limit = normalizeUint64ForInput(
@@ -414,12 +461,20 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
 }
 
 export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
+  const error = derpConfigError(config)
+  if (error) {
+    throw new Error(error)
+  }
   const { dns, ...protoConfig } = prepareNetworkConfigForProtoJson(config)
   const backend = NetworkConfigPb.fromJson(protoConfig as any, {
     ignoreUnknownFields: true,
   })
 
   applyNetworkingMethod(backend)
+  backend.derp_map_url = backend.derp_map_url?.trim()
+  if (backend.enable_derp) {
+    backend.secure_mode = { ...backend.secure_mode, enabled: true }
+  }
   backend.mtu = normalizeNumberForInput(config.mtu) ?? undefined
   backend.instance_recv_bps_limit = toBackendUint64(config.instance_recv_bps_limit)
   if (config.acl === undefined || isAclEmpty(config.acl)) {

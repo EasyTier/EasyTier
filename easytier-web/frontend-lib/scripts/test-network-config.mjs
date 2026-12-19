@@ -46,6 +46,7 @@ const BOOLEAN_CONFIG_FIELDS = [
   'enable_socks5',
   'disable_udp_hole_punching',
   'enable_magic_dns',
+  'enable_derp',
   'enable_private_mode',
   'enable_quic_proxy',
   'disable_quic_input',
@@ -123,6 +124,8 @@ function allFieldFixture() {
     hostname: 'frontend-e2e',
     network_name: 'full-field-network',
     network_secret: 'full-field-secret',
+    enable_derp: true,
+    derp_map_url: 'https://example.com/derp-map',
     networking_method: NetworkingMethod.Manual,
     public_server_url: 'tcp://public.example:11010',
     peer_urls: [' tcp://peer-a:11010 ', '', 'udp://peer-b:11010'],
@@ -303,6 +306,7 @@ function assertFullFieldRoundTrip() {
 
   assert.equal(backend.networking_method, 'Manual')
   assert.equal(backend.public_server_url, '')
+  assert.equal(backend.derp_map_url, 'https://example.com/derp-map')
   assert.deepEqual(backend.peer_urls, ['tcp://peer-a:11010', 'udp://peer-b:11010'])
   assert.equal(backend.peers[0].peer_public_key, 'peer-a-public-key')
   assert.deepEqual(backend.peers[1], { uri: 'udp://peer-b:11010' })

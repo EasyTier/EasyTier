@@ -88,6 +88,8 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.enable_derp = flags.enable_derp;
+    result.derp_map_url = flags.derp_map_url;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -343,16 +345,16 @@ impl NetworkConfigExt for NetworkConfig {
         {
             NetworkingMethod::PublicServer => {
                 let peers = parse_peers(&self.peers)?;
-                if peers.is_empty() {
-                    let public_server_url = self.public_server_url.clone().unwrap_or_default();
+                let public_server_url = self.public_server_url.as_deref().unwrap_or_default();
+                if !peers.is_empty() {
+                    cfg.set_peers(peers);
+                } else if self.enable_derp != Some(true) || !public_server_url.is_empty() {
                     cfg.set_peers(vec![PeerConfig {
                         uri: public_server_url.parse().with_context(|| {
                             format!("failed to parse public server uri: {}", public_server_url)
                         })?,
                         peer_public_key: None,
                     }]);
-                } else {
-                    cfg.set_peers(peers);
                 }
             }
             NetworkingMethod::Manual => {
@@ -489,7 +491,9 @@ impl NetworkConfigExt for NetworkConfig {
                 .collect::<Result<Vec<_>, _>>()?,
         );
 
-        if let Some(credential_secret) = credential_secret {
+        if self.enable_derp == Some(true) {
+            cfg.set_secure_mode(self.secure_mode.clone());
+        } else if let Some(credential_secret) = credential_secret {
             cfg.set_secure_mode(Some(normalize_secure_mode_config(
                 easytier_proto::common::SecureModeConfig {
                     enabled: true,
@@ -578,10 +582,13 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            enable_derp: self.enable_derp,
+            derp_map_url: self.derp_map_url.clone(),
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
         });
+        super::validate_derp_config(&cfg)?;
         Ok(cfg)
     }
 
@@ -956,6 +963,52 @@ records = [
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn derp_accepts_an_absent_public_server_and_preserves_explicit_peers() {
+        let mut input = NetworkConfig {
+            enable_derp: Some(true),
+            derp_map_url: Some("https://example.org/map".to_owned()),
+            network_name: Some("mesh".to_owned()),
+            network_secret: Some("MeshSecret123456".to_owned()),
+            ..Default::default()
+        };
+        let config = input.gen_config().unwrap();
+        assert!(config.get_peers().is_empty());
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+        #[cfg(feature = "config-write")]
+        let config = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let output = NetworkConfig::new_from_config(config).unwrap();
+        assert_eq!(output.enable_derp, input.enable_derp);
+        assert_eq!(output.derp_map_url, input.derp_map_url);
+        assert_eq!(output.secure_mode, Some(keys));
+
+        input.public_server_url = Some("tcp://example.org:11010".to_owned());
+        assert_eq!(input.gen_config().unwrap().get_peers().len(), 1);
+        input.public_server_url = Some("invalid".to_owned());
+        assert!(input.gen_config().is_err());
+        input.public_server_url = None;
+        input.enable_derp = Some(false);
+        assert!(input.gen_config().is_err());
+    }
+
+    #[test]
+    fn derp_rejects_credential_authentication_before_decoding_the_key() {
+        let input = NetworkConfig {
+            enable_derp: Some(true),
+            network_name: Some("mesh".to_owned()),
+            secure_mode: Some(easytier_proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: Some("invalid-private-key".to_owned()),
+                ..Default::default()
+            }),
+            ..standalone_config()
+        };
+        let error = input.gen_config().unwrap_err().to_string();
+        assert!(error.contains("credential"));
+        assert!(!error.contains("invalid-private-key"));
     }
 
     #[test]
