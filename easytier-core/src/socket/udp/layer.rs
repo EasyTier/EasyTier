@@ -184,6 +184,34 @@ where
         &self,
         remote_addr: SocketAddr,
     ) -> Result<UdpSession, UdpSessionConnectError> {
+        self.connect_inner(&[remote_addr], None).await
+    }
+
+    pub async fn connect_for_hole_punch(
+        &self,
+        remote_addrs: &[SocketAddr],
+        hole_punch_tid: Option<u32>,
+    ) -> Result<UdpSession, UdpSessionConnectError> {
+        self.connect_inner(remote_addrs, hole_punch_tid).await
+    }
+
+    async fn connect_inner(
+        &self,
+        remote_addrs: &[SocketAddr],
+        hole_punch_tid: Option<u32>,
+    ) -> Result<UdpSession, UdpSessionConnectError> {
+        let mut expected_addrs = Vec::with_capacity(remote_addrs.len());
+        for &addr in remote_addrs {
+            if !expected_addrs.contains(&addr) {
+                expected_addrs.push(addr);
+            }
+        }
+        if expected_addrs.is_empty() {
+            return Err(UdpSessionConnectError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty remote address list",
+            )));
+        }
         let local_addr = self.socket.local_addr()?;
         let magic = rand::random();
         let (control_tx, mut control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
@@ -192,15 +220,16 @@ where
         let session_key = Arc::new(StdMutex::new(None));
         let conn_id = loop {
             let conn_id = rand::random();
-            if self
-                .sessions
-                .contains_key(&UdpSessionKey::new(remote_addr, conn_id))
-            {
+            if expected_addrs.iter().any(|addr| {
+                self.sessions
+                    .contains_key(&UdpSessionKey::new(*addr, conn_id))
+            }) {
                 continue;
             }
 
             let pending = PendingUdpSessionConnect {
-                expected_addr: remote_addr,
+                expected_addrs: expected_addrs.clone(),
+                hole_punch_tid,
                 magic,
                 session_key: session_key.clone(),
                 entry: udp_session_registry_entry(&rings),
@@ -223,9 +252,10 @@ where
 
         let result = self
             .connect_with_registered_attempt(
-                remote_addr,
+                &expected_addrs,
                 conn_id,
                 magic,
+                hole_punch_tid.is_some(),
                 &mut control_rx,
                 &mut sack_rx,
             )
@@ -311,17 +341,65 @@ where
         })
     }
 
+    async fn send_syn_to_all(
+        &self,
+        syn_packet: &[u8],
+        remote_addrs: &[SocketAddr],
+        observed_addrs: &[SocketAddr],
+    ) -> io::Result<()> {
+        let mut sent_any = false;
+        let mut last_err = None;
+        for &addr in remote_addrs {
+            match self.socket.send_to(syn_packet, addr).await {
+                Ok(_) => sent_any = true,
+                Err(err) => {
+                    tracing::debug!(?err, ?addr, "udp send syn failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+        for &addr in observed_addrs {
+            if remote_addrs.contains(&addr) {
+                continue;
+            }
+            match self.socket.send_to(syn_packet, addr).await {
+                Ok(_) => sent_any = true,
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        ?addr,
+                        "udp send syn to observed hole punch addr failed"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        if sent_any {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "empty remote address list")
+            }))
+        }
+    }
+
     async fn connect_with_registered_attempt(
         &self,
-        remote_addr: SocketAddr,
+        remote_addrs: &[SocketAddr],
         conn_id: u32,
         magic: u64,
+        delay_initial_syn: bool,
         control_rx: &mut mpsc::Receiver<UdpConnectControl>,
         sack_rx: &mut watch::Receiver<Option<SocketAddr>>,
     ) -> Result<SocketAddr, UdpSessionConnectError> {
+        const MAX_OBSERVED_HOLE_PUNCH_ADDRS: usize = 4;
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
-        self.socket.send_to(&syn_packet, remote_addr).await?;
+        if !delay_initial_syn {
+            self.send_syn_to_all(&syn_packet, remote_addrs, &[])
+                .await?;
+        }
 
+        let mut observed_addrs: Vec<SocketAddr> = Vec::new();
         let timeout = crate::foundation::time::sleep(UDP_SESSION_CONNECT_TIMEOUT);
         let resend_sleep = crate::foundation::time::sleep(UDP_SESSION_RESEND_INTERVAL);
         tokio::pin!(timeout);
@@ -346,7 +424,8 @@ where
                 }
                 _ = &mut timeout => return Err(UdpSessionConnectError::Timeout),
                 _ = &mut resend_sleep => {
-                    self.socket.send_to(&syn_packet, remote_addr).await?;
+                    self.send_syn_to_all(&syn_packet, remote_addrs, &observed_addrs)
+                        .await?;
                     resend_sleep
                         .as_mut()
                         .reset(crate::foundation::time::Instant::now() + UDP_SESSION_RESEND_INTERVAL);
@@ -354,7 +433,22 @@ where
                 control = control_rx.recv() => {
                     match control {
                         Some(UdpConnectControl::HolePunch { recv_addr }) => {
-                            self.socket.send_to(&syn_packet, recv_addr).await?;
+                            if !remote_addrs.contains(&recv_addr)
+                                && !observed_addrs.contains(&recv_addr)
+                                && observed_addrs.len() < MAX_OBSERVED_HOLE_PUNCH_ADDRS
+                            {
+                                observed_addrs.push(recv_addr);
+                            }
+                            if let Err(err) = self.socket.send_to(&syn_packet, recv_addr).await {
+                                if remote_addrs.len() == 1 && recv_addr == remote_addrs[0] {
+                                    return Err(err.into());
+                                }
+                                tracing::debug!(
+                                    ?err,
+                                    ?recv_addr,
+                                    "udp send syn to observed hole punch addr failed"
+                                );
+                            }
                         }
                         Some(UdpConnectControl::InvalidPacket(reason)) => {
                             tracing::debug!(?reason, "udp wait sack error");
@@ -625,20 +719,30 @@ where
             dispatch_sack_packet(sessions, pending_connects, remote_addr, conn_id, &packet)
         }
         EasyTierUdpPacketKind::HolePunch => {
+            let hole_punch_tid = (packet.udp_payload().len()
+                == crate::packet::HOLE_PUNCH_PACKET_BODY_LEN as usize)
+                .then_some(conn_id);
             let mut observed = false;
-            if packet.udp_payload().len() == crate::packet::HOLE_PUNCH_PACKET_BODY_LEN as usize
-                && let Some(observer) = hole_punch_observers.get(&conn_id)
+            if let Some(tid) = hole_punch_tid
+                && let Some(observer) = hole_punch_observers.get(&tid)
             {
-                observer.source.send_if_modified(|source| {
-                    if source.is_some() {
-                        return false;
+                match &observer.sink {
+                    super::session::UdpHolePunchObserverSink::First(source) => {
+                        source.send_if_modified(|current| {
+                            if current.is_some() {
+                                return false;
+                            }
+                            *current = Some(remote_addr);
+                            true
+                        });
                     }
-                    *source = Some(remote_addr);
-                    true
-                });
+                    super::session::UdpHolePunchObserverSink::Many(tx) => {
+                        let _ = tx.try_send(remote_addr);
+                    }
+                }
                 observed = true;
             }
-            dispatch_hole_punch_packet(pending_connects, remote_addr) || observed
+            dispatch_hole_punch_packet(pending_connects, remote_addr, hole_punch_tid) || observed
         }
         EasyTierUdpPacketKind::V4HolePunch => dispatch_v4_hole_punch_control(
             socket.clone(),
@@ -940,10 +1044,14 @@ pub(super) fn dispatch_sack_packet(
 fn dispatch_hole_punch_packet(
     pending_connects: &PendingUdpSessionConnects,
     recv_addr: SocketAddr,
+    hole_punch_tid: Option<u32>,
 ) -> bool {
     let controls = pending_connects
         .iter()
-        .filter(|entry| entry.value().expected_addr == recv_addr)
+        .filter(|entry| {
+            entry.value().expected_addrs.contains(&recv_addr)
+                || hole_punch_tid.is_some_and(|tid| entry.value().hole_punch_tid == Some(tid))
+        })
         .map(|entry| entry.value().control.clone())
         .collect::<Vec<_>>();
     if controls.is_empty() {

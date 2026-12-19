@@ -4,7 +4,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc, Mutex, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -533,6 +533,9 @@ struct AutoSackVirtualUdpSocket {
     incoming: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     incoming_notify: tokio::sync::Notify,
+    sent_notify: tokio::sync::Notify,
+    respond_only_to: Option<SocketAddr>,
+    drop_syn_packets: AtomicUsize,
 }
 
 impl AutoSackVirtualUdpSocket {
@@ -542,6 +545,9 @@ impl AutoSackVirtualUdpSocket {
             incoming: Mutex::new(VecDeque::new()),
             sent: Mutex::new(Vec::new()),
             incoming_notify: tokio::sync::Notify::new(),
+            sent_notify: tokio::sync::Notify::new(),
+            respond_only_to: None,
+            drop_syn_packets: AtomicUsize::new(0),
         }
     }
 
@@ -628,7 +634,11 @@ async fn prepared_hole_punch_keeps_source_until_rpc_claims_it() {
     socket.incoming_notify.notify_one();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if *registry.observers.get(&0).unwrap().source.borrow() == Some(peer_addr) {
+            if matches!(
+                &registry.observers.get(&0).unwrap().sink,
+                super::session::UdpHolePunchObserverSink::First(source)
+                    if *source.borrow() == Some(peer_addr)
+            ) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -734,9 +744,18 @@ impl VirtualUdpSocket for AutoSackVirtualUdpSocket {
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.sent.lock().unwrap().push((data.to_vec(), addr));
-        if let Ok(packet) = parse_udp_session_datagram(BytesMut::from(data), false) {
+        self.sent_notify.notify_waiters();
+        if self.respond_only_to.is_none_or(|allowed| allowed == addr)
+            && let Ok(packet) = parse_udp_session_datagram(BytesMut::from(data), false)
+        {
             let header = packet.udp_tunnel_header().unwrap();
-            if header.msg_type == UdpPacketType::Syn as u8 && packet.udp_payload().len() == 8 {
+            if header.msg_type == UdpPacketType::Syn as u8
+                && packet.udp_payload().len() == 8
+                && self
+                    .drop_syn_packets
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_err()
+            {
                 let conn_id = header.conn_id.get();
                 let magic = u64::from_le_bytes(packet.udp_payload()[..8].try_into().unwrap());
                 self.incoming
@@ -1473,6 +1492,167 @@ async fn udp_session_layer_connects_with_shared_recv_loop() {
 }
 
 #[tokio::test]
+async fn connect_for_hole_punch_sends_and_retries_syn_to_tid_matched_source() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let expected_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+    let observed_addr = SocketAddr::from(([198, 51, 100, 20], 30000));
+    let ignored_addr = SocketAddr::from(([192, 0, 2, 99], 30000));
+    let tid = 42;
+
+    let mut inner = AutoSackVirtualUdpSocket::new(local_addr);
+    inner.respond_only_to = Some(observed_addr);
+    inner.drop_syn_packets = AtomicUsize::new(1);
+    let socket = Arc::new(inner);
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let connect_layer = layer.clone();
+    let connect_task = tokio::spawn(async move {
+        connect_layer
+            .connect_for_hole_punch(&[expected_addr], Some(tid))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !socket
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, addr)| *addr == expected_addr)
+        {
+            socket.sent_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    {
+        let mut incoming = socket.incoming.lock().unwrap();
+        for (pkt_tid, body_len, addr) in [
+            (99, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, ignored_addr),
+            (tid, 32, ignored_addr),
+            (
+                tid,
+                crate::packet::HOLE_PUNCH_PACKET_BODY_LEN,
+                observed_addr,
+            ),
+        ] {
+            incoming.push_back((
+                crate::packet::new_hole_punch_packet(pkt_tid, body_len)
+                    .into_bytes()
+                    .to_vec(),
+                addr,
+            ));
+        }
+    }
+    socket.incoming_notify.notify_one();
+
+    let session = tokio::time::timeout(Duration::from_secs(2), connect_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.peer_addr().unwrap(), observed_addr);
+
+    let sent = socket.sent.lock().unwrap();
+    assert!(sent.iter().all(|(_, addr)| *addr != ignored_addr));
+    let observed_syn_count = sent
+        .iter()
+        .filter(|(data, addr)| {
+            *addr == observed_addr
+                && parse_udp_session_datagram(BytesMut::from(data.as_slice()), false)
+                    .ok()
+                    .and_then(|p| {
+                        p.udp_tunnel_header()
+                            .map(|h| h.msg_type == UdpPacketType::Syn as u8)
+                    })
+                    == Some(true)
+        })
+        .count();
+    assert!(observed_syn_count >= 2);
+}
+
+#[tokio::test]
+async fn connect_for_hole_punch_sends_syn_to_all_candidates_and_connects_extra() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let primary_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+    let extra_addr = SocketAddr::from(([198, 51, 100, 20], 30000));
+
+    let mut inner = AutoSackVirtualUdpSocket::new(local_addr);
+    inner.respond_only_to = Some(extra_addr);
+    let socket = Arc::new(inner);
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let session = tokio::time::timeout(
+        Duration::from_secs(2),
+        layer.connect_for_hole_punch(&[primary_addr, extra_addr], None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(session.peer_addr().unwrap(), extra_addr);
+    let sent = socket.sent.lock().unwrap();
+    assert!(sent.iter().any(|(_, addr)| *addr == primary_addr));
+    assert!(sent.iter().any(|(_, addr)| *addr == extra_addr));
+}
+
+#[tokio::test]
+async fn connect_for_hole_punch_with_tid_delays_initial_syn_and_resends_multiple_observed_addrs() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let expected_addr = SocketAddr::from(([203, 0, 113, 10], 30000));
+    let observed_addrs = [
+        SocketAddr::from(([198, 51, 100, 21], 30000)),
+        SocketAddr::from(([198, 51, 100, 22], 30000)),
+        SocketAddr::from(([198, 51, 100, 23], 30000)),
+        SocketAddr::from(([198, 51, 100, 24], 30000)),
+        SocketAddr::from(([198, 51, 100, 25], 30000)), // beyond cap (4)
+    ];
+    let tid = 77;
+
+    let mut inner = AutoSackVirtualUdpSocket::new(local_addr);
+    inner.respond_only_to = Some(observed_addrs[1]);
+    inner.drop_syn_packets = AtomicUsize::new(1);
+    let socket = Arc::new(inner);
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let connect_layer = layer.clone();
+    let connect_task = tokio::spawn(async move {
+        connect_layer
+            .connect_for_hole_punch(&[expected_addr], Some(tid))
+            .await
+    });
+
+    // Initial SYN must not be sent immediately at t=0 when hole_punch_tid is set.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(socket.sent.lock().unwrap().is_empty());
+
+    // Inject HolePunch packets from 5 distinct observed addresses.
+    {
+        let mut incoming = socket.incoming.lock().unwrap();
+        for addr in observed_addrs {
+            incoming.push_back((
+                crate::packet::new_hole_punch_packet(tid, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN)
+                    .into_bytes()
+                    .to_vec(),
+                addr,
+            ));
+        }
+    }
+    socket.incoming_notify.notify_one();
+
+    let session = tokio::time::timeout(Duration::from_secs(2), connect_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.peer_addr().unwrap(), observed_addrs[1]);
+
+    let sent = socket.sent.lock().unwrap();
+    // On resend tick, SYN is sent to all capped observed addresses (first 4) as well as expected_addr.
+    for addr in &observed_addrs[..4] {
+        assert!(sent.iter().any(|(_, dst)| dst == addr));
+    }
+}
+
+#[tokio::test]
 async fn cancelled_udp_session_connect_cleans_registered_state() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -1961,7 +2141,8 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
     pending_connects.insert(
         conn_id,
         PendingUdpSessionConnect {
-            expected_addr,
+            expected_addrs: vec![expected_addr],
+            hole_punch_tid: None,
             magic,
             session_key: session_key.clone(),
             entry,
@@ -2032,7 +2213,8 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
     pending_connects.insert(
         conn_id,
         PendingUdpSessionConnect {
-            expected_addr,
+            expected_addrs: vec![expected_addr],
+            hole_punch_tid: None,
             magic,
             session_key: session_key.clone(),
             entry,
@@ -2079,7 +2261,8 @@ async fn stale_sack_after_pending_removal_does_not_register_session() {
     pending_connects.insert(
         conn_id,
         PendingUdpSessionConnect {
-            expected_addr,
+            expected_addrs: vec![expected_addr],
+            hole_punch_tid: None,
             magic,
             session_key: Arc::new(StdMutex::new(None)),
             entry,
@@ -2117,7 +2300,8 @@ async fn sack_after_connect_receiver_drop_removes_registered_session() {
     pending_connects.insert(
         conn_id,
         PendingUdpSessionConnect {
-            expected_addr,
+            expected_addrs: vec![expected_addr],
+            hole_punch_tid: None,
             magic,
             session_key: Arc::new(StdMutex::new(None)),
             entry,
@@ -2531,4 +2715,44 @@ fn stun_classifier_requires_cookie_and_stun_bits() {
     stun[0] = 0xC0;
     assert!(!is_stun_packet(&stun));
     assert!(!is_stun_packet(&stun[..UDP_TUNNEL_HEADER_SIZE - 1]));
+}
+
+#[tokio::test]
+async fn hole_punch_observer_many_delivers_multiple_sources_and_cleans_up_on_drop() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let src_a = SocketAddr::from(([198, 51, 100, 10], 41000));
+    let src_b = SocketAddr::from(([198, 51, 100, 11], 41001));
+    let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
+    let layer = UdpSessionLayer::new(socket.clone());
+    let tid = 0x1122_3344;
+
+    let mut stream = layer.hole_punch_observers().observe_many(tid, 8).unwrap();
+    assert!(layer.hole_punch_observers().observe_many(tid, 8).is_err());
+
+    let punch =
+        crate::packet::new_hole_punch_packet(tid, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN)
+            .into_bytes()
+            .to_vec();
+    {
+        let mut incoming = socket.incoming.lock().unwrap();
+        incoming.push_back((punch.clone(), src_a));
+        incoming.push_back((punch, src_b));
+    }
+    socket.incoming_notify.notify_one();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .unwrap(),
+        Some(src_a)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .unwrap(),
+        Some(src_b)
+    );
+
+    drop(stream);
+    let _reopened = layer.hole_punch_observers().observe_many(tid, 8).unwrap();
 }
