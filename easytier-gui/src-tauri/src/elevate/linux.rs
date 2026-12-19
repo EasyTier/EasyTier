@@ -64,7 +64,11 @@ impl Command {
         }
         if let Some(display) = wayland_display(&get_env) {
             passthrough.push(format!("WAYLAND_DISPLAY={}", display.display()));
-            passthrough.push("GDK_BACKEND=wayland,x11".to_string());
+            if let Some(backend) = get_env("GDK_BACKEND") {
+                passthrough.push(format!("GDK_BACKEND={backend}"));
+            } else {
+                passthrough.push("GDK_BACKEND=wayland,x11".to_string());
+            }
         }
 
         command.arg("--disable-internal-agent");

@@ -76,16 +76,30 @@ fn appends_explicit_overrides_and_only_uses_env_for_assignments() {
         &[("EASYTIER_GUI_USER_TRAY", "stdio-v1")],
         &["EASYTIER_GUI_USER_TRAY=stdio-v1"],
     );
-    assert_command(
-        &[
-            ("WAYLAND_DISPLAY", "wayland-1"),
-            ("XDG_RUNTIME_DIR", "/run"),
-        ],
-        &[("GDK_BACKEND", "x11")],
-        &[
-            "WAYLAND_DISPLAY=/run/wayland-1",
-            "GDK_BACKEND=wayland,x11",
-            "GDK_BACKEND=x11",
-        ],
-    );
+}
+
+#[test]
+fn preserves_explicit_gdk_backend_order() {
+    let wayland = [
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+    ];
+    for backend in ["x11,wayland", "wayland"] {
+        let mut parent = wayland.to_vec();
+        parent.push(("GDK_BACKEND", backend));
+        assert_command(
+            &parent,
+            &[],
+            &[
+                "WAYLAND_DISPLAY=/run/user/1000/wayland-1",
+                &format!("GDK_BACKEND={backend}"),
+            ],
+        );
+    }
+
+    // An explicit x11-only backend opts out of the Wayland path entirely.
+    let mut x11_only = wayland.to_vec();
+    x11_only.push(("GDK_BACKEND", "x11"));
+    x11_only.push(("DISPLAY", ":0"));
+    assert_command(&x11_only, &[], &["DISPLAY=:0"]);
 }
