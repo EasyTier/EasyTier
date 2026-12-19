@@ -1,0 +1,101 @@
+# Overlay peers
+
+Two devices behind NAT can join a network with the same network name and
+secret, even without an initial peer. A client-side DERP adapter discovers
+other members and carries EasyTier packets until a better path is available.
+Manual initial peers and direct connections can coexist with this path.
+
+## Routing model
+
+Each enabled Core instance owns one local `DerpPeer` for its DERP adapter.
+This is an `OverlayPeer` with its own runtime PeerId and Noise key pair.
+An in-process Ring connects it to its owner. Each node runs OSPF and learns
+the same graph from its neighbors. Each computes its own next hops.
+
+```mermaid
+flowchart TB
+    subgraph ACore[Core A]
+        A["A · IP endpoint"] <-->|Ring| DA["DA · DerpPeer"]
+    end
+    subgraph BCore[Core B]
+        B["B · IP endpoint"] <-->|Ring| DB["DB · DerpPeer"]
+    end
+    subgraph CCore[Core C]
+        C["C · IP endpoint"] <-->|Ring| DC["DC · DerpPeer"]
+    end
+    A <-->|physical| B
+    B <-->|physical| C
+    DA <-->|DERP tunnel| DB
+    DB <-->|DERP tunnel| DC
+    DA <-->|DERP tunnel| DC
+```
+
+The server transports the three bottom edges. Each edge requires a working
+bidirectional tunnel and successful EasyTier admission. Sharing a server
+alone establishes no adjacency. A topology view may group logical peers by
+relay while preserving every routing identity and the actual adjacencies.
+
+Before A connects directly to C, its `PeerMap` contains DA and any physical
+neighbors such as B. DA's `PeerMap` contains A and its admitted neighbors
+DB and DC. A can reach C through DA and DC while continuing to attempt a
+direct connection to C. The usual next-hop policy can prefer A → B → C
+because overlay peers advertise `avoid_relay_data`. The ordinary direct
+send path applies when A connects to C. The main sender never needs to
+classify a tunnel by adapter protocol.
+
+## Ownership and admission
+
+`peers::overlay` constructs a dedicated `PeerMap`, `PeerRoute`,
+`PeerRpcManager`, `PeerSessionStore`, `RelayPeerMap` and packet receiver.
+Its `RouteInterface` lists live neighbors including the Ring. It uses the
+owner's route cost source. It has no TUN, virtual address, public IPv6
+assignment, foreign-network service, hole punching or PeerCenter election.
+The owner keeps its normal IP, RPC, hole punching and end-to-end sessions.
+
+`connectivity::derp` owns discovery, relay authentication, region selection,
+reconnection, multiplexing and datagram framing. The adapter receives a
+limited `OverlayIngress` handle. It offers a `Tunnel` and the initiator or
+responder role. Only the overlay constructs `PeerConn`, runs the same-network
+Noise handshake and submits the connection to `PeerMap`. The map creates
+`Peer` on first admission and binds additional connections to that identity.
+Closing a connection removes only that connection. OSPF stops advertising a
+neighbor when its last live connection disappears. Empty peers are reclaimed.
+
+An MQTT transport or an SSH channel carrying framed packets can use the same
+contract with its own logical node. An SSH address exchange can instead feed
+candidate endpoints to the ordinary connector. Discovery alone creates no
+route and cannot guarantee reachability through NAT.
+
+## Forwarding and lifecycle
+
+Forwarders preserve the original sender, destination and end-to-end session.
+The existing hop limit includes Ring hops. The instance receive budget applies
+once at external ingress. A local Ring adds no second charge. `p2p_only`
+blocks locally originated relayed data while allowing route and connection
+control traffic. `disable_relay_data` blocks third-party transit through the
+owner and its overlay while permitting delivery to the owner and its local
+attached clients. Route preferences alone cannot enforce either restriction.
+
+The instance starts its main peer first. The overlay prepares its routing and
+packet tasks, connects the Ring and then starts discovery. Failed startup
+releases partial state. A disconnected Ring reconnects under the same
+identity. A region change preserves live sessions on other relays. A failed
+relay only removes its own tunnels. On disable or instance shutdown the
+overlay stops admission, attempts to withdraw adjacencies while tunnels are
+still usable, closes the adapter and Ring and joins its tasks before the
+main peer stops.
+
+## Acceptance criteria
+
+1. Use a `MockOverlayAdapter` and three real peer managers. Inspect all six
+   route views, the two distinct local identities and the live neighbor sets.
+   Reject a wrong network or failed handshake without publishing an edge.
+2. Send payloads and check actual forwarding counters and receipt. Exercise
+   overlay-only paths, a physical detour, direct takeover and loss, Ring
+   repair, relay restrictions, receive budgets and shutdown with work pending.
+3. Run the DERP adapter against controlled relays. Verify discovery without
+   initial peers, authenticated delivery, reconnection, cross-region merging,
+   and teardown. Public relay availability is outside the offline test suite.
+4. Check CLI, stored configuration and GUI round trips, default-off behavior,
+   coexistence with manual peers, runtime enable and disable, and the visible
+   distinction between a routing peer and an addressable device.

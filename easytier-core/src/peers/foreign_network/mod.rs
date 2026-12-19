@@ -89,6 +89,7 @@ fn build_foreign_peer_context(
 ) -> Arc<CorePeerContext> {
     let parent_context_dyn: ArcPeerContext = parent_context.clone();
     let parent_flags = parent_context_dyn.flags();
+    flags.disable_relay_data = !relay_data;
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
     flags.socket_mark = parent_flags.socket_mark;
@@ -2048,6 +2049,13 @@ mod tests {
         assert_eq!(foreign.flags().relay_network_whitelist, "baseline");
         assert!(foreign.feature_flags().is_public_server);
         assert!(foreign.feature_flags().avoid_relay_data);
+        assert!(foreign.feature_flags().disable_relay_data);
+        let allowed = build_foreign_peer_context(&network, &parent, true, Flags::default());
+        assert!(!allowed.feature_flags().disable_relay_data);
+        parent_snapshot.flags.disable_relay_data = true;
+        parent_config.update_peer(Arc::new(parent_snapshot.clone()));
+        assert!(allowed.feature_flags().disable_relay_data);
+        parent_snapshot.flags.disable_relay_data = false;
         assert!(!foreign.feature_flags().kcp_input);
         assert!(!foreign.feature_flags().no_relay_kcp);
         assert!(!foreign.feature_flags().support_conn_list_sync);
