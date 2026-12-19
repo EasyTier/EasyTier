@@ -5,10 +5,14 @@
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod dataplane;
 pub mod dhcp;
+#[cfg(feature = "proxy-packet")]
+pub mod hedge;
 pub mod magic_dns;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod port_forward;
 pub mod proxy;
+#[cfg(feature = "quic-proxy")]
+pub mod quic_proxy;
 #[cfg(feature = "proxy-packet")]
 pub(crate) mod relay;
 #[cfg(feature = "proxy-smoltcp-stack")]

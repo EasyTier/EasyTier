@@ -353,6 +353,14 @@ The implementation is split by responsibility:
   resources, and instance shutdown.
 - `internal/artifact` contains only the embedded core and its provenance.
 
+## QUIC proxy
+
+For TCP over the EasyTier overlay, set `enable_quic_proxy = true` under
+`[flags]` in the TOML passed to `CreateInstanceTOML`. The peer must accept QUIC
+input (`disable_quic_input = false`, the default). The proxy runs over the
+existing peer connection. This does not add support for `quic://` listeners
+or peer URLs in the Go host.
+
 ## Embedded artifact
 
 The committed WASM lets downstream Go builds and tests run without a Rust
@@ -366,6 +374,13 @@ EASYTIER_SOURCE=/path/to/EasyTier go generate ./...
 Generation runs EasyTier's `script/build-wasi-core.sh`, which builds release
 `easytier_core.wasm` with the Go-host features and writes an optimized
 `easytier_core_go_host.wasm` with the pinned, SHA-256-verified Binaryen release.
+This build needs `patch` and a Clang toolchain with a WebAssembly target for
+`ring`. On macOS, set `CC_wasm32_wasip1` and `AR_wasm32_wasip1` to LLVM's
+`clang` and `llvm-ar` if Apple Clang lacks that target. The script applies
+`script/quinn-wasip1.patch` to checksum-verified sources under the build
+directory. This lets the guest use Quinn's abstract sockets without linking
+the OS socket backend. Native builds use the upstream crates unchanged.
+
 The generator supplies a fixed source path remap and source-date epoch, then
 records the EasyTier commit and optimized artifact SHA-256. Tracked EasyTier
 changes block generation; unrelated untracked files do not.

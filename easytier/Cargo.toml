@@ -86,12 +86,9 @@ zerocopy = { workspace = true, features = ["derive", "simd"] }
 bytes.workspace = true
 pin-project-lite.workspace = true
 
-atomic_refcell = "0.1.14"
 atomic-write-file = { version = "0.3.1", optional = true }
 
 quinn = { version = "0.11.12", optional = true, features = ["ring"] }
-quinn-proto = { version = "0.11.18", optional = true }
-seahash = { version = "4.1.0", optional = true }
 
 rustls = { workspace = true, features = [
     "ring", "tls12"
@@ -370,7 +367,7 @@ full = [
 ]
 cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
 wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
-quic = ["wrapped-transport", "easytier-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "easytier-proto/quic"]
+quic = ["wrapped-transport", "easytier-core/quic-proxy", "dep:quinn", "dep:rustls"]
 kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]
 mimalloc = ["dep:mimalloc"]
 aes-gcm = ["easytier-core/aes-gcm"]
