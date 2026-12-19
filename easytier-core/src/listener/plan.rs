@@ -160,7 +160,6 @@ where
     if external_factory.is_some_and(|factory| factory.supports_scheme("unix")) {
         schemes = schemes.support("unix", ListenerKind::External);
     }
-    schemes = schemes.disable_ipv6_shadow("faketcp");
 
     let plan = plan_listeners(config.request(self_id), &schemes);
     let mut transports = Vec::new();
@@ -378,7 +377,6 @@ mod tests {
             .support("quic", ListenerKind::External)
             .support("faketcp", ListenerKind::External)
             .disable_ipv6_shadow("quic")
-            .disable_ipv6_shadow("faketcp")
     }
 
     #[test]
@@ -418,36 +416,39 @@ mod tests {
 
     #[test]
     fn listener_plan_adds_ipv6_shadow_for_unspecified_ip_listener() {
-        let plan = plan_listeners(
-            ListenerPlanRequest::new(
-                uuid::Uuid::new_v4(),
-                vec!["tcp://0.0.0.0:11010".parse().unwrap()],
-                true,
-            ),
-            &registry(),
-        );
-
-        assert_eq!(plan.failures, Vec::new());
-        assert_eq!(plan.listeners.len(), 3);
-        assert_eq!(plan.listeners[2].url, "tcp://[::]:11010".parse().unwrap());
-        assert!(!plan.listeners[2].must_succeed);
-        assert!(matches!(
-            plan.listeners[2].source,
-            ListenerPlanSource::Ipv6Shadow { .. }
-        ));
-    }
-
-    #[test]
-    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
-        for url in ["quic://0.0.0.0:11012", "faketcp://0.0.0.0:11013"] {
+        for (url, shadow_url) in [
+            ("tcp://0.0.0.0:11010", "tcp://[::]:11010"),
+            ("faketcp://0.0.0.0:11013", "faketcp://[::]:11013"),
+        ] {
             let plan = plan_listeners(
                 ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![url.parse().unwrap()], true),
                 &registry(),
             );
 
             assert_eq!(plan.failures, Vec::new());
-            assert_eq!(plan.listeners.len(), 2);
+            assert_eq!(plan.listeners.len(), 3);
+            assert_eq!(plan.listeners[2].url, shadow_url.parse().unwrap());
+            assert!(!plan.listeners[2].must_succeed);
+            assert!(matches!(
+                plan.listeners[2].source,
+                ListenerPlanSource::Ipv6Shadow { .. }
+            ));
         }
+    }
+
+    #[test]
+    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(
+                uuid::Uuid::new_v4(),
+                vec!["quic://0.0.0.0:11012".parse().unwrap()],
+                true,
+            ),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 2);
     }
 
     #[test]
