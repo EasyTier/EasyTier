@@ -31,6 +31,7 @@ const OFFER_SIZE: usize = HELLO_SIZE + 16;
 const MAX_RESERVATIONS: usize = 64;
 const MAX_HANDSHAKES: usize = 4;
 const MAX_DATA: usize = MAX_PACKET - OVERHEAD;
+const QUEUE_PRESSURE_DELAY: Duration = Duration::from_secs(3);
 
 struct AdmissionState {
     members: HashSet<Key>,
@@ -121,6 +122,8 @@ pub(super) struct Session {
     links: HashMap<Key, Link>,
     admission: Arc<Admission>,
     admissions: JoinSet<(Key, anyhow::Result<(PeerId, PeerConnId)>)>,
+    queue_full_since: Option<Instant>,
+    pressure_released: bool,
 }
 
 impl Session {
@@ -135,6 +138,8 @@ impl Session {
             offers: HashMap::new(),
             links: HashMap::new(),
             admissions: JoinSet::new(),
+            queue_full_since: None,
+            pressure_released: false,
         }
     }
 
@@ -156,6 +161,7 @@ impl Session {
                 reset = now + Duration::from_secs(1);
                 budget = 32;
                 self.links.retain(|_, link| !link.sender.is_closed());
+                self.release_pressure(now).await;
                 self.offers.retain(|_, offer| offer.expires > now);
             }
             if !active && self.links.is_empty() && self.offers.is_empty() {
@@ -197,18 +203,50 @@ impl Session {
         }
     }
 
-    fn send(&self, kind: u8, destination: Key, data: &[u8]) -> bool {
+    async fn release_pressure(&mut self, now: Instant) -> bool {
+        if self.sender.capacity() > 0 {
+            self.queue_full_since = None;
+            self.pressure_released = false;
+            return false;
+        }
+        let since = *self.queue_full_since.get_or_insert(now);
+        if now.duration_since(since) < QUEUE_PRESSURE_DELAY || self.pressure_released {
+            return false;
+        }
+        let candidates: Vec<_> = self
+            .links
+            .values()
+            .filter_map(|link| link.connection)
+            .collect();
+        let released = self.ingress.release_redundant(&candidates).await;
+        self.pressure_released = released > 0;
+        self.pressure_released
+    }
+
+    fn send(&mut self, kind: u8, destination: Key, data: &[u8]) -> bool {
         let payload = self.keys.seal(kind, &self.local, &destination, data);
-        self.sender.try_send((destination, payload)).is_ok()
+        match self.sender.try_send((destination, payload)) {
+            Ok(()) => {
+                self.queue_full_since = None;
+                self.pressure_released = false;
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queue_full_since.get_or_insert_with(Instant::now);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     fn probe(&mut self, listening: usize) {
         let challenge: Challenge = rand::random();
         self.challenges.push_front(challenge);
         self.challenges.truncate(3);
-        for (index, address) in self.keys.addresses.iter().enumerate() {
+        for index in 0..self.keys.addresses.len() {
             if index != listening {
-                self.send(HELLO, *address, &challenge);
+                let address = self.keys.addresses[index];
+                self.send(HELLO, address, &challenge);
             }
         }
     }
@@ -438,6 +476,76 @@ mod tests {
         assert_eq!(session.links.len(), 6);
         drop(session);
         device.stop().await;
+    }
+
+    #[tokio::test]
+    async fn derp_sustained_queue_pressure_releases_only_redundant_links_once() {
+        let left = super::super::tests::device(1).await;
+        let right = super::super::tests::device(2).await;
+        let no_alternative = super::super::tests::device(3).await;
+        let redundant = left.connect_overlay(&right).await;
+        let retained = left.connect_overlay(&no_alternative).await;
+        let (sender, mut sent) = mpsc::channel(1);
+        let mut session = Session::new(&left.network, sender);
+        for (remote, connection) in [
+            (*right.network.identity.public_key().as_bytes(), redundant),
+            (
+                *no_alternative.network.identity.public_key().as_bytes(),
+                retained,
+            ),
+        ] {
+            let reservation = left.network.admission.reserve(remote).unwrap();
+            let (sender, _receiver) = mpsc::channel(1);
+            session.links.insert(
+                remote,
+                Link {
+                    member: reservation.member,
+                    sender,
+                    connection: Some(connection),
+                },
+            );
+        }
+        session.sender.try_send(([0; 32], Vec::new())).unwrap();
+
+        let now = Instant::now();
+        session.queue_full_since = Some(now);
+        assert!(!session.release_pressure(now).await);
+        let now = Instant::now();
+        session.queue_full_since = Some(now - QUEUE_PRESSURE_DELAY);
+        assert!(!session.release_pressure(now).await);
+        assert!(left.overlay.neighbors().await.contains(&redundant.0));
+
+        left.connect_direct(&right).await;
+        let owner = right.owner.my_peer_id();
+        crate::foundation::time::timeout(Duration::from_secs(10), async {
+            while left.owner.get_route().get_next_hop(owner).await != Some(owner)
+                || !left.owner.has_directly_connected_conn(owner)
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let now = Instant::now();
+        session.queue_full_since = Some(now);
+        assert!(!session.release_pressure(now).await);
+        let now = Instant::now();
+        session.queue_full_since = Some(now - QUEUE_PRESSURE_DELAY);
+        assert!(session.release_pressure(now).await);
+        assert!(!session.release_pressure(now).await);
+        assert!(left.overlay.neighbors().await.contains(&retained.0));
+
+        sent.try_recv().unwrap();
+        let now = Instant::now();
+        assert!(!session.release_pressure(now).await);
+        assert!(session.queue_full_since.is_none());
+        assert!(!session.pressure_released);
+
+        drop(session);
+        left.stop().await;
+        right.stop().await;
+        no_alternative.stop().await;
     }
 
     #[tokio::test(start_paused = true)]
