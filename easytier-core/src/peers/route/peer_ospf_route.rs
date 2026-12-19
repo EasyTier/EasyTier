@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{Dfs, EdgeRef, IntoNodeReferences, Walker},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -193,7 +193,17 @@ impl OspfRouteSnapshotLookup<'_> {
             .map(|entry| entry.connected_peers.iter().copied().collect())
     }
 
-    fn relay_penalty(&self, local: PeerId, src: PeerId) -> impl Fn(PeerId) -> u64 {
+    // Without a reachable overlay, match older peers' avoid-only weights to prevent routing loops.
+    // Each outgoing edge from an avoiding peer or a normal overlay adds AVOID_RELAY_COST,
+    // so crossing two overlays adds it twice. With overlays, a disabled relay costs eight
+    // times as much instead. An owner's restriction allows its own traffic and delivery
+    // back to the owner, so neither use of its overlay incurs the higher penalty.
+    fn relay_penalty(
+        &self,
+        local: PeerId,
+        src: PeerId,
+        has_overlay: bool,
+    ) -> impl Fn(PeerId) -> u64 {
         let flags = self
             .peer_info(src)
             .and_then(|info| info.feature_flag)
@@ -206,7 +216,9 @@ impl OspfRouteSnapshotLookup<'_> {
                     .is_some_and(|flags| flags.disable_relay_data)
         });
         move |dst| {
-            if flags.disable_relay_data || restricted_owner.is_some_and(|owner| owner != dst) {
+            if has_overlay
+                && (flags.disable_relay_data || restricted_owner.is_some_and(|owner| owner != dst))
+            {
                 DISABLED_RELAY_COST
             } else if flags.avoid_relay_data {
                 AVOID_RELAY_COST
@@ -346,6 +358,7 @@ impl OspfRouteTable {
 
         let mut start_node_idx = None;
         let mut peer_id_to_node_index = PeerIdToNodeIdxMap::new();
+        let mut overlay_nodes = HashSet::new();
         for entry in &snapshot.peer_infos {
             let peer_id = entry.peer_id;
 
@@ -354,6 +367,13 @@ impl OspfRouteTable {
             }
 
             let node_idx = graph.add_node(peer_id);
+            if entry
+                .info
+                .feature_flag
+                .is_some_and(|flags| flags.overlay_owner_peer_id.is_some())
+            {
+                overlay_nodes.insert(node_idx);
+            }
 
             peer_id_to_node_index.insert(peer_id, node_idx);
             if peer_id == my_peer_id {
@@ -361,9 +381,9 @@ impl OspfRouteTable {
             }
         }
 
-        if start_node_idx.is_none() {
+        let Some(start_node_idx) = start_node_idx else {
             return (graph, NodeIndex::end());
-        }
+        };
 
         for (&src_peer_id, src_node_idx) in &peer_id_to_node_index {
             if src_peer_id != my_peer_id && snapshot.suppressed_peer_ids.contains(&src_peer_id) {
@@ -372,21 +392,30 @@ impl OspfRouteTable {
             let connected_peers: BTreeSet<_> =
                 lookup.connected_peers(src_peer_id).unwrap_or_default();
 
-            let penalty = lookup.relay_penalty(my_peer_id, src_peer_id);
-
             for dst_peer_id in connected_peers.iter() {
                 let Some(dst_node_idx) = peer_id_to_node_index.get(dst_peer_id) else {
                     continue;
                 };
 
-                let cost = penalty(*dst_peer_id)
-                    + cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as u64;
+                let cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as u64;
 
                 graph.add_edge(*src_node_idx, *dst_node_idx, cost);
             }
         }
 
-        (graph, start_node_idx.unwrap())
+        let has_overlay = !overlay_nodes.is_empty()
+            && Dfs::new(&graph, start_node_idx)
+                .iter(&graph)
+                .any(|node| overlay_nodes.contains(&node));
+        for src in graph.node_indices() {
+            let penalty = lookup.relay_penalty(my_peer_id, graph[src], has_overlay);
+            let mut edges = graph.neighbors(src).detach();
+            while let Some((edge, dst)) = edges.next(&graph) {
+                graph[edge] += penalty(graph[dst]);
+            }
+        }
+
+        (graph, start_node_idx)
     }
 
     pub fn clean_expired_route_info(&self) {
@@ -6559,11 +6588,12 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
+        let table = OspfRouteTable::new();
+        table.build_from_snapshot(11, &snapshot, &DefaultRouteCostCalculator);
         for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(11, &snapshot, policy, &DefaultRouteCostCalculator);
-            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 12);
-            let detour = table.get_next_hop(3).unwrap();
+            let hop = |dst| table.get_next_hop_with_policy(dst, policy.clone()).unwrap();
+            assert_eq!(hop(2).next_hop_peer_id, 12);
+            let detour = hop(3);
             assert_eq!((detour.next_hop_peer_id, detour.path_latency), (14, 4));
         }
     }

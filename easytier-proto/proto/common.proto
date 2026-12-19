@@ -263,7 +263,7 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
-  optional uint32 overlay_owner_peer_id = 12;
+  optional uint32 overlay_owner_peer_id = 14;
   bool disable_relay_data = 13;
 }
 

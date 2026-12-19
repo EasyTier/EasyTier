@@ -219,6 +219,131 @@ async fn deliver(source: &Device, destination: &mut Device, first: PeerId, last:
     );
 }
 
+#[test]
+fn overlay_feature_flags_use_wire_fields_13_and_14() {
+    use crate::connectivity::hole_punch::policy::should_try_p2p_with_peer;
+    use prost::Message;
+
+    let overlay = PeerFeatureFlag::decode(&[0x68, 0x01, 0x70, 0x2a][..]).unwrap();
+    assert!(overlay.disable_relay_data);
+    assert_eq!(overlay.overlay_owner_peer_id, Some(42));
+    assert!(!should_try_p2p_with_peer(
+        Some(&overlay),
+        false,
+        false,
+        false
+    ));
+
+    let legacy = PeerFeatureFlag::decode(&[0x10, 0x01][..]).unwrap();
+    assert!(legacy.avoid_relay_data);
+    assert!(!legacy.disable_relay_data);
+    assert_eq!(legacy.overlay_owner_peer_id, None);
+    assert!(should_try_p2p_with_peer(Some(&legacy), false, false, false));
+}
+
+#[test]
+fn ordinary_routes_keep_legacy_weights_until_an_overlay_is_reachable() {
+    use crate::peers::route::peer_ospf_route::{
+        OspfPeerConnInfo, OspfPeerInfo, OspfRouteSnapshot, OspfRouteTable,
+    };
+    use crate::proto::peer_rpc::RoutePeerInfo;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn check(paths: [&[u8]; 2], disabled: u8, avoid: &[u8], hops: [(u8, u8, u8); 2]) {
+        let mut neighbors = BTreeMap::<u8, BTreeSet<PeerId>>::new();
+        for path in paths {
+            for pair in path.windows(2) {
+                neighbors.entry(pair[0]).or_default().insert(pair[1].into());
+                neighbors.entry(pair[1]).or_default().insert(pair[0].into());
+            }
+        }
+        let owner = PeerId::from(b'S');
+        let target = PeerId::from(*paths[0].last().unwrap());
+        let snapshot = |neighbors: &BTreeMap<u8, BTreeSet<PeerId>>| {
+            let mut peer_infos = Vec::new();
+            let mut conn_map = Vec::new();
+            for (&label, links) in neighbors {
+                let peer_id = PeerId::from(label);
+                let flags = PeerFeatureFlag {
+                    avoid_relay_data: label == disabled || avoid.contains(&label) || label == b'R',
+                    disable_relay_data: label == disabled,
+                    overlay_owner_peer_id: (label == b'R').then_some(owner),
+                    ..Default::default()
+                };
+                let info = RoutePeerInfo {
+                    peer_id,
+                    version: 1,
+                    feature_flag: Some(flags),
+                    ..Default::default()
+                };
+                peer_infos.push(OspfPeerInfo { peer_id, info });
+                conn_map.push(OspfPeerConnInfo {
+                    peer_id,
+                    connected_peers: links.clone(),
+                });
+            }
+            OspfRouteSnapshot {
+                peer_infos,
+                conn_map,
+                suppressed_peer_ids: BTreeSet::new(),
+                version: 1,
+            }
+        };
+        let assert_hops = |snapshot: &OspfRouteSnapshot, overlay_reachable: bool| {
+            let cost = DefaultRouteCostCalculator;
+            for (src, legacy, overlay) in hops {
+                let expected = PeerId::from(if overlay_reachable { overlay } else { legacy });
+                let table = OspfRouteTable::new();
+                table.build_from_snapshot(src.into(), snapshot, &cost);
+                let route = table
+                    .list_routes(src.into())
+                    .into_iter()
+                    .find(|route| route.peer_id == target)
+                    .unwrap();
+                assert_eq!(route.next_hop_peer_id, expected, "from {}", char::from(src));
+                assert_eq!(
+                    route.next_hop_peer_id_latency_first,
+                    Some(expected),
+                    "from {}",
+                    char::from(src)
+                );
+            }
+        };
+
+        assert_hops(&snapshot(&neighbors), false);
+        let relay = PeerId::from(b'R');
+        neighbors.insert(b'R', BTreeSet::from([owner]));
+        neighbors.get_mut(&b'S').unwrap().insert(relay);
+        let mut active = snapshot(&neighbors);
+        assert_hops(&active, true);
+        active.suppressed_peer_ids.insert(owner);
+        assert_hops(&active, false);
+        active.suppressed_peer_ids.clear();
+        let overlay = active
+            .peer_infos
+            .iter_mut()
+            .find(|peer| peer.peer_id == relay)
+            .unwrap();
+        overlay.info.version = 0;
+        assert_hops(&active, false);
+        neighbors.get_mut(&b'S').unwrap().remove(&relay);
+        assert_hops(&snapshot(&neighbors), false);
+    }
+
+    check(
+        [b"SONYZ", b"OABCZ"],
+        b'Y',
+        b"A",
+        [(b'O', b'N', b'A'), (b'N', b'Y', b'O')],
+    );
+    check(
+        [b"SADT", b"ABXYT"],
+        b'D',
+        b"XY",
+        [(b'A', b'D', b'B'), (b'B', b'A', b'X')],
+    );
+}
+
 #[tokio::test]
 async fn six_nodes_share_routes_and_switch_actual_traffic() {
     let source = Device::start(1, false).await;

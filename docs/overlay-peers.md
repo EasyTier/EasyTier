@@ -5,6 +5,16 @@ secret, even without an initial peer. A client-side DERP adapter discovers
 other members and carries EasyTier packets until a better path is available.
 Manual initial peers and direct connections can coexist with this path.
 
+## Rolling upgrades
+
+Keep the adapter disabled until every peer in the OSPF graph supports
+overlay peers. Older peers can elect the overlay with the lowest PeerId as
+PeerCenter even though it provides no PeerCenter service. They also give
+`disable_relay_data` and `avoid_relay_data` the same routing cost.
+
+Before downgrading a peer or adding an older peer, stop all overlay adapters
+and wait until OSPF has withdrawn every overlay adjacency across the graph.
+
 ## Routing model
 
 Each enabled Core instance owns one local `DerpPeer` for its DERP adapter.

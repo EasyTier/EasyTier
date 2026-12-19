@@ -1897,7 +1897,7 @@ type PeerFeatureFlag struct {
 	NeedP2P                bool                   `protobuf:"varint,9,opt,name=need_p2p,json=needP2p,proto3" json:"need_p2p,omitempty"`
 	DisableP2P             bool                   `protobuf:"varint,10,opt,name=disable_p2p,json=disableP2p,proto3" json:"disable_p2p,omitempty"`
 	Ipv6PublicAddrProvider bool                   `protobuf:"varint,11,opt,name=ipv6_public_addr_provider,json=ipv6PublicAddrProvider,proto3" json:"ipv6_public_addr_provider,omitempty"`
-	OverlayOwnerPeerId     *uint32                `protobuf:"varint,12,opt,name=overlay_owner_peer_id,json=overlayOwnerPeerId,proto3,oneof" json:"overlay_owner_peer_id,omitempty"`
+	OverlayOwnerPeerId     *uint32                `protobuf:"varint,14,opt,name=overlay_owner_peer_id,json=overlayOwnerPeerId,proto3,oneof" json:"overlay_owner_peer_id,omitempty"`
 	DisableRelayData       bool                   `protobuf:"varint,13,opt,name=disable_relay_data,json=disableRelayData,proto3" json:"disable_relay_data,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
@@ -2492,7 +2492,7 @@ const file_common_proto_rawDesc = "" +
 	" \x01(\bR\n" +
 	"disableP2p\x129\n" +
 	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\x126\n" +
-	"\x15overlay_owner_peer_id\x18\f \x01(\rH\x00R\x12overlayOwnerPeerId\x88\x01\x01\x12,\n" +
+	"\x15overlay_owner_peer_id\x18\x0e \x01(\rH\x00R\x12overlayOwnerPeerId\x88\x01\x01\x12,\n" +
 	"\x12disable_relay_data\x18\r \x01(\bR\x10disableRelayDataB\x18\n" +
 	"\x16_overlay_owner_peer_id\"\x9b\x02\n" +
 	"\x13PortForwardConfigPb\x12/\n" +
