@@ -804,7 +804,10 @@ where
                     Arc::new(crate::connectivity::protocol::CoreServerProtocolUpgrader::<
                         HostAcceptedTcpSocket<H>,
                     >::new(
-                        crate::connectivity::protocol::CoreServerProtocolConfig::default(),
+                        crate::connectivity::protocol::CoreServerProtocolConfig {
+                            faketcp: protocol.supports_scheme("faketcp"),
+                            ..Default::default()
+                        },
                     )),
                 )
             });

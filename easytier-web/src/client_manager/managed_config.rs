@@ -1123,6 +1123,7 @@ mod tests {
                 }],
                 "disable_sym_hole_punching": true,
                 "disable_tcp_hole_punching": true,
+                "disable_faketcp_hole_punching": true,
                 "secure_mode": {
                     "enabled": true
                 },
@@ -1144,6 +1145,7 @@ mod tests {
         assert_eq!(config.enable_private_mode, Some(true));
         assert_eq!(config.disable_sym_hole_punching, Some(true));
         assert_eq!(config.disable_tcp_hole_punching, Some(true));
+        assert_eq!(config.disable_faketcp_hole_punching, Some(true));
         assert_eq!(config.need_p2p, Some(true));
         assert_eq!(config.disable_relay_data, Some(false));
         assert_eq!(config.port_forwards.len(), 1);
@@ -1155,6 +1157,7 @@ mod tests {
         assert!(flags.need_p2p);
         assert!(flags.relay_all_peer_rpc);
         assert!(flags.disable_tcp_hole_punching);
+        assert!(flags.disable_faketcp_hole_punching);
         assert!(flags.disable_udp_hole_punching);
         assert!(flags.disable_sym_hole_punching);
         assert_eq!(runtime_config.get_port_forwards().len(), 1);

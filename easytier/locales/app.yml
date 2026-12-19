@@ -194,6 +194,9 @@ core_clap:
   disable_tcp_hole_punching:
     en: "disable tcp hole punching"
     zh-CN: "禁用TCP打洞功能"
+  disable_faketcp_hole_punching:
+    en: "disable faketcp hole punching"
+    zh-CN: "禁用FakeTCP打洞功能"
   disable_udp_hole_punching:
     en: "disable udp hole punching"
     zh-CN: "禁用UDP打洞功能"

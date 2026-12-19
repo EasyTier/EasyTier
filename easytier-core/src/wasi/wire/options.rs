@@ -98,6 +98,12 @@ pub(crate) fn encode_tcp_listen_options(options: &TcpListenOptions) -> io::Resul
         TcpListenPurpose::Socks5 => 4,
         TcpListenPurpose::PortForward => 5,
         TcpListenPurpose::PortLease => 6,
+        TcpListenPurpose::FakeTcpHolePunch { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTCP listeners are not available to WASI hosts",
+            ));
+        }
     });
     encoded.push(u8::from(options.bind.need_protect));
     encode_bind_device(&mut encoded, &options.bind.bind_device)?;

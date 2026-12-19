@@ -13,8 +13,8 @@ use crate::{
     proto::{
         common::NatType,
         peer_rpc::{
-            TcpHolePunchRpc, TcpHolePunchRpcClientFactory, UdpHolePunchRpc,
-            UdpHolePunchRpcClientFactory,
+            FakeTcpHolePunchRpc, FakeTcpHolePunchRpcClientFactory, TcpHolePunchRpc,
+            TcpHolePunchRpcClientFactory, UdpHolePunchRpc, UdpHolePunchRpcClientFactory,
         },
         rpc_types::{controller::BaseController, handler::Handler},
     },
@@ -166,6 +166,19 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         PeerManagerCore::get_peer_rpc_mgr(self)
             .rpc_client()
             .scoped_client::<TcpHolePunchRpcClientFactory<BaseController>>(
+                PeerManagerCore::my_peer_id(self),
+                dst_peer_id,
+                PeerManagerCore::network_name(self).to_owned(),
+            )
+    }
+
+    fn fake_tcp_rpc_stub(
+        &self,
+        dst_peer_id: PeerId,
+    ) -> Box<dyn FakeTcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+        PeerManagerCore::get_peer_rpc_mgr(self)
+            .rpc_client()
+            .scoped_client::<FakeTcpHolePunchRpcClientFactory<BaseController>>(
                 PeerManagerCore::my_peer_id(self),
                 dst_peer_id,
                 PeerManagerCore::network_name(self).to_owned(),
