@@ -638,12 +638,14 @@ impl TomlConfig {
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
-        config.secure_mode = config
-            .secure_mode
-            .take()
-            .map(normalize_secure_mode_config)
-            .transpose()
-            .context("failed to normalize [secure_mode] config")?;
+        if config.flags.enable_derp != Some(true) {
+            config.secure_mode = config
+                .secure_mode
+                .take()
+                .map(normalize_secure_mode_config)
+                .transpose()
+                .context("failed to normalize [secure_mode] config")?;
+        }
         let has_network_identity = config.network_identity.is_some();
 
         let config = TomlConfig {
@@ -672,6 +674,7 @@ impl TomlConfig {
             ));
         }
 
+        super::validate_derp_config(&config)?;
         Ok(config)
     }
 }
@@ -1731,6 +1734,28 @@ enabled = true
             assert_eq!(identity.network_secret_digest, None);
             assert!(!config.dump().contains("network_secret"));
         }
+    }
+
+    #[test]
+    fn derp_enables_secure_mode_unless_explicitly_disabled() {
+        let input = r#"
+[network_identity]
+network_name = "mesh"
+network_secret = "MeshSecret123456"
+[flags]
+enable_derp = true
+"#;
+        let config = TomlConfig::new_from_str(input).unwrap();
+        assert!(config.get_peers().is_empty());
+        assert!(config.get_flags().derp_map_url.is_empty());
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+        assert!(keys.private_key().is_ok() && keys.public_key().is_ok());
+        crate::config::validate_derp_config(&config).unwrap();
+        assert_eq!(config.get_secure_mode(), Some(keys));
+
+        let disabled = format!("{input}\n[secure_mode]\nenabled = false");
+        assert!(TomlConfig::new_from_str(&disabled).is_err());
     }
 
     #[test]

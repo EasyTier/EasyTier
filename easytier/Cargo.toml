@@ -433,7 +433,7 @@ upnp = [
 endpoint-discovery = [
     "dns-resolver",
     "dep:rustls",
-    "easytier-core/endpoint-discovery",
+    "easytier-core/derp",
 ]
 # Trust policy is opt-in, including when building with full features.
 system-certificates = ["endpoint-discovery", "easytier-core/system-certificates"]

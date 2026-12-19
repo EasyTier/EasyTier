@@ -5,6 +5,31 @@ secret, even without an initial peer. A client-side DERP adapter discovers
 other members and carries EasyTier packets until a better path is available.
 Manual initial peers and direct connections can coexist with this path.
 
+## Using DERP
+
+On each device enter the same network name and a strong, randomly generated
+network secret. Pass `--enable-derp` to `easytier-core`. The initial peer
+list may be empty.
+For TOML set `enable_derp = true` in `[flags]`. This option defaults to off.
+
+Enabling DERP also enables secure mode. Explicitly disabling secure mode or
+using a temporary credential prevents startup. The secret must contain at
+least 16 UTF-8 bytes and two character classes among lowercase, uppercase,
+numbers and other characters. Discovery addresses are derived from this
+secret. A predictable secret can be guessed offline.
+
+The default uses a bundled tailcat map and refreshes it from
+`https://tailcat.dev/derpmap.json`. A public relay can observe client
+addresses and traffic timing. To select your own relays, set `derp_map_url`
+in `[flags]` or pass `--derp-map-url` with an HTTPS URL. With an override
+the client waits for that map and never falls back to the public list.
+
+An instance already running in secure mode can enable or disable DERP at
+runtime. Replacing the map URL creates a new logical peer. Changing keys,
+network identity or encryption while using DERP requires a restart.
+When a TOML file enables DERP, supply its network secret in the file.
+The file is currently validated before CLI or environment overrides apply.
+
 ## Routing model
 
 Each enabled Core instance owns one local `DerpPeer` for its DERP adapter.
@@ -60,6 +85,10 @@ Noise handshake and submits the connection to `PeerMap`. The map creates
 `Peer` on first admission and binds additional connections to that identity.
 Closing a connection removes only that connection. OSPF stops advertising a
 neighbor when its last live connection disappears. Empty peers are reclaimed.
+
+Only the selected region runs discovery. Other regions remain connected
+while they have active links or pending offers. The adapter limits these
+reservations across regions to 64 members and four concurrent handshakes.
 
 An MQTT transport or an SSH channel carrying framed packets can use the same
 contract with its own logical node. An SSH address exchange can instead feed

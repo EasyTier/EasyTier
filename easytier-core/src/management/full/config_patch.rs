@@ -118,6 +118,8 @@ where
         candidate.patch_flags(FlagsPatch {
             disable_relay_data: patch.disable_relay_data,
             prefer_peer_relay: patch.prefer_peer_relay,
+            enable_derp: patch.enable_derp,
+            derp_map_url: patch.derp_map_url,
             ..Default::default()
         });
         if let Some(enabled) = patch.ipv6_public_addr_provider {
