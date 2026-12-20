@@ -164,6 +164,10 @@ pub(super) async fn device(index: u8) -> Device {
 }
 
 fn relay_pair(left: &Device, right: &Device) -> AbortOnDropHandle<()> {
+    relay_pair_with_id(left, right, 1)
+}
+
+fn relay_pair_with_id(left: &Device, right: &Device, id: u64) -> AbortOnDropHandle<()> {
     let left = left.network.clone();
     let right = right.network.clone();
     AbortOnDropHandle::new(tokio::spawn(async move {
@@ -173,19 +177,22 @@ fn relay_pair(left: &Device, right: &Device) -> AbortOnDropHandle<()> {
         let (right_out, mut from_right) = mpsc::channel(64);
         let (to_left, left_in) = mpsc::channel(64);
         let (to_right, right_in) = mpsc::channel(64);
-        to_left.send(Event::Connected(1, left_out)).await.unwrap();
-        to_right.send(Event::Connected(1, right_out)).await.unwrap();
+        to_left.send(Event::Connected(id, left_out)).await.unwrap();
+        to_right
+            .send(Event::Connected(id, right_out))
+            .await
+            .unwrap();
         let forward = async {
             loop {
                 tokio::select! {
                     Some((destination, data)) = from_left.recv() => {
                         if destination == left.keys.addresses[0] || destination == right_key {
-                            to_right.send(Event::Received(1, (destination != right_key).then_some(0), (left_key, data))).await.unwrap();
+                            to_right.send(Event::Received(id, (destination != right_key).then_some(0), (left_key, data))).await.unwrap();
                         }
                     }
                     Some((destination, data)) = from_right.recv() => {
                         if destination == left_key {
-                            to_left.send(Event::Received(1, None, (right_key, data))).await.unwrap();
+                            to_left.send(Event::Received(id, None, (right_key, data))).await.unwrap();
                         }
                     }
                 }
@@ -253,6 +260,62 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
     drop(relay);
     left.stop().await;
     right.stop().await;
+}
+
+#[tokio::test]
+async fn three_devices_discover_and_exchange_packets_over_derp_mesh() {
+    let mut devices = vec![device(1).await, device(2).await, device(3).await];
+    let relays = vec![
+        relay_pair_with_id(&devices[0], &devices[1], 1),
+        relay_pair_with_id(&devices[0], &devices[2], 2),
+        relay_pair_with_id(&devices[1], &devices[2], 3),
+    ];
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut ready = true;
+            for device in &devices {
+                if device.overlay.neighbors().await.len() != 3 {
+                    ready = false;
+                    break;
+                }
+                for remote in &devices {
+                    if device.owner.my_peer_id() == remote.owner.my_peer_id() {
+                        continue;
+                    }
+                    if device
+                        .owner
+                        .get_route()
+                        .get_next_hop(remote.owner.my_peer_id())
+                        .await
+                        != Some(device.overlay.peer_id())
+                    {
+                        ready = false;
+                        break;
+                    }
+                }
+                if !ready {
+                    break;
+                }
+            }
+            if ready {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for (left_index, right_index) in [(0, 1), (0, 2), (1, 2)] {
+        let (left, right) = devices.split_at_mut(right_index);
+        Box::pin(left[left_index].deliver_to(&mut right[0], 3)).await;
+    }
+
+    drop(relays);
+    for device in devices {
+        device.stop().await;
+    }
 }
 
 struct LocalRelay {

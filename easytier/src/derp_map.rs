@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -14,10 +15,6 @@ struct Map {
 struct Region {
     #[serde(rename = "RegionID")]
     id: u32,
-    #[serde(rename = "NoMeasureNoHome", default)]
-    no_home: bool,
-    #[serde(rename = "Avoid", default)]
-    avoid: bool,
     #[serde(rename = "Nodes")]
     nodes: Vec<Node>,
 }
@@ -37,18 +34,20 @@ struct Node {
 }
 
 pub(crate) async fn load(source: &str) -> Result<Vec<Url>> {
-    let source_url = if let Ok(url) = source.parse::<Url>() {
+    let source_url = if is_windows_absolute_path(source) {
+        local_file_url(source)?
+    } else if let Ok(url) = source.parse::<Url>() {
         ensure!(
-            matches!(url.scheme(), "http" | "https" | "file")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none(),
-            "--derp-map must be an HTTP(S) URL or a local file without credentials or a fragment"
+            matches!(url.scheme(), "http" | "https" | "file"),
+            "--derp-map must be an HTTP(S) URL or a local file"
+        );
+        ensure!(
+            url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
+            "--derp-map URL must not contain credentials or a fragment"
         );
         url
     } else {
-        Url::from_file_path(source)
-            .map_err(|_| anyhow::anyhow!("--derp-map is not a valid URL or local file: {source}"))?
+        local_file_url(source)?
     };
 
     let input = if source_url.scheme() == "file" {
@@ -84,9 +83,6 @@ fn parse(input: &[u8]) -> Result<Vec<Url>> {
             id != 0 && id == region.id && region.nodes.len() <= 32,
             "invalid DERP region"
         );
-        if region.no_home || region.avoid {
-            continue;
-        }
         for node in region.nodes {
             if node.stun_only {
                 continue;
@@ -113,6 +109,22 @@ fn parse(input: &[u8]) -> Result<Vec<Url>> {
     Ok(peers)
 }
 
+fn is_windows_absolute_path(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn local_file_url(source: &str) -> Result<Url> {
+    let path = PathBuf::from(source);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Url::from_file_path(path)
+        .map_err(|_| anyhow::anyhow!("--derp-map is not a valid URL or local file: {source}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,7 +133,10 @@ mod tests {
     fn expands_all_usable_nodes_in_region_order() {
         let input = br#"
             {"Regions": {
-                "2": {"RegionID": 2, "Nodes": [
+                "3": {"RegionID": 3, "NoMeasureNoHome": true, "Nodes": [
+                    {"RegionID": 3, "HostName": "no-home.example"}
+                ]},
+                "2": {"RegionID": 2, "Avoid": true, "Nodes": [
                     {"RegionID": 2, "HostName": "second.example", "DERPPort": 8443},
                     {"RegionID": 2, "HostName": "third.example"}
                 ]},
@@ -136,7 +151,21 @@ mod tests {
                 Url::parse("derp://first.example:443").unwrap(),
                 Url::parse("derp://second.example:8443").unwrap(),
                 Url::parse("derp://third.example:443").unwrap(),
+                Url::parse("derp://no-home.example:443").unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn loads_relative_local_map_path() {
+        let file = tempfile::NamedTempFile::new_in(".").unwrap();
+        std::fs::write(
+            file.path(),
+            br#"{"Regions":{"1":{"RegionID":1,"Nodes":[{"RegionID":1,"HostName":"relay.example"}]}}}"#,
+        )
+        .unwrap();
+        let relative = file.path().file_name().unwrap().to_str().unwrap();
+        let peers = load(relative).await.unwrap();
+        assert_eq!(peers, vec![Url::parse("derp://relay.example:443").unwrap()]);
     }
 }

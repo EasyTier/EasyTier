@@ -194,7 +194,7 @@ struct NetworkOptions {
     #[arg(
         long = "derp-map",
         env = "ET_DERP_MAP",
-        help = "DERP map URL or local JSON file. You may use https://tailcat.dev/derpmap.json under Tailscale's policy, see https://tailscale.com/kb/1241/tailscale-derp/"
+        help = t!("core_clap.derp_map").to_string()
     )]
     derp_map: Option<String>,
 

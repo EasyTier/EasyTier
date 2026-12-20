@@ -20,8 +20,12 @@ and wait until OSPF has withdrawn every overlay adjacency across the graph.
 On each device enter the same network name and a strong, randomly generated
 network secret. Pass a `derp://host[:port]` URI through `--peers`, or pass
 `--derp-map` with an HTTP(S) URL or a local DERP map JSON file. The latter may
-use the Tailscale-operated `https://tailcat.dev/derpmap.json` under the policy
-described at `https://tailscale.com/kb/1241/tailscale-derp/`.
+use the Tailscale-operated `https://tailcat.dev/derpmap.json`. Before using
+that hosted map, read the Tailcat usage information at
+`https://tailscale.com/tailcat` and `https://tailscale.com/blog/tailcat`.
+Tailcat's hosted DERP fleet is bandwidth-limited, available in only a handful
+of regions, retains metadata logs, and is not intended for privacy or
+high-throughput use. Use a self-hosted DERP server for those requirements.
 
 DERP peers require secure mode. Explicitly disabling secure mode or using a
 temporary credential prevents startup. The secret must contain at least 16
