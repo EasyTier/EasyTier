@@ -2,6 +2,7 @@ use super::codec::{
     AuthenticationMethod, ReplyError, Result, Socks5Command, SocksError, TargetAddr, consts,
     read_address,
 };
+use crate::config::gateway::Socks5Credentials;
 use crate::gateway::relay::{
     HALF_CLOSE_IDLE_TIMEOUT, RelayEnd, RelayPolicy, ResponseWriteFailure, relay_tcp,
 };
@@ -18,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, error, info, trace};
 
 #[derive(Clone)]
-pub(crate) struct Config<A: Authentication = DenyAuthentication> {
+pub(crate) struct Config<A: Authentication = Socks5Credentials> {
     /// Timeout of the command request
     request_timeout: u64,
     /// Avoid useless roundtrips if we don't need the Authentication layer
@@ -58,52 +59,23 @@ pub(crate) trait Authentication: Send + Sync {
     async fn authenticate(&self, credentials: Option<(String, String)>) -> Option<Self::Item>;
 }
 
-/// This will simply return Option::None, which denies the authentication
-#[derive(Copy, Clone, Default)]
-pub(crate) struct DenyAuthentication {}
-
 #[async_trait::async_trait]
-impl Authentication for DenyAuthentication {
+impl Authentication for Socks5Credentials {
     type Item = ();
 
-    async fn authenticate(&self, _credentials: Option<(String, String)>) -> Option<Self::Item> {
-        None
+    async fn authenticate(&self, credentials: Option<(String, String)>) -> Option<Self::Item> {
+        let (username, password) = credentials?;
+        (username == self.username && password == self.password).then_some(())
     }
 }
 
-/// While this one will always allow the user in.
-#[derive(Copy, Clone, Default)]
-pub(crate) struct AcceptAuthentication {}
-
-#[async_trait::async_trait]
-impl Authentication for AcceptAuthentication {
-    type Item = ();
-
-    async fn authenticate(&self, _credentials: Option<(String, String)>) -> Option<Self::Item> {
-        Some(())
-    }
-}
-
-impl<A: Authentication> Config<A> {
-    /// How much time it should wait until the request timeout.
-    pub fn set_request_timeout(&mut self, n: u64) -> &mut Self {
-        self.request_timeout = n;
-        self
-    }
-
-    /// Skip the entire auth/handshake part, which means the server will directly wait for
-    /// the command request.
-    pub fn set_skip_auth(&mut self, value: bool) -> &mut Self {
-        self.skip_auth = value;
-        self.auth = None;
-        self
-    }
-
-    /// For some complex scenarios, we may want to either accept Username/Password configuration
-    /// or IP Whitelisting, in case the client send only 2 auth methods rather than 3 (with auth)
-    pub fn set_allow_no_auth(&mut self, value: bool) -> &mut Self {
-        self.allow_no_auth = value;
-        self
+impl Config<Socks5Credentials> {
+    /// Never allow anonymous fallback when a credential pair is configured.
+    pub(super) fn new(credentials: Option<Socks5Credentials>) -> Self {
+        Self {
+            auth: credentials.map(Arc::new),
+            ..Self::default()
+        }
     }
 }
 
@@ -300,9 +272,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             method_supported
         );
         self.inner
-            .write(&[consts::SOCKS5_VERSION, method_supported])
+            .write_all(&[consts::SOCKS5_VERSION, method_supported])
             .await
-            .context("Can't reply with method auth-none")?;
+            .context("Can't reply with authentication method")?;
         Ok(method_supported)
     }
 
@@ -320,6 +292,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             len = user_len,
         );
 
+        if version != 1 {
+            return Err(SocksError::AuthenticationFailed(
+                "Invalid RFC 1929 version".to_owned(),
+            ));
+        }
         if user_len < 1 {
             return Err(SocksError::AuthenticationFailed(format!(
                 "Username malformed ({} chars)",
@@ -332,7 +309,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             .read_exact(&mut username)
             .await
             .context("Can't get username.")?;
-        debug!("username bytes: {:?}", &username);
 
         let mut pass_len = [0u8; 1];
         socket
@@ -354,10 +330,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             .read_exact(&mut password)
             .await
             .context("Can't get password.")?;
-        debug!("password bytes: {:?}", &password);
-
-        let username = String::from_utf8(username).context("Failed to convert username")?;
-        let password = String::from_utf8(password).context("Failed to convert password")?;
+        let invalid_utf8 = |_| SocksError::AuthenticationFailed("Invalid UTF-8".to_owned());
+        let username = String::from_utf8(username).map_err(invalid_utf8)?;
+        let password = String::from_utf8(password).map_err(invalid_utf8)?;
 
         Ok((username, password))
     }
@@ -368,8 +343,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     ///  - or the client doesn't send authentication, but we let the trait decides if the `allow_no_auth()` set as `true`
     async fn authenticate(&mut self, auth_method: u8) -> Result<A::Item> {
         let credentials = if auth_method == consts::SOCKS5_AUTH_METHOD_PASSWORD {
-            let credentials = Self::read_username_password(&mut self.inner).await?;
-            Some(credentials)
+            match Self::read_username_password(&mut self.inner).await {
+                Ok(credentials) => Some(credentials),
+                Err(err @ SocksError::AuthenticationFailed(_)) => {
+                    self.inner.write_all(&[1, 0xff]).await?;
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             // the client hasn't provided any credentials, the function auth.authenticate()
             // will then check None, according to other parameters provided by the trait
@@ -727,36 +708,11 @@ mod tests {
     use crate::foundation::time::{Duration, Instant};
     use crate::gateway::relay::{REQUEST_SHUTDOWN_GRACE, RESPONSE_DROPPED_LIMIT};
 
-    struct SimpleUserPassword {
-        username: String,
-        password: String,
-    }
-
-    #[async_trait::async_trait]
-    impl Authentication for SimpleUserPassword {
-        type Item = ();
-
-        async fn authenticate(&self, credentials: Option<(String, String)>) -> Option<Self::Item> {
-            credentials
-                .filter(|(username, password)| {
-                    username == &self.username && password == &self.password
-                })
-                .map(|_| ())
-        }
-    }
-
-    impl<A: Authentication> Config<A> {
-        fn with_authentication<T: Authentication + 'static>(self, authentication: T) -> Config<T> {
-            Config {
-                request_timeout: self.request_timeout,
-                skip_auth: self.skip_auth,
-                dns_resolve: self.dns_resolve,
-                execute_command: self.execute_command,
-                allow_udp: self.allow_udp,
-                allow_no_auth: self.allow_no_auth,
-                auth: Some(Arc::new(authentication)),
-            }
-        }
+    fn password_config() -> Config {
+        Config::new(Some(Socks5Credentials {
+            username: "user".to_string(),
+            password: "correct".to_string(),
+        }))
     }
 
     struct TestConnector {
@@ -801,10 +757,17 @@ mod tests {
 
     #[tokio::test]
     async fn no_auth_connect_handshake_transfers_bidirectionally() {
+        check_connect(Config::new(None), false).await;
+    }
+
+    #[tokio::test]
+    async fn password_authentication_precedes_connect() {
+        check_connect(password_config(), true).await;
+    }
+
+    async fn check_connect(config: Config, authenticated: bool) {
         let (server_stream, mut client_stream) = tokio::io::duplex(1024);
         let (outbound, mut destination_stream) = tokio::io::duplex(1024);
-        let mut config = Config::<AcceptAuthentication>::default();
-        config.set_allow_no_auth(true);
         let socket = Socks5Socket::new(
             server_stream,
             Arc::new(config),
@@ -813,10 +776,23 @@ mod tests {
         );
         let task = tokio::spawn(socket.upgrade_to_socks5());
 
-        client_stream.write_all(&[5, 1, 0]).await.unwrap();
         let mut method_reply = [0u8; 2];
-        client_stream.read_exact(&mut method_reply).await.unwrap();
-        assert_eq!(method_reply, [5, 0]);
+        if authenticated {
+            // A client offering both methods must still authenticate.
+            client_stream.write_all(&[5, 2, 0, 2]).await.unwrap();
+            client_stream.read_exact(&mut method_reply).await.unwrap();
+            assert_eq!(method_reply, [5, 2]);
+            client_stream
+                .write_all(b"\x01\x04user\x07correct")
+                .await
+                .unwrap();
+            client_stream.read_exact(&mut method_reply).await.unwrap();
+            assert_eq!(method_reply, [1, 0]);
+        } else {
+            client_stream.write_all(&[5, 1, 0]).await.unwrap();
+            client_stream.read_exact(&mut method_reply).await.unwrap();
+            assert_eq!(method_reply, [5, 0]);
+        }
 
         client_stream
             .write_all(&[5, 1, 0, 1, 10, 42, 0, 7, 0, 80])
@@ -847,7 +823,7 @@ mod tests {
         let (outbound, _destination_stream) = tokio::io::duplex(128);
         let mut socket = Socks5Socket::new(
             server_stream,
-            Arc::new(Config::<AcceptAuthentication>::default()),
+            Arc::new(Config::new(None)),
             connector(outbound),
             Arc::new(TestRuntime),
         );
@@ -859,14 +835,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_authentication_rejects_anonymous_and_malformed_requests() {
+        for (request, expected) in [
+            (&[5, 1, 0][..], &[5, 0xff][..]),
+            (&[5, 1, 2, 2, 4][..], &[5, 2, 1, 0xff][..]),
+            (&[5, 1, 2, 1, 0][..], &[5, 2, 1, 0xff][..]),
+            (&[5, 1, 2, 1, 1, b'u', 0][..], &[5, 2, 1, 0xff][..]),
+        ] {
+            let (server, mut client) = tokio::io::duplex(128);
+            let (outbound, _target) = tokio::io::duplex(128);
+            let socket = Socks5Socket::new(
+                server,
+                Arc::new(password_config()),
+                connector(outbound),
+                Arc::new(TestRuntime),
+            );
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(socket.upgrade_to_socks5().await.is_err());
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn password_authentication_rejection_preserves_wire_reply() {
         let (server_stream, mut client_stream) = tokio::io::duplex(128);
         let (outbound, _destination_stream) = tokio::io::duplex(128);
-        let config =
-            Config::<DenyAuthentication>::default().with_authentication(SimpleUserPassword {
-                username: "user".to_string(),
-                password: "correct".to_string(),
-            });
+        let config = password_config();
         let socket = Socks5Socket::new(
             server_stream,
             Arc::new(config),
