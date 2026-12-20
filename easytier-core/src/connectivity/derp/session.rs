@@ -20,16 +20,13 @@ use super::{
     crypto::{ACCEPT, CHECK, CLOSE, DATA, HELLO, Keys, OFFER, OVERHEAD},
 };
 use crate::{
-    config::PeerId,
     foundation::time::{Duration, Instant, interval},
     packet::{PacketType, ZCPacket, ZCPacketType},
-    peers::conn::peer_conn::PeerConnId,
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, wrapper::TunnelWrapper},
 };
 
 type Challenge = [u8; 16];
-type Connection = (PeerId, PeerConnId);
 pub(super) type BackendId = u64;
 pub(super) const HELLO_SIZE: usize = OVERHEAD + 16;
 const OFFER_SIZE: usize = HELLO_SIZE + 16;
@@ -83,7 +80,7 @@ pub(super) struct Session {
     backends: HashMap<BackendId, Backend>,
     neighbors: HashMap<Key, Neighbor>,
     permits: Arc<Semaphore>,
-    admissions: JoinSet<(Key, Challenge, anyhow::Result<Connection>)>,
+    admissions: JoinSet<(Key, Challenge, anyhow::Result<()>)>,
 }
 
 impl Session {
@@ -192,7 +189,7 @@ impl Session {
         }
     }
 
-    fn reserve(&mut self, _remote: Key) -> bool {
+    fn reserve(&mut self) -> bool {
         if self
             .neighbors
             .values()
@@ -238,7 +235,7 @@ impl Session {
                     }
                     return;
                 }
-                if !self.reserve(remote) {
+                if !self.reserve() {
                     return;
                 }
                 let generation: Challenge = rand::random();
@@ -265,7 +262,7 @@ impl Session {
                         return;
                     }
                     self.neighbors.remove(&remote);
-                } else if !self.reserve(remote) {
+                } else if !self.reserve() {
                     return;
                 }
                 let Ok(permit) = self.permits.clone().try_acquire_owned() else {
@@ -389,11 +386,15 @@ impl Session {
         let ingress = self.ingress.clone();
         self.admissions.spawn(async move {
             let _permit = permit;
-            (remote, generation, ingress.admit(tunnel, role).await)
+            (
+                remote,
+                generation,
+                ingress.admit(tunnel, role).await.map(|_| ()),
+            )
         });
     }
 
-    fn finish(&mut self, remote: Key, generation: Challenge, result: anyhow::Result<Connection>) {
+    fn finish(&mut self, remote: Key, generation: Challenge, result: anyhow::Result<()>) {
         if let Some(neighbor) = self.neighbors.get_mut(&remote)
             && neighbor.generation == generation
             && let Phase::Handshaking(input) = &neighbor.phase

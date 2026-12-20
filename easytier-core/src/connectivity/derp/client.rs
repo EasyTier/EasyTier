@@ -46,7 +46,7 @@ pub struct Dialer<H> {
 #[async_trait::async_trait]
 pub(super) trait RelayConnector: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
-    async fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>>;
+    async fn resolve(&self, url: &Url) -> Result<SocketAddr>;
     async fn open(&self, url: &Url, address: SocketAddr) -> Result<(Self::Stream, Key)>;
 }
 
@@ -54,8 +54,12 @@ pub(super) trait RelayConnector: Send + Sync + 'static {
 impl<H: VirtualTcpSocketFactory> RelayConnector for Dialer<H> {
     type Stream = TokioIo<hyper::upgrade::Upgraded>;
 
-    async fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>> {
-        resolve_url_addrs(url, 443, self.bind.context.clone(), self.dns.as_ref()).await
+    async fn resolve(&self, url: &Url) -> Result<SocketAddr> {
+        resolve_url_addrs(url, 443, self.bind.context.clone(), self.dns.as_ref())
+            .await?
+            .into_iter()
+            .next()
+            .context("DERP URL resolved without an address")
     }
 
     async fn open(&self, url: &Url, address: SocketAddr) -> Result<(Self::Stream, Key)> {

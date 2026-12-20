@@ -264,8 +264,8 @@ struct LocalRelay {
 impl RelayConnector for LocalRelay {
     type Stream = DuplexStream;
 
-    async fn resolve(&self, _url: &Url) -> Result<Vec<SocketAddr>> {
-        Ok(vec!["127.0.0.1:443".parse()?])
+    async fn resolve(&self, _url: &Url) -> Result<SocketAddr> {
+        Ok("127.0.0.1:443".parse()?)
     }
 
     async fn open(&self, _url: &Url, _address: SocketAddr) -> Result<(DuplexStream, Key)> {
@@ -358,7 +358,7 @@ mod interop {
     impl DnsResolver for Loopback {
         async fn resolve(&self, query: DnsQuery) -> Result<Vec<IpAddr>> {
             let hosts = match query.host.as_str() {
-                "relay.test" => vec![3, 4, 5, 6, 7, 8, 9, 10, 1, 2],
+                "relay.test" => vec![1],
                 "alias.test" => vec![1],
                 _ => anyhow::bail!("unexpected DNS query"),
             };
@@ -428,45 +428,6 @@ mod interop {
         }
         assert!(node.network.servers.lock().is_empty());
         node.stop().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "requires two independent TLS derpers on 127.0.0.{1,2} at DERPER_TEST_PORT with trusted relay.test and alias.test certificates"]
-    async fn official_derper_multi_address_and_alias() {
-        let mut bridge = device(1).await;
-        let mut west = device(2).await;
-        let mut east = device(3).await;
-        let tasks = [
-            run(&bridge, &["relay.test", "alias.test"]),
-            run(&west, &["127.0.0.1"]),
-            run(&east, &["127.0.0.2"]),
-        ];
-        timeout(Duration::from_secs(60), async {
-            wait_for_routes(&bridge, &west).await;
-            wait_for_routes(&bridge, &east).await;
-            wait_for_routes(&west, &east).await;
-        })
-        .await
-        .unwrap();
-        let west_key = *west.network.servers.lock().keys().next().unwrap();
-        let east_key = *east.network.servers.lock().keys().next().unwrap();
-        assert_ne!(west_key, east_key);
-        for key in [west_key, east_key] {
-            assert!(bridge.network.servers.lock().contains_key(&key));
-            assert!(bridge.network.register(key).is_err());
-        }
-        assert_eq!(bridge.overlay.neighbors().await.len(), 3);
-        for _ in 0..5 {
-            Box::pin(west.deliver_to(&mut bridge, 3)).await;
-            Box::pin(bridge.deliver_to(&mut west, 3)).await;
-            Box::pin(east.deliver_to(&mut west, 4)).await;
-            Box::pin(west.deliver_to(&mut east, 4)).await;
-            sleep(Duration::from_secs(1)).await;
-        }
-        drop(tasks);
-        for node in [bridge, west, east] {
-            node.stop().await;
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

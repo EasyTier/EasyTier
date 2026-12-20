@@ -18,7 +18,7 @@ fn deliver(session: &mut Session, remote: Key, kind: u8, data: &[u8]) {
     session.receive(1, slot, remote, &mut packet);
 }
 
-fn live(_connection: Connection) -> (Neighbor, mpsc::Receiver<ZCPacket>) {
+fn live() -> (Neighbor, mpsc::Receiver<ZCPacket>) {
     let (sender, receiver) = mpsc::channel(1);
     (
         Neighbor {
@@ -35,7 +35,7 @@ async fn authenticated_neighbors_do_not_consume_reservations() {
     let node = device(1).await;
     let (mut session, _outgoing) = session(&node, 128);
     for index in 0..65 {
-        let (neighbor, _input) = live((42, uuid::Uuid::new_v4()));
+        let (neighbor, _input) = live();
         session.neighbors.insert([index; 32], neighbor);
     }
     for index in 100..164 {
@@ -43,9 +43,9 @@ async fn authenticated_neighbors_do_not_consume_reservations() {
         deliver(&mut session, [index; 32], HELLO, &[1; 16]);
     }
     assert_eq!(session.neighbors.len(), 65 + MAX_RESERVATIONS);
-    assert!(!session.reserve([250; 32]));
+    assert!(!session.reserve());
     session.close([100; 32], false);
-    assert!(session.reserve([250; 32]));
+    assert!(session.reserve());
     node.stop().await;
 }
 

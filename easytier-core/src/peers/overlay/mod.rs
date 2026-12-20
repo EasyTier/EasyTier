@@ -139,7 +139,7 @@ impl Node {
             "overlay requires a shared network secret"
         );
         let _admission = self.admission.lock().await;
-        ensure!(!self.stopping.is_cancelled(), "overlay admission stopped");
+        ensure!(!self.stopping.is_cancelled(), "overlay stopping");
         add_new_peer_conn(&self.peers, &identity, true, conn).await?;
         Ok((id, conn_id))
     }

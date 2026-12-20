@@ -4,18 +4,14 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::{HashMap, HashSet},
-    net::SocketAddr,
-    sync::Arc,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, ensure};
 use crypto_box::SecretKey;
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use rand::{Rng, rngs::OsRng};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -161,57 +157,26 @@ impl Network {
         url: &Url,
         events: &mpsc::Sender<Event>,
     ) {
-        let (addresses, _) = watch::channel(Vec::new());
-        let mut running = HashSet::new();
-        let mut workers = FuturesUnordered::new();
-        let refresh = async {
-            loop {
+        let mut delay = 1;
+        loop {
+            let address = loop {
                 match timeout(DIAL_TIMEOUT, dialer.resolve(url)).await {
-                    Ok(Ok(addrs)) => {
-                        addresses.send_replace(addrs);
-                        sleep(Duration::from_secs(60)).await;
-                    }
+                    Ok(Ok(address)) => break address,
                     error => {
                         tracing::warn!(%url, ?error, "DERP resolution failed");
                         sleep(Duration::from_secs(5)).await;
                     }
                 }
-            }
-        };
-        tokio::pin!(refresh);
-        let mut updates = addresses.subscribe();
-        loop {
-            for &address in updates.borrow_and_update().iter() {
-                if running.insert(address) {
-                    let mut current = addresses.subscribe();
-                    workers.push(async move {
-                        let retry = async {
-                            let mut delay = 1;
-                            loop {
-                                match self.connect(dialer, url, address, events).await {
-                                    Ok(()) => delay = 1,
-                                    Err(error) => {
-                                        tracing::warn!(%address, %url, %error, "DERP dial failed");
-                                        delay = (delay * 2).min(60);
-                                    }
-                                }
-                                let jitter = rand::thread_rng().gen_range(0..1000);
-                                sleep(Duration::from_millis(delay * 1000 + jitter)).await;
-                            }
-                        };
-                        tokio::select! {
-                            _ = current.wait_for(|set| !set.contains(&address)) => {},
-                            _ = retry => {},
-                        }
-                        address
-                    });
+            };
+            match self.connect(dialer, url, address, events).await {
+                Ok(()) => delay = 1,
+                Err(error) => {
+                    tracing::warn!(%address, %url, %error, "DERP dial failed");
+                    delay = (delay * 2).min(60);
                 }
             }
-            tokio::select! {
-                _ = &mut refresh => return,
-                _ = updates.changed() => {},
-                Some(address) = workers.next(), if !workers.is_empty() => {running.remove(&address);}
-            }
+            let jitter = rand::thread_rng().gen_range(0..1000);
+            sleep(Duration::from_millis(delay * 1000 + jitter)).await;
         }
     }
 
