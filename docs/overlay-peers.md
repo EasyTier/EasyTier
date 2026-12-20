@@ -23,9 +23,12 @@ network secret. Pass a `derp://host[:port]` URI through `--peers`, or pass
 use the Tailscale-operated `https://tailcat.dev/derpmap.json`. Before using
 that hosted map, read the Tailcat usage information at
 `https://tailscale.com/tailcat` and `https://tailscale.com/blog/tailcat`.
-Tailcat's hosted DERP fleet is bandwidth-limited, available in only a handful
-of regions, retains metadata logs, and is not intended for privacy or
-high-throughput use. Use a self-hosted DERP server for those requirements.
+Tailcat does not require a Tailscale account or control-plane authorization,
+and access uses a shared Tailcat address and public keys. Its hosted DERP is
+only a relay fallback when direct connectivity fails, is bandwidth-limited,
+available in few regions, and retains metadata logs, so it is unsuitable for
+privacy or high-throughput use. Users needing higher throughput, privacy, or
+control should run their own DERP service.
 
 DERP peers require secure mode. Explicitly disabling secure mode or using a
 temporary credential prevents startup. The secret must contain at least 16

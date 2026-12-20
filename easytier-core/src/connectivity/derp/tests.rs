@@ -86,7 +86,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    async fn deliver_to(&self, target: &mut Device, hops: u8) {
+    async fn deliver_to(&self, target: &mut Device, expected_hops: Option<u8>) {
         let mut data = [0u8; 1280];
         data[0] = 0x45;
         let len = data.len() as u16;
@@ -109,7 +109,9 @@ impl Device {
         let header = packet.peer_manager_header().unwrap();
         assert_eq!(header.from_peer_id.get(), self.owner.my_peer_id());
         assert_eq!(header.to_peer_id.get(), target.owner.my_peer_id());
-        assert_eq!(header.forward_counter, hops);
+        if let Some(expected_hops) = expected_hops {
+            assert_eq!(header.forward_counter, expected_hops);
+        }
     }
 
     pub async fn stop(self) {
@@ -233,8 +235,8 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
         assert_eq!(peers.len(), 2);
         assert!(peers.contains(&other.overlay.peer_id()));
     }
-    Box::pin(left.deliver_to(&mut right, 3)).await;
-    Box::pin(right.deliver_to(&mut left, 3)).await;
+    Box::pin(left.deliver_to(&mut right, Some(3))).await;
+    Box::pin(right.deliver_to(&mut left, Some(3))).await;
     drop(relay);
     timeout(Duration::from_secs(5), async {
         while left.overlay.neighbors().await.len() != 1
@@ -253,7 +255,7 @@ async fn one_sided_discovery_establishes_noise_and_routes_on_individual_keys() {
             sleep(Duration::from_millis(20)).await;
         }
         wait_for_routes(&left, &right).await;
-        Box::pin(left.deliver_to(&mut right, 3)).await;
+        Box::pin(left.deliver_to(&mut right, Some(3))).await;
     })
     .await
     .unwrap();
@@ -271,15 +273,29 @@ async fn three_devices_discover_and_exchange_packets_over_derp_mesh() {
         relay_pair_with_id(&devices[1], &devices[2], 3),
     ];
 
+    wait_for_mesh(&devices).await;
+
+    for (left_index, right_index) in [(0, 1), (0, 2), (1, 2)] {
+        let (left, right) = devices.split_at_mut(right_index);
+        Box::pin(left[left_index].deliver_to(&mut right[0], Some(3))).await;
+    }
+
+    drop(relays);
+    for device in devices {
+        device.stop().await;
+    }
+}
+
+async fn wait_for_mesh(devices: &[Device]) {
     timeout(Duration::from_secs(10), async {
         loop {
             let mut ready = true;
-            for device in &devices {
+            for device in devices {
                 if device.overlay.neighbors().await.len() != 3 {
                     ready = false;
                     break;
                 }
-                for remote in &devices {
+                for remote in devices {
                     if device.owner.my_peer_id() == remote.owner.my_peer_id() {
                         continue;
                     }
@@ -306,13 +322,65 @@ async fn three_devices_discover_and_exchange_packets_over_derp_mesh() {
     })
     .await
     .unwrap();
+}
 
-    for (left_index, right_index) in [(0, 1), (0, 2), (1, 2)] {
-        let (left, right) = devices.split_at_mut(right_index);
-        Box::pin(left[left_index].deliver_to(&mut right[0], 3)).await;
+#[tokio::test]
+async fn three_devices_route_through_surviving_derp_and_recover_after_link_loss() {
+    let mut devices = vec![device(1).await, device(2).await, device(3).await];
+    let relay01 = relay_pair_with_id(&devices[0], &devices[1], 1);
+    let relay02 = relay_pair_with_id(&devices[0], &devices[2], 2);
+    let relay12 = relay_pair_with_id(&devices[1], &devices[2], 3);
+
+    wait_for_mesh(&devices).await;
+    {
+        let (left, right) = devices.split_at_mut(1);
+        Box::pin(left[0].deliver_to(&mut right[0], Some(3))).await;
     }
 
-    drop(relays);
+    drop(relay01);
+    timeout(Duration::from_secs(5), async {
+        while devices[0].overlay.neighbors().await.len() != 2
+            || devices[1].overlay.neighbors().await.len() != 2
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    timeout(Duration::from_secs(10), async {
+        {
+            let (left, right) = devices.split_at_mut(1);
+            Box::pin(left[0].deliver_to(&mut right[0], None)).await;
+        }
+        {
+            let (left, right) = devices.split_at_mut(1);
+            Box::pin(right[0].deliver_to(&mut left[0], None)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let relay01 = relay_pair_with_id(&devices[0], &devices[1], 1);
+    timeout(Duration::from_secs(10), async {
+        while devices[0].overlay.neighbors().await.len() != 3
+            || devices[1].overlay.neighbors().await.len() != 3
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let (left, right) = devices.split_at_mut(1);
+            Box::pin(left[0].deliver_to(&mut right[0], Some(3))).await;
+        }
+        {
+            let (left, right) = devices.split_at_mut(1);
+            Box::pin(right[0].deliver_to(&mut left[0], Some(3))).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop((relay01, relay02, relay12));
     for device in devices {
         device.stop().await;
     }
