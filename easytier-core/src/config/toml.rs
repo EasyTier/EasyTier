@@ -672,6 +672,7 @@ impl TomlConfig {
             ));
         }
 
+        super::validate_derp_config(&config)?;
         Ok(config)
     }
 }
@@ -1731,6 +1732,26 @@ enabled = true
             assert_eq!(identity.network_secret_digest, None);
             assert!(!config.dump().contains("network_secret"));
         }
+    }
+
+    #[test]
+    fn derp_peer_enables_secure_mode_unless_explicitly_disabled() {
+        let input = r#"
+[network_identity]
+network_name = "private-mesh"
+network_secret = "MeshSecret123456"
+[[peer]]
+uri = "derp://example.org"
+"#;
+        let config = TomlConfig::new_from_str(input).unwrap();
+        assert_eq!(config.get_peers().len(), 1);
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.private_key().is_ok() && keys.public_key().is_ok());
+        crate::config::validate_derp_config(&config).unwrap();
+        assert_eq!(config.get_secure_mode(), Some(keys));
+
+        let disabled = format!("{input}\n[secure_mode]\nenabled = false");
+        assert!(TomlConfig::new_from_str(&disabled).is_err());
     }
 
     #[test]

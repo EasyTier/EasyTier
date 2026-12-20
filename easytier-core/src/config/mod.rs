@@ -140,6 +140,74 @@ pub fn normalize_secure_mode_config(
     Ok(config)
 }
 
+pub(crate) fn validate_derp_settings(
+    network_name: &str,
+    secret: Option<&str>,
+) -> anyhow::Result<()> {
+    let trimmed_name = network_name.trim();
+    anyhow::ensure!(
+        trimmed_name.chars().count() >= 3 && trimmed_name.chars().count() <= 64,
+        "DERP network_name must contain 3 to 64 characters"
+    );
+    let normalized_name = trimmed_name.to_ascii_lowercase();
+    anyhow::ensure!(
+        !matches!(
+            normalized_name.as_str(),
+            "default" | "easytier" | "mesh" | "network" | "test" | "vpn"
+        ),
+        "DERP network_name is too common"
+    );
+    let secret = secret.context("DERP does not support credential authentication")?;
+    anyhow::ensure!(
+        !secret.trim().is_empty() && secret.len() >= 16,
+        "DERP requires a non-blank network_secret of at least 16 UTF-8 bytes"
+    );
+    let mut classes = [false; 4];
+    for character in secret.chars() {
+        let class = if character.is_lowercase() {
+            0
+        } else if character.is_uppercase() {
+            1
+        } else if character.is_numeric() {
+            2
+        } else {
+            3
+        };
+        classes[class] = true;
+    }
+    anyhow::ensure!(
+        classes.into_iter().filter(|present| *present).count() >= 2,
+        "DERP network_secret must include at least two of lowercase letters, uppercase letters, digits and other characters"
+    );
+
+    Ok(())
+}
+
+pub fn validate_derp_config(config: &dyn toml::ConfigLoader) -> anyhow::Result<()> {
+    let has_derp_peer = config
+        .get_peers()
+        .iter()
+        .any(|peer| peer.uri.scheme() == "derp");
+    if !has_derp_peer {
+        return Ok(());
+    }
+
+    let identity = config.get_network_identity();
+    validate_derp_settings(&identity.network_name, identity.network_secret.as_deref())?;
+    let secure_mode = config
+        .get_secure_mode()
+        .unwrap_or_else(|| common_pb::SecureModeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    anyhow::ensure!(
+        secure_mode.enabled,
+        "DERP requires secure_mode.enabled = true"
+    );
+    config.set_secure_mode(Some(normalize_secure_mode_config(secure_mode)?));
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkIdentity {
     pub network_name: String,
@@ -715,6 +783,29 @@ mod tests {
                 .to_string()
                 .contains("mapped listener port is missing")
         );
+    }
+
+    #[test]
+    fn derp_validates_identity_and_counts_utf8_bytes() {
+        let secret = Some("网络密码长1");
+        validate_derp_settings("private-mesh", secret).unwrap();
+        validate_derp_settings("private-mesh", Some("éééééééÉ")).unwrap();
+        assert!(validate_derp_settings("mesh", secret).is_err());
+        assert!(validate_derp_settings("ab", secret).is_err());
+        assert!(validate_derp_settings(&"n".repeat(65), secret).is_err());
+        assert!(validate_derp_settings(" \t", secret).is_err());
+        for invalid in [
+            None,
+            Some(""),
+            Some("                "),
+            Some("网络密码12a"),
+            Some("abcdefghijklmnop"),
+            Some("ABCDEFGHIJKLMNOP"),
+            Some("1234567890123456"),
+            Some("只有中文的密码"),
+        ] {
+            assert!(validate_derp_settings("private-mesh", invalid).is_err());
+        }
     }
 
     #[test]
