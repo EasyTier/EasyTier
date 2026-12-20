@@ -2800,6 +2800,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "regex",
+ "reqwest",
  "resolv-conf",
  "rstest",
  "rust-i18n",

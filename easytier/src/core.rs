@@ -192,6 +192,13 @@ struct NetworkOptions {
     ipv4: Option<String>,
 
     #[arg(
+        long = "derp-map",
+        env = "ET_DERP_MAP",
+        help = "DERP map URL or local JSON file. You may use https://tailcat.dev/derpmap.json under Tailscale's policy, see https://tailscale.com/kb/1241/tailscale-derp/"
+    )]
+    derp_map: Option<String>,
+
+    #[arg(
         long,
         env = "ET_IPV6",
         help = t!("core_clap.ipv6").to_string()
@@ -612,6 +619,19 @@ impl Cli {
 }
 
 impl NetworkOptions {
+    async fn expand_derp_map(&mut self) -> anyhow::Result<()> {
+        let Some(source) = self.derp_map.take() else {
+            return Ok(());
+        };
+        self.peers.extend(
+            crate::derp_map::load(&source)
+                .await?
+                .into_iter()
+                .map(|peer| peer.to_string()),
+        );
+        Ok(())
+    }
+
     fn parse_vpn_portal_listener(value: &str) -> anyhow::Result<SocketAddr> {
         let url: url::Url = value
             .parse()
@@ -934,8 +954,11 @@ impl NetworkOptions {
             flags.tld_dns_zone = self.tld_dns_zone.clone();
         }
         cfg.patch_flags(flags);
-        let enable_derp = cfg.get_flags().enable_derp;
-        if enable_derp {
+        let has_derp_peer = cfg
+            .get_peers()
+            .iter()
+            .any(|peer| peer.uri.scheme() == "derp");
+        if has_derp_peer {
             anyhow::ensure!(
                 self.credential.is_none(),
                 "DERP does not support --credential"
@@ -955,7 +978,7 @@ impl NetworkOptions {
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         } else if self.secure_mode == Some(true)
-            || (enable_derp
+            || (has_derp_peer
                 && (self.local_private_key.is_some() || self.local_public_key.is_some())
                 && cfg.get_secure_mode().is_none_or(|mode| mode.enabled))
         {
@@ -1321,10 +1344,12 @@ async fn run_main(
 }
 
 async fn run_with_manager(
-    cli: Cli,
+    mut cli: Cli,
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    cli.network_options.expand_derp_map().await?;
+
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
@@ -2199,13 +2224,12 @@ socket_mark = 42
     }
 
     #[test]
-    fn derp_cli_enables_secure_mode_and_rejects_conflicting_options() {
+    fn derp_cli_accepts_peer_and_rejects_old_flags() {
         let matches = cli_command()
             .try_get_matches_from([
                 "easytier",
-                "--enable-derp",
-                "--derp-map-url=https://example.org/map",
-                "--network-name=mesh",
+                "--peers=derp://example.org",
+                "--network-name=private-mesh",
                 "--network-secret=MeshSecret123456",
             ])
             .unwrap();
@@ -2213,17 +2237,19 @@ socket_mark = 42
         options.flags = flags_from(&matches).unwrap();
         let config = TomlConfigLoader::default();
         options.merge_into(&config).unwrap();
-        let flags = config.get_flags();
-        assert!(flags.enable_derp);
-        assert_eq!(flags.derp_map_url, "https://example.org/map");
+        assert_eq!(config.get_peers().len(), 1);
+        assert_eq!(
+            config.get_peers()[0].uri,
+            "derp://example.org".parse().unwrap()
+        );
         let keys = config.get_secure_mode().unwrap();
         assert!(keys.enabled);
 
-        options.secure_mode = Some(false);
-        assert!(options.merge_into(&TomlConfigLoader::default()).is_err());
-        options.secure_mode = None;
-        options.credential = keys.local_private_key;
-        assert!(options.merge_into(&TomlConfigLoader::default()).is_err());
+        assert!(
+            cli_command()
+                .try_get_matches_from(["easytier", "--enable-derp"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -215,12 +215,6 @@ core_clap:
   enable_udp_fec_quic:
     en: "include QUIC proxy traffic in UDP forward error correction when either peer enables UDP FEC"
     zh-CN: "任一端启用 UDP 前向纠错时，将 QUIC 代理流量纳入纠错"
-  enable_derp:
-    en: "discover peers through DERP without an initial peer. Enables secure mode automatically. The network secret must be at least 16 UTF-8 bytes and include at least two of lowercase letters, uppercase letters, digits and other characters."
-    zh-CN: "通过 DERP 发现节点，无需指定初始节点。自动开启安全模式。网络密码至少需要 16 个 UTF-8 字节，且须包含小写字母、大写字母、数字、其他字符中的至少两类。"
-  derp_map_url:
-    en: "override the DERP map with an HTTPS URL. Leave empty to use the default map."
-    zh-CN: "指定 DERP Map 的 HTTPS 地址，留空使用默认地址。"
   relay_all_peer_rpc:
     en: "relay all peer rpc packets, even if the peer is not in the relay network whitelist. this can help peers not in relay network whitelist to establish p2p connection."
     zh-CN: "转发所有对等节点的RPC数据包，即使对等节点不在转发网络白名单中。这可以帮助白名单外网络中的对等节点建立P2P连接。"

@@ -474,11 +474,10 @@ pub(super) mod portable_runtime {
             })
             .unwrap(),
         );
-        peer.flags.enable_derp = true;
+        peer.pinned_peers = vec![("derp://127.0.0.1:443".parse().unwrap(), None)];
         if cfg!(feature = "chacha20") {
             peer.flags.encryption_algorithm = "chacha20".into();
         }
-        peer.flags.derp_map_url = "https://example.invalid/map".into();
         config
     }
 
@@ -494,13 +493,7 @@ pub(super) mod portable_runtime {
             .runtime
             .network_identity
             .network_secret = Some("another shared 12345678".into());
-        let mut changed_map = current.as_ref().clone();
-        Arc::make_mut(&mut changed_map.peer).flags.derp_map_url = "http://example.invalid".into();
-        for invalid in [
-            changed_secret,
-            changed_map,
-            runtime_snapshot(&derp_config()),
-        ] {
+        for invalid in [changed_secret] {
             instance.update_runtime_config(invalid).await.unwrap_err();
             assert!(Arc::ptr_eq(&current, &instance.runtime_config.snapshot()));
             assert!(instance.peer_manager.has_directly_connected_conn(overlay));
@@ -520,12 +513,19 @@ pub(super) mod portable_runtime {
         let mut config = derp_config();
         let secure = runtime_snapshot(&config);
         config.peer.snapshot.runtime.secure_mode = None;
-        config.peer.snapshot.flags.enable_derp = false;
+        config.peer.snapshot.pinned_peers.clear();
         let instance = build_instance(config).unwrap();
         instance.start().await.unwrap();
         let error = instance.update_runtime_config(secure).await.unwrap_err();
         assert!(error.to_string().contains("restart"));
-        assert!(!instance.runtime_config.snapshot().peer.flags.enable_derp);
+        assert!(
+            instance
+                .runtime_config
+                .snapshot()
+                .peer
+                .pinned_peers
+                .is_empty()
+        );
         assert!(instance.peer_manager.list_peer_snapshots().await.is_empty());
         instance.stop().await;
     }

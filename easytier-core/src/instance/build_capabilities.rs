@@ -28,14 +28,17 @@ fn validate_snapshot(
     peer: &PeerRuntimeSnapshot,
 ) -> anyhow::Result<()> {
     let core = &peer.runtime.core;
-    if peer.flags.enable_derp {
+    let has_derp_peer = peer
+        .pinned_peers
+        .iter()
+        .any(|(url, _)| url.scheme() == "derp");
+    if has_derp_peer {
         require(cfg!(feature = "derp"), true, "DERP discovery")?;
         crate::tunnel::encrypt::validate_algorithm(&peer.flags.encryption_algorithm)?;
         let identity = &peer.runtime.network_identity;
         crate::config::validate_derp_settings(
             &identity.network_name,
             identity.network_secret.as_deref(),
-            &peer.flags.derp_map_url,
         )?;
         anyhow::ensure!(
             peer.runtime
@@ -85,7 +88,12 @@ fn validate_snapshot(
 pub(super) fn validate(config: &CoreInstanceConfig) -> anyhow::Result<()> {
     validate_snapshot(&config.connectivity.runtime, &config.peer.snapshot)?;
     anyhow::ensure!(
-        !config.peer.snapshot.flags.enable_derp
+        !config
+            .peer
+            .snapshot
+            .pinned_peers
+            .iter()
+            .any(|(url, _)| url.scheme() == "derp")
             || config.connectivity.startup_plan.connectivity == super::CoreConnectivityMode::Full,
         "DERP discovery requires full connectivity"
     );

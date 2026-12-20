@@ -18,27 +18,25 @@ and wait until OSPF has withdrawn every overlay adjacency across the graph.
 ## Using DERP
 
 On each device enter the same network name and a strong, randomly generated
-network secret. Pass `--enable-derp` to `easytier-core`. The initial peer
-list may be empty.
-For TOML set `enable_derp = true` in `[flags]`. This option defaults to off.
+network secret. Pass a `derp://host[:port]` URI through `--peers`, or pass
+`--derp-map` with an HTTP(S) URL or a local DERP map JSON file. The latter may
+use the Tailscale-operated `https://tailcat.dev/derpmap.json` under the policy
+described at `https://tailscale.com/kb/1241/tailscale-derp/`.
 
-Enabling DERP also enables secure mode. Explicitly disabling secure mode or
-using a temporary credential prevents startup. The secret must contain at
-least 16 UTF-8 bytes and two character classes among lowercase, uppercase,
-numbers and other characters. Discovery addresses are derived from this
-secret. A predictable secret can be guessed offline.
+DERP peers require secure mode. Explicitly disabling secure mode or using a
+temporary credential prevents startup. The secret must contain at least 16
+UTF-8 bytes and two character classes among lowercase, uppercase, numbers and
+other characters. Discovery addresses are derived from this secret. A
+predictable secret can be guessed offline.
 
-The default uses a bundled tailcat map and refreshes it from
-`https://tailcat.dev/derpmap.json`. A public relay can observe client
-addresses and traffic timing. To select your own relays, set `derp_map_url`
-in `[flags]` or pass `--derp-map-url` with an HTTPS URL. With an override
-the client waits for that map and never falls back to the public list.
+The CLI reads a DERP map once during startup and adds every usable node as an
+initial `derp://` peer. The map is not refreshed after startup. Each node uses
+the first resolved socket address. A public relay can observe client addresses
+and traffic timing.
 
-An instance already running in secure mode can enable or disable DERP at
-runtime. Replacing the map URL creates a new logical peer. Changing keys,
-network identity or encryption while using DERP requires a restart.
-When a TOML file enables DERP, supply its network secret in the file.
-The file is currently validated before CLI or environment overrides apply.
+Changing keys, network identity or encryption while using DERP requires a
+restart. When a TOML file contains a DERP peer, supply its network secret in
+the file.
 
 ## Routing model
 

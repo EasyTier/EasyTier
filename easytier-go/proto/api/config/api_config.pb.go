@@ -100,8 +100,6 @@ type InstanceConfigPatch struct {
 	// Omitted members are unchanged; a present zone list replaces all zones.
 	// Saves configuration only; existing DNS authorities are not republished.
 	Dns           *core_config.DnsConfigRaw `protobuf:"bytes,19,opt,name=dns,proto3" json:"dns,omitempty"`
-	EnableDerp    *bool                     `protobuf:"varint,20,opt,name=enable_derp,json=enableDerp,proto3,oneof" json:"enable_derp,omitempty"`
-	DerpMapUrl    *string                   `protobuf:"bytes,21,opt,name=derp_map_url,json=derpMapUrl,proto3,oneof" json:"derp_map_url,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -267,20 +265,6 @@ func (x *InstanceConfigPatch) GetDns() *core_config.DnsConfigRaw {
 		return x.Dns
 	}
 	return nil
-}
-
-func (x *InstanceConfigPatch) GetEnableDerp() bool {
-	if x != nil && x.EnableDerp != nil {
-		return *x.EnableDerp
-	}
-	return false
-}
-
-func (x *InstanceConfigPatch) GetDerpMapUrl() string {
-	if x != nil && x.DerpMapUrl != nil {
-		return *x.DerpMapUrl
-	}
-	return ""
 }
 
 type VpnPortalClientPatch struct {
@@ -904,7 +888,7 @@ var File_api_config_proto protoreflect.FileDescriptor
 const file_api_config_proto_rawDesc = "" +
 	"\n" +
 	"\x10api_config.proto\x12\n" +
-	"api.config\x1a\x11core_config.proto\x1a\fcommon.proto\x1a\tacl.proto\x1a\x12api_instance.proto\x1a\x10api_manage.proto\"\xf1\n" +
+	"api.config\x1a\x11core_config.proto\x1a\fcommon.proto\x1a\tacl.proto\x1a\x12api_instance.proto\x1a\x10api_manage.proto\"\x83\n" +
 	"\n" +
 	"\x13InstanceConfigPatch\x12\x1f\n" +
 	"\bhostname\x18\x01 \x01(\tH\x00R\bhostname\x88\x01\x01\x12)\n" +
@@ -929,12 +913,7 @@ const file_api_config_proto_rawDesc = "" +
 	"\x13managed_credentials\x18\x10 \x01(\v2 .api.manage.ManagedCredentialSetR\x12managedCredentials\x12/\n" +
 	"\x11prefer_peer_relay\x18\x11 \x01(\bH\bR\x0fpreferPeerRelay\x88\x01\x01\x125\n" +
 	"\x14enable_manual_routes\x18\x12 \x01(\bH\tR\x12enableManualRoutes\x88\x01\x01\x12+\n" +
-	"\x03dns\x18\x13 \x01(\v2\x19.core_config.DnsConfigRawR\x03dns\x12$\n" +
-	"\venable_derp\x18\x14 \x01(\bH\n" +
-	"R\n" +
-	"enableDerp\x88\x01\x01\x12%\n" +
-	"\fderp_map_url\x18\x15 \x01(\tH\vR\n" +
-	"derpMapUrl\x88\x01\x01B\v\n" +
+	"\x03dns\x18\x13 \x01(\v2\x19.core_config.DnsConfigRawR\x03dnsB\v\n" +
 	"\t_hostnameB\a\n" +
 	"\x05_ipv4B\a\n" +
 	"\x05_ipv6B\x06\n" +
@@ -944,9 +923,7 @@ const file_api_config_proto_rawDesc = "" +
 	"\x18_ipv6_public_addr_prefixB\x15\n" +
 	"\x13_disable_relay_dataB\x14\n" +
 	"\x12_prefer_peer_relayB\x17\n" +
-	"\x15_enable_manual_routesB\x0e\n" +
-	"\f_enable_derpB\x0f\n" +
-	"\r_derp_map_url\"\x88\x01\n" +
+	"\x15_enable_manual_routes\"\x88\x01\n" +
 	"\x14VpnPortalClientPatch\x125\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1d.api.config.ConfigPatchActionR\x06action\x129\n" +
 	"\x06client\x18\x02 \x01(\v2!.api.manage.VpnPortalClientConfigR\x06client\"x\n" +

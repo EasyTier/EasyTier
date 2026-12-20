@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use tokio::{runtime::Handle, task::JoinHandle};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
-use url::Url;
 
 use super::{CoreInstance, CoreInstanceHost};
 use crate::{
@@ -24,7 +23,7 @@ pub(super) struct DerpRuntime<H: CoreInstanceHost> {
 }
 
 struct Running<H: CoreInstanceHost> {
-    map: Option<Url>,
+    entries: Vec<url::Url>,
     peer: Option<DerpPeer<H>>,
     handle: Handle,
     lifetime: TaskTrackerToken,
@@ -110,7 +109,14 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         let Some(runtime) = &self.derp else {
             return Ok(None);
         };
-        if !config.flags.enable_derp {
+        let entries = config
+            .pinned_peers
+            .iter()
+            .map(|(url, _)| url)
+            .filter(|url| url.scheme() == "derp")
+            .cloned()
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
             return Ok(runtime.active.lock().is_some().then_some(Change {
                 runtime,
                 next: None,
@@ -118,14 +124,12 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         }
         runtime.validate(config)?;
         runtime.validate(&self.runtime_config.snapshot().peer)?;
-        let url = &config.flags.derp_map_url;
-        let map = (!url.is_empty()).then(|| Url::parse(url)).transpose()?;
-        if runtime
+        let unchanged = runtime
             .active
             .lock()
             .as_ref()
-            .is_some_and(|old| old.map == map)
-        {
+            .is_some_and(|old| old.entries == entries);
+        if unchanged {
             return Ok(None);
         }
         let identity = &config.runtime.network_identity;
@@ -133,7 +137,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
             runtime.host.clone(),
             runtime.dns.clone(),
             runtime.bind.clone(),
-            map.clone(),
+            entries.clone(),
             identity.network_name.clone(),
             identity
                 .network_secret
@@ -149,7 +153,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
             .spawn(async move {
                 let peer = Box::pin(DerpPeer::prepare(owner, costs, adapter)).await?;
                 Ok::<_, anyhow::Error>(Running {
-                    map,
+                    entries,
                     peer: Some(peer),
                     handle: Handle::current(),
                     lifetime,

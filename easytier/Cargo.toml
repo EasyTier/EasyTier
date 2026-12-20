@@ -164,6 +164,7 @@ smoltcp = { workspace = true, optional = true, features = [
     "socket-raw",
 ] }
 serde_json.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 
 clap = { workspace = true, features = [
     "string",

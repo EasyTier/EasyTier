@@ -264,12 +264,10 @@ type Flags struct {
 	SocketMark *uint32 `protobuf:"varint,43,opt,name=socket_mark,json=socketMark,proto3,oneof" json:"socket_mark,omitempty"`
 	// Prefer direct credential peers that already relay to a destination over
 	// advertising another direct edge to the same destination.
-	PreferPeerRelay  bool   `protobuf:"varint,44,opt,name=prefer_peer_relay,json=preferPeerRelay,proto3" json:"prefer_peer_relay,omitempty"`
-	EnableUdpFec     bool   `protobuf:"varint,45,opt,name=enable_udp_fec,json=enableUdpFec,proto3" json:"enable_udp_fec,omitempty"`
-	EnableUdpFecKcp  bool   `protobuf:"varint,46,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3" json:"enable_udp_fec_kcp,omitempty"`
-	EnableUdpFecQuic bool   `protobuf:"varint,47,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3" json:"enable_udp_fec_quic,omitempty"`
-	EnableDerp       bool   `protobuf:"varint,48,opt,name=enable_derp,json=enableDerp,proto3" json:"enable_derp,omitempty"`
-	DerpMapUrl       string `protobuf:"bytes,49,opt,name=derp_map_url,json=derpMapUrl,proto3" json:"derp_map_url,omitempty"`
+	PreferPeerRelay  bool `protobuf:"varint,44,opt,name=prefer_peer_relay,json=preferPeerRelay,proto3" json:"prefer_peer_relay,omitempty"`
+	EnableUdpFec     bool `protobuf:"varint,45,opt,name=enable_udp_fec,json=enableUdpFec,proto3" json:"enable_udp_fec,omitempty"`
+	EnableUdpFecKcp  bool `protobuf:"varint,46,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3" json:"enable_udp_fec_kcp,omitempty"`
+	EnableUdpFecQuic bool `protobuf:"varint,47,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3" json:"enable_udp_fec_quic,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -626,20 +624,6 @@ func (x *Flags) GetEnableUdpFecQuic() bool {
 		return x.EnableUdpFecQuic
 	}
 	return false
-}
-
-func (x *Flags) GetEnableDerp() bool {
-	if x != nil {
-		return x.EnableDerp
-	}
-	return false
-}
-
-func (x *Flags) GetDerpMapUrl() string {
-	if x != nil {
-		return x.DerpMapUrl
-	}
-	return ""
 }
 
 type RpcDescriptor struct {
@@ -2280,7 +2264,7 @@ var File_common_proto protoreflect.FileDescriptor
 
 const file_common_proto_rawDesc = "" +
 	"\n" +
-	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\x88\x16\n" +
+	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\xb0\x15\n" +
 	"\x05Flags\x124\n" +
 	"\x10default_protocol\x18\x01 \x01(\tB\t\x8a\xb5\x18\x05\n" +
 	"\x03tcpR\x0fdefaultProtocol\x12#\n" +
@@ -2388,13 +2372,7 @@ const file_common_proto_rawDesc = "" +
 	"\x12enable_udp_fec_kcp\x18. \x01(\bB\v\x8a\xb5\x18\a\n" +
 	"\x05falseR\x0fenableUdpFecKcp\x12:\n" +
 	"\x13enable_udp_fec_quic\x18/ \x01(\bB\v\x8a\xb5\x18\a\n" +
-	"\x05falseR\x10enableUdpFecQuic\x12,\n" +
-	"\venable_derp\x180 \x01(\bB\v\x8a\xb5\x18\a\n" +
-	"\x05falseR\n" +
-	"enableDerp\x12(\n" +
-	"\fderp_map_url\x181 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
-	"\x00R\n" +
-	"derpMapUrlB\x0e\n" +
+	"\x05falseR\x10enableUdpFecQuicB\x0e\n" +
 	"\f_socket_mark\"\x95\x01\n" +
 	"\rRpcDescriptor\x12\x1f\n" +
 	"\vdomain_name\x18\x01 \x01(\tR\n" +

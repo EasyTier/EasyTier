@@ -143,11 +143,19 @@ pub fn normalize_secure_mode_config(
 pub(crate) fn validate_derp_settings(
     network_name: &str,
     secret: Option<&str>,
-    map_url: &str,
 ) -> anyhow::Result<()> {
+    let trimmed_name = network_name.trim();
     anyhow::ensure!(
-        !network_name.trim().is_empty(),
-        "DERP requires a non-empty network_name"
+        trimmed_name.chars().count() >= 3 && trimmed_name.chars().count() <= 64,
+        "DERP network_name must contain 3 to 64 characters"
+    );
+    let normalized_name = trimmed_name.to_ascii_lowercase();
+    anyhow::ensure!(
+        !matches!(
+            normalized_name.as_str(),
+            "default" | "easytier" | "mesh" | "network" | "test" | "vpn"
+        ),
+        "DERP network_name is too common"
     );
     let secret = secret.context("DERP does not support credential authentication")?;
     anyhow::ensure!(
@@ -172,35 +180,20 @@ pub(crate) fn validate_derp_settings(
         "DERP network_secret must include at least two of lowercase letters, uppercase letters, digits and other characters"
     );
 
-    validate_derp_map_url(map_url)
-}
-
-fn validate_derp_map_url(map_url: &str) -> anyhow::Result<()> {
-    if !map_url.is_empty() {
-        let url = Url::parse(map_url).context("invalid derp_map_url")?;
-        anyhow::ensure!(
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none(),
-            "derp_map_url must be an HTTPS URL without credentials or a fragment"
-        );
-    }
     Ok(())
 }
 
 pub fn validate_derp_config(config: &dyn toml::ConfigLoader) -> anyhow::Result<()> {
-    let flags = config.get_flags();
-    if !flags.enable_derp {
-        return validate_derp_map_url(&flags.derp_map_url);
+    let has_derp_peer = config
+        .get_peers()
+        .iter()
+        .any(|peer| peer.uri.scheme() == "derp");
+    if !has_derp_peer {
+        return Ok(());
     }
 
     let identity = config.get_network_identity();
-    validate_derp_settings(
-        &identity.network_name,
-        identity.network_secret.as_deref(),
-        &flags.derp_map_url,
-    )?;
+    validate_derp_settings(&identity.network_name, identity.network_secret.as_deref())?;
     let secure_mode = config
         .get_secure_mode()
         .unwrap_or_else(|| common_pb::SecureModeConfig {
@@ -795,9 +788,12 @@ mod tests {
     #[test]
     fn derp_validates_identity_and_counts_utf8_bytes() {
         let secret = Some("网络密码长1");
-        validate_derp_settings("mesh", secret, "").unwrap();
-        validate_derp_settings("mesh", Some("éééééééÉ"), "").unwrap();
-        assert!(validate_derp_settings(" \t", secret, "").is_err());
+        validate_derp_settings("private-mesh", secret).unwrap();
+        validate_derp_settings("private-mesh", Some("éééééééÉ")).unwrap();
+        assert!(validate_derp_settings("mesh", secret).is_err());
+        assert!(validate_derp_settings("ab", secret).is_err());
+        assert!(validate_derp_settings(&"n".repeat(65), secret).is_err());
+        assert!(validate_derp_settings(" \t", secret).is_err());
         for invalid in [
             None,
             Some(""),
@@ -808,22 +804,7 @@ mod tests {
             Some("1234567890123456"),
             Some("只有中文的密码"),
         ] {
-            assert!(validate_derp_settings("mesh", invalid, "").is_err());
-        }
-    }
-
-    #[test]
-    fn derp_map_requires_https_without_credentials_or_fragment() {
-        let validate = |url: &str| validate_derp_settings("mesh", Some("MeshSecret123456"), url);
-        validate("https://example.org:8443/map?region=1").unwrap();
-        for url in [
-            "not a URL",
-            "http://example.org/map",
-            "https://user@example.org/map",
-            "https://:pass@example.org/map",
-            "https://example.org/map#fragment",
-        ] {
-            assert!(validate(url).is_err(), "accepted {url}");
+            assert!(validate_derp_settings("private-mesh", invalid).is_err());
         }
     }
 

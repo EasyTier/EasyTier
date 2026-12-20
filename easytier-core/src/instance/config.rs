@@ -398,7 +398,11 @@ impl CoreInstanceConfig {
                         .collect(),
                 }),
             connectivity: CoreConnectivityConfig {
-                initial_peers: peers.into_iter().map(|peer| peer.uri).collect(),
+                initial_peers: peers
+                    .into_iter()
+                    .map(|peer| peer.uri)
+                    .filter(|url| url.scheme() != "derp")
+                    .collect(),
                 listeners,
                 runtime,
                 startup_plan: super::CoreInstanceStartupPlan {

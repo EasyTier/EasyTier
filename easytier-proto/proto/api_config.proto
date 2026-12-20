@@ -38,8 +38,6 @@ message InstanceConfigPatch {
   // Omitted members are unchanged; a present zone list replaces all zones.
   // Saves configuration only; existing DNS authorities are not republished.
   core_config.DnsConfigRaw dns = 19;
-  optional bool enable_derp = 20;
-  optional string derp_map_url = 21;
 }
 
 message VpnPortalClientPatch {

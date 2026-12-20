@@ -1032,7 +1032,19 @@ where
     ) -> anyhow::Result<()> {
         build_capabilities::validate_runtime(config)?;
         #[cfg(feature = "derp")]
-        if config.peer.flags.enable_derp || self.runtime_config.snapshot().peer.flags.enable_derp {
+        if config
+            .peer
+            .pinned_peers
+            .iter()
+            .any(|(url, _)| url.scheme() == "derp")
+            || self
+                .runtime_config
+                .snapshot()
+                .peer
+                .pinned_peers
+                .iter()
+                .any(|(url, _)| url.scheme() == "derp")
+        {
             self.derp
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("DERP discovery requires full connectivity"))?
