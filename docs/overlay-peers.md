@@ -70,6 +70,9 @@ Noise handshake and submits the connection to `PeerMap`. The map creates
 `Peer` on first admission and binds additional connections to that identity.
 Closing a connection removes only that connection. OSPF stops advertising a
 neighbor when its last live connection disappears. Empty peers are reclaimed.
+Each configured DERP URL uses one resolved socket address. A single DERP
+domain resolving to multiple addresses is not maintained as parallel
+connections.
 
 An MQTT transport or an SSH channel carrying framed packets can use the same
 contract with its own logical node. An SSH address exchange can instead feed
