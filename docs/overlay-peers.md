@@ -15,6 +15,36 @@ PeerCenter even though it provides no PeerCenter service. They also give
 Before downgrading a peer or adding an older peer, stop all overlay adapters
 and wait until OSPF has withdrawn every overlay adjacency across the graph.
 
+## Using DERP
+
+On each device enter the same network name and a strong, randomly generated
+network secret. Pass a `derp://host[:port]` URI through `--peers`, or pass
+`--derp-map` with an HTTP(S) URL or a local DERP map JSON file. The latter may
+use the Tailscale-operated `https://tailcat.dev/derpmap.json`. Before using
+that hosted map, read the Tailcat usage information at
+`https://tailscale.com/tailcat` and `https://tailscale.com/blog/tailcat`.
+Tailcat does not require a Tailscale account or control-plane authorization,
+and access uses a shared Tailcat address and public keys. Its hosted DERP is
+only a relay fallback when direct connectivity fails, is bandwidth-limited,
+available in few regions, and retains metadata logs, so it is unsuitable for
+privacy or high-throughput use. Users needing higher throughput, privacy, or
+control should run their own DERP service.
+
+DERP peers require secure mode. Explicitly disabling secure mode or using a
+temporary credential prevents startup. The secret must contain at least 16
+UTF-8 bytes and two character classes among lowercase, uppercase, numbers and
+other characters. Discovery addresses are derived from this secret. A
+predictable secret can be guessed offline.
+
+The CLI reads a DERP map once during startup and adds every usable node as an
+initial `derp://` peer. The map is not refreshed after startup. Each node uses
+the first resolved socket address. A public relay can observe client addresses
+and traffic timing.
+
+Changing keys, network identity or encryption while using DERP requires a
+restart. When a TOML file contains a DERP peer, supply its network secret in
+the file.
+
 ## Routing model
 
 Each enabled Core instance owns one local `DerpPeer` for its DERP adapter.
@@ -73,6 +103,10 @@ neighbor when its last live connection disappears. Empty peers are reclaimed.
 Each configured DERP URL uses one resolved socket address. A single DERP
 domain resolving to multiple addresses is not maintained as parallel
 connections.
+
+Only the selected region runs discovery. Other regions remain connected
+while they have active links or pending offers. The adapter limits these
+reservations across regions to 64 members and four concurrent handshakes.
 
 An MQTT transport or an SSH channel carrying framed packets can use the same
 contract with its own logical node. An SSH address exchange can instead feed
