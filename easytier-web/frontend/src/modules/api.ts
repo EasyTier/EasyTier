@@ -1,6 +1,7 @@
 import axios, { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { type Api, NetworkTypes, Utils } from 'easytier-frontend-lib';
 import { Md5 } from 'ts-md5';
+import type { NetworkDnsSettings } from './network-dns';
 
 export interface ValidateConfigResponse {
     toml_config: string;
@@ -432,6 +433,18 @@ export class ApiClient {
             payload: { instance: { id: Utils.StrToUuid(inst_id) } },
         });
         return response.acl_stats?.rules ?? [];
+    }
+
+    public async get_network_dns(network_id: string): Promise<NetworkDnsSettings | null> {
+        return await this.client.get(`/networks/${network_id}/dns`);
+    }
+
+    public async update_network_dns(network_id: string, policy: NetworkDnsSettings): Promise<NetworkDnsSettings> {
+        return await this.client.put(`/networks/${network_id}/dns`, policy);
+    }
+
+    public async clear_network_dns(network_id: string): Promise<void> {
+        await this.client.delete(`/networks/${network_id}/dns`);
     }
 
     public async get_member_config(network_id: string, device_id: string): Promise<any> {

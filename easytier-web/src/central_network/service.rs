@@ -19,8 +19,8 @@ use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder a
 use uuid::Uuid;
 
 use super::model::{
-    AclPolicy, CentralNetworkIntent, CredentialGrant, NetworkCredentialIntent, NetworkMemberIntent,
-    NetworkMode, member_group_name,
+    AclPolicy, CentralNetworkIntent, CredentialGrant, NetworkCredentialIntent, NetworkDnsSettings,
+    NetworkMemberIntent, NetworkMode, member_group_name,
 };
 pub use super::temporary_peers::TemporaryPeerInfo;
 use crate::{
@@ -407,6 +407,7 @@ impl CentralNetworkService {
             secure_mode: settings.secure_mode,
             members: Vec::new(),
             credentials: Vec::new(),
+            dns: None,
             acl_policy: None,
         };
         let network_id = intent.id;
@@ -433,6 +434,27 @@ impl CentralNetworkService {
             peer_urls,
             member_count: intent.members.len(),
         })
+    }
+
+    pub async fn get_network_dns(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<Option<NetworkDnsSettings>, CentralNetworkServiceError> {
+        Ok(self.load(user_id, network_id).await?.dns)
+    }
+
+    pub async fn update_network_dns(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+        policy: Option<NetworkDnsSettings>,
+    ) -> Result<Option<NetworkDnsSettings>, CentralNetworkServiceError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let mut intent = self.load(user_id, network_id).await?;
+        intent.dns = policy.clone();
+        self.persist(intent).await?;
+        Ok(policy)
     }
 
     pub async fn update_network(
@@ -3142,5 +3164,208 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn network_dns_persists_and_reconciles_existing_and_future_members() {
+        use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
+        let (service, owner, other) = service().await;
+        let network = service
+            .create_network(owner, standalone_settings(), None)
+            .await
+            .unwrap();
+        let id = Uuid::parse_str(&network.network_id).unwrap();
+        assert_eq!(service.get_network_dns(owner, id).await.unwrap(), None);
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        register_device(&service, owner, first).await;
+        register_device(&service, owner, second).await;
+        service
+            .add_members(
+                owner,
+                id,
+                AddMembersReq {
+                    device_ids: vec![first.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+        let policy: NetworkDnsSettings = toml::from_str(
+            r#"
+            enabled = true
+            [dns]
+            domain = "mesh.test."
+            [[dns.zone]]
+            origin = "nas.example.test."
+            records = [{ name = "@", type = "A", value = "192.0.2.10" }]
+        "#,
+        )
+        .unwrap();
+        service
+            .update_network_dns(owner, id, Some(policy.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            service.get_network_dns(owner, id).await.unwrap(),
+            Some(policy.clone())
+        );
+        assert!(matches!(
+            service.get_network_dns(other, id).await,
+            Err(CentralNetworkServiceError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.update_network_dns(other, id, None).await,
+            Err(CentralNetworkServiceError::NotFound(_))
+        ));
+        service
+            .add_members(
+                owner,
+                id,
+                AddMembersReq {
+                    device_ids: vec![second.to_string()],
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+        // Members start with Magic DNS disabled, matching the core's default.
+        for device in [first, second] {
+            let saved = service
+                .db
+                .get_network_config((owner, device), &network.network_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_network_config()
+                .unwrap();
+            assert_eq!(saved.enable_magic_dns, Some(false));
+            service
+                .set_member_config(
+                    owner,
+                    id,
+                    device,
+                    NetworkConfig {
+                        enable_magic_dns: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for device in [first, second] {
+            let saved = service
+                .db
+                .get_network_config((owner, device), &network.network_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_network_config()
+                .unwrap();
+            assert_eq!(saved.enable_magic_dns, Some(true));
+            assert_eq!(saved.dns.as_ref(), Some(&policy.dns));
+        }
+        // A member can refuse Magic DNS after the network policy was saved.
+        // Reapplying the policy and restarting reconciliation keep its opt-out.
+        service
+            .set_member_config(
+                owner,
+                id,
+                first,
+                NetworkConfig {
+                    enable_magic_dns: Some(false),
+                    mtu: Some(1300),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        service
+            .update_network_dns(owner, id, Some(policy.clone()))
+            .await
+            .unwrap();
+        let restarted =
+            CentralNetworkService::new(service.db.clone(), service.client_manager.clone());
+        restarted.reconcile_all().await.unwrap();
+        for device in [first, second] {
+            let saved = service
+                .db
+                .get_network_config((owner, device), &network.network_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_network_config()
+                .unwrap();
+            assert_eq!(saved.enable_magic_dns, Some(device != first));
+            assert_eq!(saved.dns.as_ref(), Some(&policy.dns));
+            if device == first {
+                assert_eq!(saved.mtu, Some(1300));
+            }
+        }
+        // Clearing the override restores the core's default off; opting in
+        // again makes the node accept the saved network policy.
+        service.clear_member_config(owner, id, first).await.unwrap();
+        assert_eq!(
+            service
+                .db
+                .get_network_config((owner, first), &network.network_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_network_config()
+                .unwrap()
+                .enable_magic_dns,
+            Some(false)
+        );
+        service
+            .set_member_config(
+                owner,
+                id,
+                first,
+                NetworkConfig {
+                    enable_magic_dns: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .db
+                .get_network_config((owner, first), &network.network_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_network_config()
+                .unwrap()
+                .enable_magic_dns,
+            Some(true)
+        );
+        // Empty or invalid updates cannot discard the last valid policy.
+        let mut invalid = policy.clone();
+        invalid.dns.domain = Some(".".to_owned());
+        assert!(
+            service
+                .update_network_dns(owner, id, Some(invalid))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            service.get_network_dns(owner, id).await.unwrap(),
+            Some(policy.clone())
+        );
+        service.update_network_dns(owner, id, None).await.unwrap();
+        assert_eq!(service.get_network_dns(owner, id).await.unwrap(), None);
+        let saved = service
+            .db
+            .get_network_config((owner, first), &network.network_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .get_network_config()
+            .unwrap();
+        assert!(saved.dns.is_none());
     }
 }

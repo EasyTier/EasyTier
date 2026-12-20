@@ -153,7 +153,9 @@ that do not recognize the field ignore. After upgrading to a supporting core,
 Web reconciles saved DNS again. An applied revision on an older core covers
 only supported fields; on a supporting core it includes saved DNS, never DNS
 publication. Offline editing reads the saved configuration without inferring
-core capabilities. This adds no DNS form or runtime status to the Web UI.
+core capabilities. Central networks have a [network DNS form](web-network-dns.md)
+for managing the domain and records across current and future managed members.
+Saving the form does not acknowledge runtime DNS publication on every client.
 
 ## Runtime boundary
 

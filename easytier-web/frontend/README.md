@@ -3,6 +3,10 @@
 The management console uses Vue 3, PrimeVue 4 and Tailwind 3. Device
 configuration and runtime views reuse `easytier-frontend-lib`.
 
+Central networks include a [DNS configuration page](../../docs/web-network-dns.md)
+with zone/record editing and hosts-style bulk import. The matching backend stores
+the policy and distributes it to current and future managed members.
+
 ## Development
 
 From the repository root:

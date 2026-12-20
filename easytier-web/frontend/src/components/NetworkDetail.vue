@@ -6,6 +6,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { Config, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
 import AclPolicyTab from './AclPolicyTab.vue';
+import DnsPolicyTab from './DnsPolicyTab.vue';
 import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember, type NetworkCredential, type NodeAclRuleStat, type NodePeerInfo, type NodeRouteInfo, type TemporaryPeer } from '../modules/api';
 import { normalizeVirtualSubnet } from '../modules/virtual-subnet';
 
@@ -884,10 +885,14 @@ const switchTab = async (tab: string) => {
             <TabList>
                 <Tab value="members">{{ t('web.network_detail.tab_members') }}</Tab>
                 <Tab value="acl">{{ t('web.acl.tab') }}</Tab>
+                <Tab value="dns">DNS</Tab>
                 <Tab v-if="network.secure_mode" value="credentials">{{ t('web.network_detail.tab_credentials') }}</Tab>
                 <Tab value="settings">{{ t('web.network_detail.tab_settings') }}</Tab>
             </TabList>
             <TabPanels>
+            <TabPanel value="dns">
+                <DnsPolicyTab v-if="api" :api="api" :network-id="networkId" />
+            </TabPanel>
             <!-- members -->
             <TabPanel value="members" class="flex flex-col gap-3">
                 <div class="flex flex-wrap justify-between items-center gap-3">

@@ -43,7 +43,7 @@ function fixture() {
         online_member_count: 1, member_count: 2, network_secret: 'test-secret', peer_urls: i === 0 ? [] : ['tcp://192.0.2.1:11010'],
     }));
     const members = [{ member_id: id(101), device_id: id(1), hostname: 'Amsterdam gateway', hostname_override: null, virtual_ipv4: '10.126.126.1', online: true, running: true, version: '2.4.5', error_msg: null, runtime_virtual_ipv4: '10.126.126.1' }];
-    return { machines, networks, members, memberConfig: {}, aclPolicy: { default_action: 'allow', rules: [] }, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null };
+    return { machines, networks, members, memberConfig: {}, dnsPolicy: null, aclPolicy: { default_action: 'allow', rules: [] }, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null };
 }
 
 async function open(t, route = '/h', options = {}, configure = () => {}) {
@@ -51,7 +51,7 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
     configure(state);
     const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, ...options });
     t.after(() => context.close());
-    await context.addInitScript(() => localStorage.setItem('lang', 'en'));
+    await context.addInitScript(language => localStorage.setItem('lang', language), state.language ?? 'en');
     if (state.noRandomUUID) {
         await context.addInitScript(() => {
             // Remote HTTP exposes getRandomValues but not randomUUID.
@@ -98,6 +98,10 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             if (method === 'PATCH') Object.assign(network, payload.settings, payload.network_secret ? { network_secret: payload.network_secret } : {});
             if (method === 'DELETE') state.networks = state.networks.filter(n => n !== network);
             result = network ?? {};
+        } else if (/^\/networks\/[^/]+\/dns$/.test(path)) {
+            if (method === 'PUT') state.dnsPolicy = payload;
+            if (method === 'DELETE') state.dnsPolicy = null;
+            result = state.dnsPolicy;
         } else if (path.endsWith('/acl-policy')) {
             if (method === 'PUT') state.aclPolicy = payload;
             result = { policy: state.aclPolicy };
@@ -827,4 +831,79 @@ test('external Console keeps the device dashboard without central requests or na
     assert.equal(state.requests.some(request => request.path.startsWith('/networks')), false);
     assert.equal(await page.locator('a[href*="/networks"]').count(), 0);
     assert.equal(await page.locator('.p-message-warn').count(), 0);
+});
+
+
+test('network DNS imports exact host zones and saves a policy for all members', async t => {
+    const { page, state } = await open(t, '/h/networks/network-0');
+    await page.getByRole('tab', { name: 'DNS', exact: true }).click();
+    await page.getByRole('heading', { name: 'Network DNS', exact: true }).waitFor();
+    await page.locator('#network-dns-enabled').check();
+    await page.locator('#network-dns-domain').fill('mesh.example.test.');
+    await page.getByText('Import IP addresses and hostnames', { exact: true }).click();
+    await page.locator('#network-dns-hosts').fill('192.0.2.10 nas.example.test files.example.test\n2001:db8::10 ipv6.example.test');
+    await page.getByRole('button', { name: 'Add to records', exact: true }).click();
+    assert.equal(state.writes.length, 0, 'import is a draft until explicitly saved');
+    await page.getByRole('button', { name: 'Save and distribute', exact: true }).click();
+    await page.getByRole('button', { name: 'Save and distribute', exact: true }).waitFor({ state: 'visible' });
+    await page.waitForFunction(() => !document.querySelector('.p-button-loading'));
+    assert.equal(state.dnsPolicy.enabled, true);
+    assert.equal(state.dnsPolicy.dns.domain, 'mesh.example.test.');
+    assert.equal(state.dnsPolicy.dns.zone.length, 3);
+    assert.equal(state.dnsPolicy.dns.zone[0].origin, 'nas.example.test.');
+    assert.deepEqual(state.dnsPolicy.dns.zone[2].records, [{ name: '@', type: 'AAAA', value: '2001:db8::10' }]);
+    assert.equal(state.writes[0].path, '/networks/network-0/dns');
+    await page.reload();
+    await page.getByRole('tab', { name: 'DNS', exact: true }).click();
+    await page.locator('#dns-zone-0').waitFor();
+    assert.equal(await page.locator('#dns-zone-0').inputValue(), 'nas.example.test.');
+    if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/dns-desktop-en.png`, fullPage: true });
+    await page.getByRole('button', { name: 'Restore individual member settings', exact: true }).click();
+    await page.locator('#dns-zone-0').waitFor({ state: 'detached' });
+    assert.equal(state.dnsPolicy, null);
+});
+
+test('network DNS preserves drafts on failed saves and rejects malformed imports', async t => {
+    const { page, state } = await open(t, '/h/networks/network-0');
+    await page.getByRole('tab', { name: 'DNS', exact: true }).click();
+    await page.getByText('Import IP addresses and hostnames', { exact: true }).click();
+    await page.locator('#network-dns-hosts').fill('192.0.2.10 nas.example.test\n999.0.0.1 bad.example.test');
+    await page.getByRole('button', { name: 'Add to records', exact: true }).click();
+    await page.getByText('Invalid IP address on line 2. No records were imported.', { exact: true }).waitFor();
+    assert.equal(await page.locator('[id^=dns-zone-]').count(), 0);
+    await page.locator('#network-dns-domain').fill('kept.example.test.');
+    state.failures.add('/networks/network-0/dns');
+    await page.getByRole('button', { name: 'Save and distribute', exact: true }).click();
+    await page.getByText('Test unavailable', { exact: true }).waitFor();
+    assert.equal(await page.locator('#network-dns-domain').inputValue(), 'kept.example.test.');
+    await page.getByText('Unsaved changes', { exact: true }).waitFor();
+    assert.equal(state.dnsPolicy, null);
+});
+
+test('network DNS load errors cannot save empty replacements', async t => {
+    const { page, state } = await open(t, '/h/networks/network-0', {}, state => {
+        state.failures.add('/networks/network-0/dns');
+    });
+    await page.getByRole('tab', { name: 'DNS', exact: true }).click();
+    await page.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Save and distribute', exact: true }).count(), 0);
+    assert.equal(state.writes.length, 0);
+    state.failures.delete('/networks/network-0/dns');
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.locator('#network-dns-domain').waitFor();
+});
+
+
+test('network DNS renders Chinese controls on mobile without page overflow', async t => {
+    const { page } = await open(t, '/h/networks/network-0', { viewport: { width: 390, height: 844 } }, state => {
+        state.language = 'cn';
+        state.dnsPolicy = { enabled: true, dns: { domain: 'mesh.example.test.', zone: [{
+            origin: 'nas.example.test.', ttl: 60, records: [{ name: '@', type: 'A', value: '192.0.2.10' }],
+        }] } };
+    });
+    await page.getByRole('tab', { name: 'DNS', exact: true }).click();
+    await page.getByRole('heading', { name: '网络 DNS', exact: true }).waitFor();
+    await page.locator('#dns-zone-0').waitFor();
+    assert.ok(await page.locator('body').evaluate(body => body.scrollWidth <= innerWidth));
+    if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/dns-mobile-cn.png`, fullPage: true });
 });

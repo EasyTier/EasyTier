@@ -14,9 +14,22 @@ pub struct CentralNetworkIntent {
     pub mode: NetworkMode,
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    /// None preserves existing per-member DNS settings. A network policy
+    /// supplies records to current and future members without enabling Magic
+    /// DNS unless the member explicitly allows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<NetworkDnsSettings>,
     pub members: Vec<NetworkMemberIntent>,
     pub credentials: Vec<NetworkCredentialIntent>,
     pub acl_policy: Option<AclPolicy>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDnsSettings {
+    pub enabled: bool,
+    #[serde(default)]
+    pub dns: easytier::proto::core_config::DnsConfigRaw,
 }
 
 impl CentralNetworkIntent {
