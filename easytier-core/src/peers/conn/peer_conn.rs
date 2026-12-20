@@ -343,7 +343,7 @@ impl PeerConnCloseNotify {
         }
     }
 
-    pub(super) fn notify_close(&self) {
+    fn notify_close(&self) {
         self.sender.lock().unwrap().take();
     }
 
@@ -563,16 +563,6 @@ impl PeerConn {
             self.origin,
             PeerConnectionOrigin::TcpHolePunch | PeerConnectionOrigin::UdpHolePunch
         )
-    }
-
-    #[cfg(feature = "derp")]
-    pub(super) fn observe_direct(
-        &self,
-    ) -> Option<tokio::sync::watch::Receiver<Option<super::peer_conn_liveness::PongSeries>>> {
-        (!self.is_closed()
-            && !self.is_hole_punched()
-            && self.origin != PeerConnectionOrigin::OverlayRing)
-            .then(|| self.liveness.observe())
     }
 
     fn max_ping_interval(&self) -> Duration {

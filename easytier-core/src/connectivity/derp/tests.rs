@@ -86,33 +86,6 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) async fn connect_overlay(
-        &self,
-        other: &Self,
-    ) -> (
-        crate::config::PeerId,
-        crate::peers::conn::peer_conn::PeerConnId,
-    ) {
-        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let (sent, received) = tokio::join!(
-            Box::pin(self.network.ingress.admit(left, HandshakeRole::Initiator)),
-            Box::pin(other.network.ingress.admit(right, HandshakeRole::Responder))
-        );
-        let connection = sent.unwrap();
-        received.unwrap();
-        connection
-    }
-
-    pub(super) async fn connect_direct(&self, other: &Self) {
-        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let (sent, received) = tokio::join!(
-            self.owner.add_client_tunnel(client),
-            other.owner.add_tunnel_as_server(server)
-        );
-        sent.unwrap();
-        received.unwrap();
-    }
-
     async fn deliver_to(&self, target: &mut Device, hops: u8) {
         let mut data = [0u8; 1280];
         data[0] = 0x45;

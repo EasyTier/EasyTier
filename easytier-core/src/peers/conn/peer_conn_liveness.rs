@@ -5,9 +5,6 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-#[cfg(feature = "derp")]
-use crate::foundation::time::{Duration, Instant};
-
 use crate::tunnel::{SinkItem, StreamItem, filter::TunnelFilter};
 
 pub(super) const FEATURE: &str = "liveness-echo-v1";
@@ -19,71 +16,12 @@ pub(super) struct PeerConnLiveness {
 
 #[derive(Default)]
 struct PeerConnLivenessInner {
-    #[cfg(feature = "derp")]
-    pongs: std::sync::OnceLock<tokio::sync::watch::Sender<Option<PongSeries>>>,
     enabled: AtomicBool,
     next_token: AtomicU8,
     active_probe: AtomicU16,
     acknowledged_probe: AtomicU16,
     pending_echo: AtomicU16,
     echo_received: Notify,
-}
-
-#[cfg(feature = "derp")]
-#[derive(Clone, Copy)]
-pub(crate) struct PongSeries {
-    first: Instant,
-    pub(crate) last: Instant,
-    count: u32,
-}
-
-#[cfg(feature = "derp")]
-impl PongSeries {
-    pub(crate) fn stable(&self, freshness: Duration) -> bool {
-        self.count >= 3
-            && self.last.duration_since(self.first) >= Duration::from_secs(5)
-            && self.last.elapsed() <= freshness
-    }
-}
-
-#[cfg(feature = "derp")]
-impl PeerConnLiveness {
-    pub(super) fn observe(&self) -> tokio::sync::watch::Receiver<Option<PongSeries>> {
-        self.inner
-            .pongs
-            .get_or_init(|| tokio::sync::watch::Sender::new(None))
-            .subscribe()
-    }
-
-    pub(super) fn observed(&self) -> bool {
-        self.inner
-            .pongs
-            .get()
-            .is_some_and(|pongs| pongs.receiver_count() > 0)
-    }
-
-    pub(super) fn record_pong(&self, matched: bool) {
-        let Some(pongs) = self.inner.pongs.get() else {
-            return;
-        };
-        let now = Instant::now();
-        pongs.send_modify(|series| {
-            if !matched || pongs.receiver_count() == 0 {
-                *series = None;
-            } else if let Some(previous) = series
-                && now.duration_since(previous.last) <= Duration::from_secs(3)
-            {
-                previous.last = now;
-                previous.count = previous.count.saturating_add(1);
-            } else {
-                *series = Some(PongSeries {
-                    first: now,
-                    last: now,
-                    count: 1,
-                });
-            }
-        });
-    }
 }
 
 impl PeerConnLiveness {

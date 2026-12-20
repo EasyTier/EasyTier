@@ -383,33 +383,6 @@ impl Peer {
             .any(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
     }
 
-    #[cfg(feature = "derp")]
-    pub(crate) fn has_live_conn(&self, id: PeerConnId) -> bool {
-        self.conns.get(&id).is_some_and(|conn| !conn.is_closed())
-    }
-
-    #[cfg(feature = "derp")]
-    pub(crate) fn retire_conn(&self, id: PeerConnId) -> bool {
-        let Some(conn) = self.conns.get(&id) else {
-            return false;
-        };
-        conn.get_close_notifier().notify_close();
-        true
-    }
-
-    #[cfg(feature = "derp")]
-    pub(crate) fn observe_direct(
-        &self,
-    ) -> Option<(
-        PeerConnId,
-        tokio::sync::watch::Receiver<Option<super::peer_conn_liveness::PongSeries>>,
-    )> {
-        self.conns.iter().find_map(|conn| {
-            conn.observe_direct()
-                .map(|receiver| (conn.get_conn_id(), receiver))
-        })
-    }
-
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
         self.conns.iter().any(|entry| {
             let conn = entry.value();

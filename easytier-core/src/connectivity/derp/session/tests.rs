@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     connectivity::derp::tests::{Device, device},
-    foundation::time::{sleep, timeout},
+    foundation::time::timeout,
 };
 
 fn session(node: &Device, capacity: usize) -> (Session, mpsc::Receiver<Packet>) {
@@ -18,14 +18,13 @@ fn deliver(session: &mut Session, remote: Key, kind: u8, data: &[u8]) {
     session.receive(1, slot, remote, &mut packet);
 }
 
-fn live(connection: Connection) -> (Neighbor, mpsc::Receiver<ZCPacket>) {
+fn live(_connection: Connection) -> (Neighbor, mpsc::Receiver<ZCPacket>) {
     let (sender, receiver) = mpsc::channel(1);
     (
         Neighbor {
             backend: 1,
             generation: rand::random(),
-            phase: Phase::Live(sender, connection),
-            path: None,
+            phase: Phase::Live(sender),
         },
         receiver,
     )
@@ -155,146 +154,4 @@ async fn crossed_offers_reject_self_stale_data_and_stale_close() {
         }
     }
     node.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn busy_initiator_declines_and_cancelled_admission_cannot_commit_late() {
-    let node = device(1).await;
-    let (mut local, mut sent) = session(&node, 64);
-    let remote = [1; 32];
-    let busy = local.permits.clone().try_acquire_many_owned(4).unwrap();
-    deliver(&mut local, remote, HELLO, &[1; 16]);
-    let offered = local.neighbors[&remote].generation;
-    deliver(&mut local, remote, ACCEPT, &[offered, [2; 16]].concat());
-    assert!(local.neighbors.is_empty());
-    assert_eq!(sent.try_recv().unwrap().1[0], OFFER);
-    assert_eq!(sent.try_recv().unwrap().1[0], CLOSE);
-    drop(busy);
-    for cancel in [false, true] {
-        deliver(&mut local, remote, HELLO, &[3; 16]);
-        let offer = local.neighbors[&remote].generation;
-        deliver(&mut local, remote, ACCEPT, &[offer, [4; 16]].concat());
-        assert_eq!(local.admissions.len(), 1);
-        if cancel {
-            local.disconnect(1);
-        }
-        let (key, generation, result) = local.admissions.join_next().await.unwrap().unwrap();
-        assert!(result.is_err());
-        local.tick();
-        assert!(local.neighbors.contains_key(&key));
-        local.finish(key, generation, result);
-        assert!(local.neighbors.is_empty());
-        assert_eq!(local.permits.available_permits(), MAX_HANDSHAKES);
-    }
-    node.stop().await;
-}
-
-#[tokio::test]
-async fn late_success_retires_only_its_exact_connection_and_lost_close_is_repaired() {
-    let node = device(1).await;
-    let other = device(2).await;
-    let old = node.connect_overlay(&other).await;
-    let new = node.connect_overlay(&other).await;
-    let (mut local, mut sent) = session(&node, 64);
-    let (mut remote, mut replies) = session(&other, 64);
-    let (neighbor, _input) = live(new);
-    local.neighbors.insert(remote.local, neighbor);
-    local.finish(remote.local, [0; 16], Ok(old));
-    assert!(local.neighbors.contains_key(&remote.local));
-    assert!(!local.ingress.retire((old.0, uuid::Uuid::new_v4())));
-    deliver(&mut local, remote.local, HELLO, &[3; 16]);
-    let (_, mut check) = sent.try_recv().unwrap();
-    assert_eq!(check[0], CHECK);
-    remote.receive(1, None, local.local, &mut check);
-    let (_, mut close) = replies.try_recv().unwrap();
-    assert_eq!(close[0], CLOSE);
-    local.receive(1, None, remote.local, &mut close);
-    assert!(!local.neighbors.contains_key(&remote.local));
-    timeout(Duration::from_secs(2), async {
-        while node.overlay.neighbors().await.len() != 1 {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    node.stop().await;
-    other.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sustained_pressure_requires_stable_direct_path_and_sustained_recovery() {
-    let node = device(1).await;
-    let other = device(2).await;
-    let retained = device(3).await;
-    let (mut local, mut sent) = session(&node, 4);
-    let (redundant, _input) = live(node.connect_overlay(&other).await);
-    let (required, _retained_input) = live(node.connect_overlay(&retained).await);
-    let key = [2; 32];
-    local.neighbors.insert(key, redundant);
-    local.neighbors.insert([3; 32], required);
-    let sender = local.backends[&1].sender.clone();
-    while sender.try_send((key, vec![])).is_ok() {}
-    node.connect_direct(&other).await;
-    for second in 0..24 {
-        local.tick();
-        if let Some(checks) = local.inspections.join_next().await {
-            local.review(checks.unwrap());
-        }
-        if second < 8 {
-            assert!(local.neighbors.contains_key(&key));
-        }
-        if local.released.contains_key(&key) {
-            break;
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
-    assert!(local.released[&key].suppressed);
-    assert!(local.neighbors.contains_key(&[3; 32]));
-    assert!(!local.reserve(key));
-    sent.try_recv().unwrap();
-    local.tick();
-    assert!(!local.reserve(key));
-    assert!(local.backends[&1].pressured);
-    assert!(!local.released[&key].pending_close);
-    for second in 0..=18 {
-        while sent.try_recv().is_ok() {}
-        if second == 7 {
-            while sender.try_send((key, vec![])).is_ok() {}
-        }
-        local.tick();
-        if let Some(checks) = local.inspections.join_next().await {
-            local.review(checks.unwrap());
-        }
-        assert_eq!(local.reserve(key), second == 18);
-        sleep(Duration::from_secs(1)).await;
-    }
-    for index in 4..68 {
-        local.neighbors.insert(
-            [index; 32],
-            Neighbor {
-                backend: 1,
-                generation: [index; 16],
-                phase: Phase::Offered(Instant::now() + OFFER_TIMEOUT),
-                path: None,
-            },
-        );
-    }
-    local.neighbors.remove(&[4; 32]);
-    deliver(&mut local, key, HELLO, &[3; 16]);
-    assert!(local.neighbors.contains_key(&key));
-    assert!(local.reserve([254; 32]));
-    assert!(!local.neighbors.contains_key(&key));
-    local.released.get_mut(&key).unwrap().suppressed = true;
-    node.owner
-        .get_peer_map()
-        .close_peer(other.owner.my_peer_id())
-        .await
-        .unwrap();
-    local.tick();
-    let checks = local.inspections.join_next().await.unwrap().unwrap();
-    local.review(checks);
-    assert!(!local.released.contains_key(&key));
-    node.stop().await;
-    other.stop().await;
-    retained.stop().await;
 }

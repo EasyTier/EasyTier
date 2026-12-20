@@ -10,7 +10,6 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
-use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +23,7 @@ use crate::{
     config::PeerId,
     foundation::time::{Duration, Instant, interval},
     packet::{PacketType, ZCPacket, ZCPacketType},
-    peers::{conn::peer_conn::PeerConnId, overlay::DirectPath},
+    peers::conn::peer_conn::PeerConnId,
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, wrapper::TunnelWrapper},
 };
@@ -37,8 +36,6 @@ const OFFER_SIZE: usize = HELLO_SIZE + 16;
 const MAX_RESERVATIONS: usize = 64;
 const MAX_HANDSHAKES: usize = 4;
 const MAX_DATA: usize = MAX_PACKET - OVERHEAD - 16;
-const PRESSURE_DELAY: Duration = Duration::from_secs(3);
-const RECOVERY_DELAY: Duration = Duration::from_secs(10);
 const MSG1_TIMEOUT: Duration = Duration::from_secs(2);
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,9 +50,6 @@ struct Backend {
     challenges: VecDeque<(Challenge, Instant)>,
     probe: Instant,
     budget: usize,
-    full_since: Option<Instant>,
-    recovering: Option<Instant>,
-    pressured: bool,
 }
 
 impl Backend {
@@ -65,67 +59,21 @@ impl Backend {
             challenges: VecDeque::new(),
             probe: Instant::now(),
             budget: 32,
-            full_since: None,
-            recovering: None,
-            pressured: false,
         }
-    }
-
-    fn sample(&mut self, now: Instant) {
-        let free = self.sender.capacity();
-        if free == 0 {
-            let since = *self.full_since.get_or_insert(now);
-            self.pressured |= now.duration_since(since) >= PRESSURE_DELAY;
-        } else {
-            self.full_since = None;
-        }
-        if self.pressured && free * 2 > self.sender.max_capacity() {
-            let since = *self.recovering.get_or_insert(now);
-            if now.duration_since(since) >= RECOVERY_DELAY {
-                self.pressured = false;
-            }
-        } else {
-            self.recovering = None;
-        }
-    }
-
-    fn can_release(&self) -> bool {
-        self.pressured
-            && self.sender.capacity() == 0
-            && self
-                .full_since
-                .is_some_and(|since| since.elapsed() >= PRESSURE_DELAY)
     }
 }
 
 enum Phase {
     Offered(Instant),
     Accepted(Instant, OwnedSemaphorePermit),
-    Handshaking(mpsc::Sender<ZCPacket>, CancellationToken),
-    Live(mpsc::Sender<ZCPacket>, Connection),
+    Handshaking(mpsc::Sender<ZCPacket>),
+    Live(mpsc::Sender<ZCPacket>),
 }
 
 struct Neighbor {
     backend: BackendId,
     generation: Challenge,
     phase: Phase,
-    path: Option<DirectPath>,
-}
-
-struct Released {
-    backend: BackendId,
-    generation: Challenge,
-    path: DirectPath,
-    suppressed: bool,
-    pending_close: bool,
-    expires: Instant,
-}
-
-struct Inspection {
-    remote: Key,
-    generation: Challenge,
-    connection: Option<Connection>,
-    path: Option<DirectPath>,
 }
 
 pub(super) struct Session {
@@ -134,10 +82,8 @@ pub(super) struct Session {
     local: Key,
     backends: HashMap<BackendId, Backend>,
     neighbors: HashMap<Key, Neighbor>,
-    released: HashMap<Key, Released>,
     permits: Arc<Semaphore>,
     admissions: JoinSet<(Key, Challenge, anyhow::Result<Connection>)>,
-    inspections: JoinSet<Vec<Inspection>>,
 }
 
 impl Session {
@@ -148,10 +94,8 @@ impl Session {
             local: *network.identity.public_key().as_bytes(),
             backends: HashMap::new(),
             neighbors: HashMap::new(),
-            released: HashMap::new(),
             permits: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             admissions: JoinSet::new(),
-            inspections: JoinSet::new(),
         }
     }
 
@@ -171,9 +115,6 @@ impl Session {
                 Some(result) = self.admissions.join_next() => {
                     let (remote, generation, result) = result.expect("DERP admission task panicked");
                     self.finish(remote, generation, result);
-                }
-                Some(result) = self.inspections.join_next() => {
-                    self.review(result.expect("DERP path inspection panicked"));
                 }
                 _ = ticks.tick() => self.tick(),
             }
@@ -208,136 +149,25 @@ impl Session {
         let mut probes = Vec::new();
         for (&id, backend) in &mut self.backends {
             backend.budget = 32;
-            backend.sample(now);
             if now >= backend.probe {
                 probes.push(id);
             }
         }
         let mut expired = Vec::new();
-        let mut checks = Vec::new();
         for (&remote, neighbor) in &mut self.neighbors {
             match &neighbor.phase {
                 Phase::Offered(deadline) | Phase::Accepted(deadline, _) if *deadline <= now => {
                     expired.push(remote)
                 }
-                Phase::Live(input, _) if input.is_closed() => expired.push(remote),
-                Phase::Live(_, connection) => {
-                    if !self.backends[&neighbor.backend].pressured {
-                        neighbor.path = None;
-                    } else if self.inspections.is_empty() {
-                        checks.push(Inspection {
-                            remote,
-                            generation: neighbor.generation,
-                            connection: Some(*connection),
-                            path: neighbor.path.clone(),
-                        });
-                    }
-                }
+                Phase::Live(input) if input.is_closed() => expired.push(remote),
                 _ => {}
             }
         }
         for remote in expired {
             self.close(remote, true);
         }
-        for (&remote, released) in &mut self.released {
-            if released.pending_close
-                && let Some(backend) = self.backends.get(&released.backend)
-                && let Ok(permit) = backend.sender.try_reserve()
-            {
-                permit.send((
-                    remote,
-                    self.keys
-                        .seal(CLOSE, &self.local, &remote, &released.generation),
-                ));
-                released.pending_close = false;
-            }
-            if self.inspections.is_empty() {
-                checks.push(Inspection {
-                    remote,
-                    generation: released.generation,
-                    connection: None,
-                    path: Some(released.path.clone()),
-                });
-            }
-        }
-        if !checks.is_empty() {
-            let ingress = self.ingress.clone();
-            self.inspections.spawn(async move {
-                for check in &mut checks {
-                    if let Some(path) = &check.path {
-                        if !ingress.direct_route(path, check.connection).await {
-                            check.path = None;
-                        }
-                    } else if let Some(connection) = check.connection {
-                        check.path = ingress.direct_path(connection).await;
-                    }
-                }
-                checks
-            });
-        }
         for id in probes {
             self.probe(id);
-        }
-    }
-
-    fn review(&mut self, checks: Vec<Inspection>) {
-        let now = Instant::now();
-        let mut released = Vec::new();
-        for check in checks {
-            let remote = check.remote;
-            if check.connection.is_none() {
-                let Some(previous) = self.released.get_mut(&remote) else {
-                    continue;
-                };
-                if previous.generation != check.generation {
-                    continue;
-                }
-                if check.path.is_none()
-                    || !previous.path.stable(&self.ingress, Duration::from_secs(3))
-                    || (!previous.suppressed && now >= previous.expires)
-                {
-                    self.released.remove(&remote);
-                    for backend in self.backends.values_mut() {
-                        backend.probe = now;
-                    }
-                } else if previous.suppressed
-                    && !self
-                        .backends
-                        .get(&previous.backend)
-                        .is_some_and(|backend| backend.pressured)
-                {
-                    previous.suppressed = false;
-                    previous.expires = now + Duration::from_secs(30);
-                }
-                continue;
-            }
-            let Some(neighbor) = self.neighbors.get_mut(&remote) else {
-                continue;
-            };
-            if neighbor.generation != check.generation {
-                continue;
-            }
-            let id = neighbor.backend;
-            neighbor.path = check.path;
-            if let Some(path) = &mut neighbor.path
-                && !released.contains(&id)
-                && self.backends[&id].can_release()
-                && path.confirmed(&self.ingress)
-            {
-                self.released.insert(
-                    remote,
-                    Released {
-                        backend: id,
-                        generation: neighbor.generation,
-                        path: path.clone(),
-                        suppressed: true,
-                        pending_close: true,
-                        expires: now,
-                    },
-                );
-                self.close(remote, false);
-                released.push(id);
-            }
         }
     }
 
@@ -362,14 +192,7 @@ impl Session {
         }
     }
 
-    fn reserve(&mut self, remote: Key) -> bool {
-        if self
-            .released
-            .get(&remote)
-            .is_some_and(|record| record.suppressed)
-        {
-            return false;
-        }
+    fn reserve(&mut self, _remote: Key) -> bool {
         if self
             .neighbors
             .values()
@@ -377,17 +200,6 @@ impl Session {
             .count()
             < MAX_RESERVATIONS
         {
-            return true;
-        }
-        if self.released.contains_key(&remote) {
-            return false;
-        }
-        let replace = self.neighbors.iter().find_map(|(key, neighbor)| {
-            (matches!(neighbor.phase, Phase::Offered(_)) && self.released.contains_key(key))
-                .then_some(*key)
-        });
-        if let Some(key) = replace {
-            self.neighbors.remove(&key);
             return true;
         }
         false
@@ -437,7 +249,6 @@ impl Session {
                             backend: id,
                             generation,
                             phase: Phase::Offered(now + OFFER_TIMEOUT),
-                            path: None,
                         },
                     );
                 }
@@ -467,7 +278,6 @@ impl Session {
                         backend: id,
                         generation,
                         phase: Phase::Accepted(now + MSG1_TIMEOUT, permit),
-                        path: None,
                     },
                 );
                 if !self.send(id, ACCEPT, remote, &[rest, &generation].concat()) {
@@ -535,7 +345,7 @@ impl Session {
                         };
                         self.start(id, remote, *first, permit, Some(packet));
                     }
-                    Phase::Handshaking(input, _) | Phase::Live(input, _) => {
+                    Phase::Handshaking(input) | Phase::Live(input) => {
                         let _ = input.try_send(packet);
                     }
                     _ => {}
@@ -560,14 +370,12 @@ impl Session {
         } else {
             HandshakeRole::Initiator
         };
-        let cancelled = CancellationToken::new();
         self.neighbors.insert(
             remote,
             Neighbor {
                 backend: id,
                 generation,
-                phase: Phase::Handshaking(input, cancelled.clone()),
-                path: None,
+                phase: Phase::Handshaking(input),
             },
         );
         let tunnel = tunnel(
@@ -581,36 +389,25 @@ impl Session {
         let ingress = self.ingress.clone();
         self.admissions.spawn(async move {
             let _permit = permit;
-            (
-                remote,
-                generation,
-                ingress.admit_until(tunnel, role, cancelled).await,
-            )
+            (remote, generation, ingress.admit(tunnel, role).await)
         });
     }
 
     fn finish(&mut self, remote: Key, generation: Challenge, result: anyhow::Result<Connection>) {
         if let Some(neighbor) = self.neighbors.get_mut(&remote)
             && neighbor.generation == generation
-            && let Phase::Handshaking(input, cancelled) = &neighbor.phase
+            && let Phase::Handshaking(input) = &neighbor.phase
         {
-            if let Ok(connection) = result
-                && !cancelled.is_cancelled()
-                && !input.is_closed()
-            {
-                neighbor.phase = Phase::Live(input.clone(), connection);
-                self.released.remove(&remote);
+            if result.is_ok() {
+                neighbor.phase = Phase::Live(input.clone());
                 return;
             }
             let id = neighbor.backend;
             self.neighbors.remove(&remote);
             self.send(id, CLOSE, remote, &generation);
         }
-        match result {
-            Ok(connection) => {
-                self.ingress.retire(connection);
-            }
-            Err(error) => tracing::debug!(%error, "DERP peer admission failed"),
+        if let Err(error) = result {
+            tracing::debug!(%error, "DERP peer admission failed");
         }
     }
 
@@ -621,15 +418,8 @@ impl Session {
         if notify && !matches!(neighbor.phase, Phase::Offered(_)) {
             self.send(neighbor.backend, CLOSE, remote, &neighbor.generation);
         }
-        match &neighbor.phase {
-            Phase::Handshaking(_, cancelled) => {
-                cancelled.cancel();
-                return;
-            }
-            Phase::Live(_, connection) => {
-                self.ingress.retire(*connection);
-            }
-            _ => {}
+        if matches!(neighbor.phase, Phase::Handshaking(_)) {
+            return;
         }
         self.neighbors.remove(&remote);
     }

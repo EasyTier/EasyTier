@@ -73,57 +73,11 @@ struct Node {
 #[derive(Clone)]
 pub struct OverlayIngress(Weak<Node>);
 
-#[cfg(feature = "derp")]
-#[derive(Clone)]
-pub(crate) struct DirectPath {
-    owner: PeerId,
-    connection: PeerConnId,
-    confirm_after: Option<crate::foundation::time::Instant>,
-    pongs: tokio::sync::watch::Receiver<Option<super::conn::peer_conn_liveness::PongSeries>>,
-}
-
-#[cfg(feature = "derp")]
-impl DirectPath {
-    pub(crate) fn confirmed(&mut self, ingress: &OverlayIngress) -> bool {
-        if !self.stable(ingress, Duration::from_secs(1)) {
-            self.confirm_after = None;
-            return false;
-        }
-        let since = *self
-            .confirm_after
-            .get_or_insert_with(crate::foundation::time::Instant::now);
-        self.pongs
-            .borrow()
-            .is_some_and(|series| series.last > since)
-    }
-
-    pub(crate) fn stable(&self, ingress: &OverlayIngress, freshness: Duration) -> bool {
-        self.pongs
-            .borrow()
-            .is_some_and(|series| series.stable(freshness))
-            && ingress
-                .0
-                .upgrade()
-                .and_then(|node| node.owner.get_peer_map().get_peer_by_id(self.owner))
-                .is_some_and(|peer| peer.has_live_conn(self.connection))
-    }
-}
-
 impl OverlayIngress {
     pub async fn admit(
         &self,
         tunnel: Box<dyn Tunnel>,
         role: HandshakeRole,
-    ) -> Result<(PeerId, PeerConnId)> {
-        self.admit_until(tunnel, role, CancellationToken::new())
-            .await
-    }
-
-    pub(crate) async fn admit_until(
-        &self,
-        tunnel: Box<dyn Tunnel>,
-        role: HandshakeRole,
-        cancelled: CancellationToken,
     ) -> Result<(PeerId, PeerConnId)> {
         let node = self
             .0
@@ -136,67 +90,8 @@ impl OverlayIngress {
         tokio::select! {
             biased;
             _ = node.stopping.cancelled() => anyhow::bail!("overlay stopping"),
-            result = node.connect(tunnel, role, origin, cancelled) => result,
+            result = node.connect(tunnel, role, origin) => result,
         }
-    }
-
-    #[cfg(feature = "derp")]
-    pub(crate) fn retire(&self, (peer, conn): (PeerId, PeerConnId)) -> bool {
-        self.0
-            .upgrade()
-            .and_then(|node| node.peers.get_peer_by_id(peer))
-            .is_some_and(|peer| peer.retire_conn(conn))
-    }
-
-    #[cfg(feature = "derp")]
-    pub(crate) async fn direct_path(
-        &self,
-        (peer, conn): (PeerId, PeerConnId),
-    ) -> Option<DirectPath> {
-        let node = self.0.upgrade()?;
-        let owner = node.overlay_owner(peer).await?;
-        if node.owner.get_route().get_next_hop(owner).await != Some(owner)
-            || !node.peers.get_peer_by_id(peer)?.has_live_conn(conn)
-        {
-            return None;
-        }
-        let (connection, pongs) = node
-            .owner
-            .get_peer_map()
-            .get_peer_by_id(owner)?
-            .observe_direct()?;
-        Some(DirectPath {
-            owner,
-            connection,
-            confirm_after: None,
-            pongs,
-        })
-    }
-
-    #[cfg(feature = "derp")]
-    pub(crate) async fn direct_route(
-        &self,
-        path: &DirectPath,
-        overlay: Option<(PeerId, PeerConnId)>,
-    ) -> bool {
-        let Some(node) = self.0.upgrade() else {
-            return false;
-        };
-        if let Some((peer, conn)) = overlay
-            && (node.overlay_owner(peer).await != Some(path.owner)
-                || !node
-                    .peers
-                    .get_peer_by_id(peer)
-                    .is_some_and(|peer| peer.has_live_conn(conn)))
-        {
-            return false;
-        }
-        node.owner.get_route().get_next_hop(path.owner).await == Some(path.owner)
-            && node
-                .owner
-                .get_peer_map()
-                .get_peer_by_id(path.owner)
-                .is_some_and(|peer| peer.has_live_conn(path.connection))
     }
 }
 
@@ -206,7 +101,6 @@ impl Node {
         tunnel: Box<dyn Tunnel>,
         role: HandshakeRole,
         origin: PeerConnectionOrigin,
-        cancelled: CancellationToken,
     ) -> Result<(PeerId, PeerConnId)> {
         let mut conn = PeerConn::new_with_peer_id_hint_and_origin(
             self.id,
@@ -217,7 +111,7 @@ impl Node {
             origin,
         );
         let identity = self.context.network_identity();
-        let handshake = timeout(ADMISSION_TIMEOUT, async {
+        timeout(ADMISSION_TIMEOUT, async {
             match role {
                 HandshakeRole::Initiator => conn.do_handshake_as_client().await,
                 HandshakeRole::Responder => {
@@ -230,11 +124,8 @@ impl Node {
                     .await
                 }
             }
-        });
-        tokio::select! {
-            _ = cancelled.cancelled() => anyhow::bail!("overlay admission cancelled"),
-            result = handshake => result??,
-        }
+        })
+        .await??;
         let id = conn.get_peer_id();
         let conn_id = conn.get_conn_id();
         ensure!(
@@ -248,22 +139,9 @@ impl Node {
             "overlay requires a shared network secret"
         );
         let _admission = self.admission.lock().await;
-        ensure!(
-            !self.stopping.is_cancelled() && !cancelled.is_cancelled(),
-            "overlay admission stopped"
-        );
+        ensure!(!self.stopping.is_cancelled(), "overlay admission stopped");
         add_new_peer_conn(&self.peers, &identity, true, conn).await?;
         Ok((id, conn_id))
-    }
-
-    #[cfg(feature = "derp")]
-    async fn overlay_owner(&self, peer_id: PeerId) -> Option<PeerId> {
-        self.peers
-            .get_route_peer_info(peer_id)
-            .await
-            .and_then(|info| info.feature_flag)
-            .and_then(|flags| flags.overlay_owner_peer_id)
-            .filter(|owner| *owner != self.owner.my_peer_id())
     }
 
     async fn connect_ring(&self) -> Result<()> {
@@ -271,12 +149,7 @@ impl Node {
         let origin = PeerConnectionOrigin::OverlayRing;
         let (accepted, connected) = tokio::join!(
             self.owner.add_tunnel_as_server_with_origin(local, origin),
-            self.connect(
-                remote,
-                HandshakeRole::Initiator,
-                origin,
-                CancellationToken::new()
-            ),
+            self.connect(remote, HandshakeRole::Initiator, origin),
         );
         ensure!(
             accepted?.0 == self.id && connected?.0 == self.owner.my_peer_id(),
