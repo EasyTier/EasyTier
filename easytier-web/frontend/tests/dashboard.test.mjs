@@ -113,7 +113,16 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             if (method === 'DELETE') state.members = state.members.filter(m => m !== member);
             result = member ?? {};
         } else if (/^\/networks\/[^/]+\/credentials$/.test(path)) {
-            result = { credentials: state.credentials };
+            if (method === 'POST') {
+                result = {
+                    credential_id: payload.credential_id ?? `cred-${state.credentials.length}`,
+                    credential_secret: 'generated-secret',
+                    expiry_unix: payload.never_expires ? null : Math.floor(Date.now() / 1000) + payload.ttl_seconds,
+                    reusable: payload.reusable ?? true,
+                    online_peers: [],
+                };
+                state.credentials.push(result);
+            } else result = { credentials: state.credentials };
         } else if (path.endsWith('/proxy-rpc')) {
             if (payload.method_name === 'list_route') result = { routes: state.nodeRoutes };
             else if (payload.method_name === 'list_peer') result = { peer_infos: state.nodePeers };
@@ -626,6 +635,42 @@ test('credentials tab and temporary devices render', async t => {
     await page.getByText('Temporary Devices').waitFor();
     await page.getByRole('cell', { name: /Visitor laptop/ }).waitFor();
     await page.getByRole('cell', { name: /Visitor phone/ }).waitFor();
+});
+
+test('never-expiring credentials can be generated, assigned to temporary members, and rendered', async t => {
+    const { page, state } = await open(t, '/h/networks/network-0', {}, state => {
+        state.networks[0].secure_mode = true;
+        state.temporaryPeers = [{
+            peer_id: 77, credential_id: 'cred-forever-1234', credential_expiry_unix: null,
+            hostname: 'Permanent visitor', ipv4: '10.126.126.77', version: '2.7.1',
+        }];
+    });
+    await page.getByRole('cell', { name: 'Never expires', exact: true }).waitFor();
+
+    await page.getByRole('button', { name: 'Add Devices' }).click();
+    const addDialog = page.getByRole('dialog', { name: 'Add Devices' });
+    await addDialog.getByRole('row').filter({ hasText: 'Build server' }).getByRole('checkbox').check();
+    await addDialog.locator('#add-temporary').click();
+    await addDialog.getByRole('button', { name: 'Never expires', exact: true }).click();
+    await addDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await addDialog.waitFor({ state: 'detached' });
+    const memberWrite = state.writes.find(write => write.method === 'POST' && write.path === '/networks/network-0/members');
+    assert.equal(memberWrite.payload.temporary, true);
+    assert.equal(memberWrite.payload.never_expires, true);
+    assert.equal(memberWrite.payload.ttl_seconds, undefined);
+
+    await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
+    await page.getByRole('button', { name: 'Generate Credential', exact: true }).click();
+    const credDialog = page.getByRole('dialog', { name: 'Generate Credential' });
+    await credDialog.locator('#cred-ttl').click();
+    await page.getByRole('option', { name: 'Never expires', exact: true }).click();
+    await credDialog.getByRole('button', { name: 'Generate Credential', exact: true }).click();
+    await credDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await credDialog.waitFor({ state: 'detached' });
+    const credWrite = state.writes.find(write => write.method === 'POST' && write.path === '/networks/network-0/credentials');
+    assert.deepEqual(credWrite.payload, { never_expires: true, reusable: true });
+    await page.getByRole('cell', { name: 'Never expires', exact: true }).waitFor();
+    await page.getByRole('cell', { name: 'Active', exact: true }).waitFor();
 });
 
 test('PublicServer credential exports use the configured public server', async t => {
