@@ -14,6 +14,8 @@ pub type RpcController = crate::proto::rpc_types::controller::BaseController;
 pub mod bidirect;
 pub mod client;
 pub(crate) mod dispatch;
+mod endpoint;
+use endpoint::Endpoint;
 #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
 pub(crate) mod operation;
 pub mod packet;
@@ -24,8 +26,7 @@ pub mod standalone;
 pub type Transport = MpscTunnel<Box<dyn Tunnel>>;
 pub type RpcTransactId = i64;
 
-// Each peer RPC manager preallocates three duplex rings. Pay for a full
-// packet only while it is queued, keeping the same backpressure threshold.
+// The outer bidirectional tunnel carries whole RPC batches.
 const RPC_RING_CAPACITY: usize = 32;
 struct RpcRing(Arc<RingSocket<Box<ZCPacket>>>);
 

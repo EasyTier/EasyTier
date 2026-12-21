@@ -29,13 +29,10 @@ use crate::{
         BuildRpcPacketArgs, PacketMerger, accepted_compression_algo, build_rpc_packet,
         compress_packet, decompress_packet,
     },
-    tunnel::{
-        Tunnel, TunnelError, ZCPacketStream,
-        mpsc::{MpscTunnel, MpscTunnelSender},
-    },
+    tunnel::{TunnelError, ZCPacketStream, mpsc::MpscTunnelSender},
 };
 
-use super::{RpcTransactId, Transport, create_rpc_tunnel_pair};
+use super::{Endpoint, RpcTransactId};
 
 static CUR_TID: LazyLock<AtomicI64> = LazyLock::new(|| AtomicI64::new(rand::random()));
 
@@ -89,8 +86,8 @@ type InflightRequestTable = Arc<DashMap<InflightRequestKey, InflightRequest>>;
 pub type PeerInfoTable = Arc<DashMap<PeerId, PeerInfo>>;
 
 pub struct Client {
-    mpsc: Mutex<MpscTunnel<Box<dyn Tunnel>>>,
-    transport: Mutex<Transport>,
+    mpsc: Mutex<Endpoint>,
+    transport: Mutex<Endpoint>,
     inflight_requests: InflightRequestTable,
     peer_info: PeerInfoTable,
     tasks: Mutex<JoinSet<()>>,
@@ -105,10 +102,10 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Self {
-        let (ring_a, ring_b) = create_rpc_tunnel_pair();
+        let (mpsc, transport) = Endpoint::pair();
         Self {
-            mpsc: Mutex::new(MpscTunnel::new(ring_a, None)),
-            transport: Mutex::new(MpscTunnel::new(ring_b, None)),
+            mpsc: Mutex::new(mpsc),
+            transport: Mutex::new(transport),
             inflight_requests: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
             peer_info: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
             tasks: Mutex::new(JoinSet::new()),
