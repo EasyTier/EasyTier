@@ -151,7 +151,6 @@ where
             schemes = schemes.support(scheme, kind);
         }
     }
-    schemes = schemes.disable_ipv6_shadow("quic");
     if server_protocol.is_some_and(|protocol| protocol.supports_scheme("faketcp"))
         && external_factory.is_some_and(|factory| factory.supports_scheme("faketcp"))
     {
@@ -375,9 +374,8 @@ mod tests {
         ListenerSchemeRegistry::new()
             .support("tcp", ListenerKind::TcpStream)
             .support("udp", ListenerKind::UdpSession)
-            .support("quic", ListenerKind::External)
+            .support("quic", ListenerKind::UdpSession)
             .support("faketcp", ListenerKind::External)
-            .disable_ipv6_shadow("quic")
             .disable_ipv6_shadow("faketcp")
     }
 
@@ -438,16 +436,153 @@ mod tests {
     }
 
     #[test]
-    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
-        for url in ["quic://0.0.0.0:11012", "faketcp://0.0.0.0:11013"] {
+    fn listener_plan_adds_ipv6_shadow_for_quic() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], true),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 3);
+        assert_eq!(plan.listeners[1].url, original);
+        assert_eq!(plan.listeners[1].kind, ListenerKind::UdpSession);
+        assert!(plan.listeners[1].must_succeed);
+        assert_eq!(plan.listeners[1].source, ListenerPlanSource::Configured);
+        assert_eq!(plan.listeners[2].url, "quic://[::]:11012".parse().unwrap());
+        assert_eq!(plan.listeners[2].kind, ListenerKind::UdpSession);
+        assert!(!plan.listeners[2].must_succeed);
+        assert_eq!(
+            plan.listeners[2].source,
+            ListenerPlanSource::Ipv6Shadow { original }
+        );
+    }
+
+    #[test]
+    fn listener_plan_skips_quic_ipv6_shadow_when_ipv6_disabled() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], false),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 2);
+        assert_eq!(plan.listeners[1].url, original);
+    }
+
+    #[test]
+    fn listener_plan_skips_quic_ipv6_shadow_for_specific_addresses() {
+        for url in [
+            "quic://127.0.0.1:11012",
+            "quic://192.168.1.10:11012",
+            "quic://[::]:11012",
+            "quic://[::1]:11012",
+            "quic://localhost:11012",
+        ] {
+            let original: Url = url.parse().unwrap();
             let plan = plan_listeners(
-                ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![url.parse().unwrap()], true),
+                ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], true),
                 &registry(),
             );
 
             assert_eq!(plan.failures, Vec::new());
             assert_eq!(plan.listeners.len(), 2);
+            assert_eq!(plan.listeners[1].url, original);
         }
+    }
+
+    struct QuicServerProtocol;
+
+    #[async_trait::async_trait]
+    impl ServerProtocolUpgrader<()> for QuicServerProtocol {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            matches!(scheme, "quic" | "faketcp")
+        }
+
+        async fn upgrade_tcp(
+            &self,
+            _socket: (),
+            _local_url: Url,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+
+        async fn upgrade_udp(
+            &self,
+            _session: crate::socket::udp::UdpSession,
+            _local_url: Url,
+            _admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+
+        async fn upgrade_byte_stream(
+            &self,
+            _socket: (),
+            _local_url: Url,
+            _remote_url: Option<Url>,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn prepare_listener_plan_adds_ipv6_shadow_for_quic() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let config =
+            ListenerRuntimeConfig::new(vec![original.clone()], true, SocketContext::default());
+
+        let plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            uuid::Uuid::new_v4(),
+            Some(&QuicServerProtocol),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.transports.len(), 3);
+        assert_eq!(plan.transports[1].url(), &original);
+        assert!(plan.transports[1].must_succeed());
+        assert!(matches!(
+            &plan.transports[1],
+            TransportListenerConfig::Udp {
+                accept_kind: UdpSessionAcceptKind::Classified(
+                    crate::socket::udp::UdpSessionProtocol::Quic
+                ),
+                ..
+            }
+        ));
+        assert_eq!(
+            plan.transports[2].url(),
+            &"quic://[::]:11012".parse().unwrap()
+        );
+        assert!(!plan.transports[2].must_succeed());
+        assert!(matches!(
+            &plan.transports[2],
+            TransportListenerConfig::Udp {
+                accept_kind: UdpSessionAcceptKind::Classified(
+                    crate::socket::udp::UdpSessionProtocol::Quic
+                ),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(
+                uuid::Uuid::new_v4(),
+                vec!["faketcp://0.0.0.0:11013".parse().unwrap()],
+                true,
+            ),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 2);
     }
 
     #[test]
