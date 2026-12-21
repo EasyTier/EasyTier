@@ -113,6 +113,35 @@ fn core_plans_transport_and_external_listener_capabilities() {
 }
 
 #[test]
+fn unspecified_faketcp_listener_gets_ipv6_shadow() {
+    let config = ListenerRuntimeConfig::new(
+        vec!["faketcp://0.0.0.0:11013".parse().unwrap()],
+        true,
+        SocketContext::default(),
+    );
+
+    let plan = prepare_listener_plan::<(), ()>(
+        Some(&config),
+        uuid::Uuid::new_v4(),
+        Some(&TestServerProtocol),
+        Some(&TestExternalListenerFactory),
+    )
+    .unwrap();
+
+    assert!(plan.failures.is_empty());
+    assert_eq!(plan.external.len(), 2);
+    assert_eq!(
+        plan.external[0].0.url,
+        "faketcp://0.0.0.0:11013".parse::<Url>().unwrap()
+    );
+    assert_eq!(
+        plan.external[1].0.url,
+        "faketcp://[::]:11013".parse::<Url>().unwrap()
+    );
+    assert!(!plan.external[1].0.must_succeed);
+}
+
+#[test]
 fn unsupported_protocol_listener_becomes_a_plan_failure() {
     let config = ListenerRuntimeConfig::new(
         vec!["wg://127.0.0.1:11011".parse().unwrap()],
