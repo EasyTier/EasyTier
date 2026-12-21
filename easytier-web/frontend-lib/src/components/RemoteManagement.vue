@@ -3,6 +3,7 @@ import { Button, ConfirmPopup, Divider, IftaLabel, Menu, Message, Select, Tag, u
 import { computed, onMounted, onUnmounted, Ref, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import * as Api from '../modules/api';
+import { isTauriRuntime, openTomlFile, saveTomlFile } from '../modules/desktopFile';
 import * as Utils from '../modules/utils';
 import * as NetworkTypes from '../types/network';
 import { type MenuItem } from 'primevue/menuitem';
@@ -264,6 +265,17 @@ const cancelEditNetwork = () => {
     isEditingNetwork.value = false;
 }
 
+const formatError = (error: unknown): string => {
+    const e = error as any;
+    const detail = e?.response?.data ?? e?.message ?? error;
+    if (typeof detail === 'string') return detail;
+    try {
+        return JSON.stringify(detail) ?? String(detail);
+    } catch {
+        return String(detail);
+    }
+}
+
 const editNetwork = async () => {
     if (!instanceId.value) {
         toast.add({ severity: 'error', summary: 'Error', detail: 'No network instance selected', life: 2000 });
@@ -277,7 +289,7 @@ const editNetwork = async () => {
         isEditingNetwork.value = true; // Switch to editing mode instead
     } catch (e: any) {
         console.error(e);
-        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to edit network, error: ' + JSON.stringify(e.response.data), life: 2000 });
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to edit network, error: ' + formatError(e), life: 2000 });
         return;
     }
 }
@@ -334,16 +346,48 @@ const exportConfig = async () => {
         if (error) {
             throw { response: { data: error } };
         }
-        exportTomlFile(tomlConfig ?? '', instanceId.value + '.toml');
+        if (isTauriRuntime()) {
+            const savedPath = await saveTomlFile(instanceId.value + '.toml', tomlConfig ?? '');
+            if (!savedPath) return;
+            toast.add({ severity: 'success', summary: t("web.common.success"), detail: t("web.device_management.config_exported"), life: 2000 });
+        } else {
+            exportTomlFile(tomlConfig ?? '', instanceId.value + '.toml');
+        }
     } catch (e: any) {
         console.error(e);
-        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to export network config, error: ' + JSON.stringify(e.response.data), life: 2000 });
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to export network config, error: ' + formatError(e), life: 2000 });
         return;
     }
 }
 
-const importConfig = () => {
-    configFile.value.click();
+const applyImportedConfig = async (tomlConfig: string) => {
+    const resp = await props.api.parse_config(tomlConfig);
+    if (resp.error) {
+        throw resp.error;
+    }
+
+    const config = resp.config;
+    if (!config) return;
+
+    config.instance_id = currentNetworkConfig.value?.instance_id ?? config?.instance_id;
+    currentNetworkConfig.value = config;
+    toast.add({ severity: 'success', summary: 'Import Success', detail: "Config file import success", life: 2000 });
+}
+
+const importConfig = async () => {
+    if (!isTauriRuntime()) {
+        configFile.value.click();
+        return;
+    }
+
+    try {
+        const tomlConfig = await openTomlFile();
+        if (!tomlConfig) return;
+        await applyImportedConfig(tomlConfig);
+    } catch (error) {
+        console.error(error);
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Config file import error: ' + formatError(error), life: 2000 });
+    }
 }
 
 const handleFileUpload = (event: Event) => {
@@ -355,19 +399,9 @@ const handleFileUpload = (event: Event) => {
         try {
             let tomlConfig = e.target?.result?.toString();
             if (!tomlConfig) return;
-            const resp = await props.api.parse_config(tomlConfig);
-            if (resp.error) {
-                throw resp.error;
-            }
-
-            const config = resp.config;
-            if (!config) return;
-
-            config.instance_id = currentNetworkConfig.value?.instance_id ?? config?.instance_id;
-            currentNetworkConfig.value = config;
-            toast.add({ severity: 'success', summary: 'Import Success', detail: "Config file import success", life: 2000 });
+            await applyImportedConfig(tomlConfig);
         } catch (error) {
-            toast.add({ severity: 'error', summary: 'Error', detail: 'Config file parse error: ' + error, life: 2000 });
+            toast.add({ severity: 'error', summary: 'Error', detail: 'Config file parse error: ' + formatError(error), life: 2000 });
         }
         configFile.value.value = null;
     }

@@ -1,11 +1,25 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { open, save } from '@tauri-apps/plugin-dialog'
+import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import RemoteManagement from '../src/components/RemoteManagement.vue'
 import {
   DEFAULT_NETWORK_CONFIG,
   type NetworkConfig,
 } from '../src/types/network'
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/plugin-fs', () => ({
+  readTextFile: vi.fn(),
+  writeTextFile: vi.fn(),
+}))
+
+const toastAdd = vi.fn()
 
 const BOOLEAN_CONFIG_FIELDS = [
   'dhcp',
@@ -101,9 +115,16 @@ vi.mock('primevue', async () => {
 
   const MenuStub = defineComponent({
     name: 'Menu',
-    setup(_, { expose }) {
+    props: {
+      model: Array,
+    },
+    setup(props, { expose }) {
       expose({ toggle: vi.fn() })
-      return () => h('div', { 'data-stub': 'menu' })
+      return () => h('div', { 'data-stub': 'menu' }, (props.model ?? []).map((item: any) => h('button', {
+        type: 'button',
+        'data-menu': typeof item.label === 'function' ? item.label() : item.label,
+        onClick: () => item.command?.(),
+      })))
     },
   })
 
@@ -117,7 +138,7 @@ vi.mock('primevue', async () => {
     Select: SelectStub,
     Tag: PassThrough,
     useConfirm: () => ({ require: vi.fn() }),
-    useToast: () => ({ add: vi.fn() }),
+    useToast: () => ({ add: toastAdd }),
   }
 })
 
@@ -161,50 +182,67 @@ async function settleRemoteManagement() {
   }
 }
 
+function makeRemoteApi(overrides: Record<string, unknown> = {}) {
+  const config = makeFlagConfig()
+  return {
+    delete_network: vi.fn(),
+    generate_config: vi.fn(async () => ({ toml_config: 'toml-config' })),
+    get_network_config: vi.fn(async () => cloneConfig(config)),
+    get_network_info: vi.fn(),
+    get_vpn_portal_info: vi.fn(),
+    get_network_metas: vi.fn(async (instanceIds: string[]) => ({
+      metas: Object.fromEntries(instanceIds.map((id) => [id, {
+        config_permission: 0xffffffff,
+        inst_id: INSTANCE_UUID,
+        instance_name: 'mesh-save',
+        network_name: 'mesh-save',
+        source: 2,
+      }])),
+    })),
+    list_network_instance_ids: vi.fn(async () => ({
+      disabled_inst_ids: [INSTANCE_UUID],
+      running_inst_ids: [],
+    })),
+    parse_config: vi.fn(async () => ({ config: cloneConfig(config) })),
+    run_network: vi.fn(),
+    save_config: vi.fn(async () => undefined),
+    update_network_instance_state: vi.fn(),
+    import_derp_map: vi.fn(),
+    validate_config: vi.fn(),
+    ...overrides,
+  }
+}
+
+function mountRemoteManagement(api: ReturnType<typeof makeRemoteApi>) {
+  return mount(RemoteManagement, {
+    props: {
+      api,
+      instanceId: INSTANCE_ID,
+    },
+    global: {
+      stubs: {
+        Config: true,
+        ConfigEditDialog: true,
+        Status: true,
+      },
+    },
+  })
+}
+
 describe('RemoteManagement config save', () => {
   it('saves the current network config without dropping boolean fields', async () => {
     const config = makeFlagConfig()
     const expectedFlags = snapshotBooleanConfigFields(config)
-    const api = {
-      delete_network: vi.fn(),
-      generate_config: vi.fn(),
+    const api = makeRemoteApi({
       get_network_config: vi.fn(async () => cloneConfig(config)),
-      get_network_info: vi.fn(),
-      get_vpn_portal_info: vi.fn(),
-      get_network_metas: vi.fn(async (instanceIds: string[]) => ({
-        metas: Object.fromEntries(instanceIds.map((id) => [id, {
-          config_permission: 0xffffffff,
-          inst_id: INSTANCE_UUID,
-          instance_name: 'mesh-save',
-          network_name: 'mesh-save',
-          source: 2,
-        }])),
-      })),
       list_network_instance_ids: vi.fn(async () => ({
         disabled_inst_ids: [INSTANCE_UUID],
         running_inst_ids: [],
       })),
-      parse_config: vi.fn(),
-      run_network: vi.fn(),
       save_config: vi.fn(async () => undefined),
-      update_network_instance_state: vi.fn(),
-      import_derp_map: vi.fn(),
-      validate_config: vi.fn(),
-    }
-
-    const wrapper = mount(RemoteManagement, {
-      props: {
-        api,
-        instanceId: INSTANCE_ID,
-      },
-      global: {
-        stubs: {
-          Config: true,
-          ConfigEditDialog: true,
-          Status: true,
-        },
-      },
     })
+
+    const wrapper = mountRemoteManagement(api)
 
     try {
       await settleRemoteManagement()
@@ -222,6 +260,135 @@ describe('RemoteManagement config save', () => {
       for (const field of BOOLEAN_CONFIG_FIELDS) {
         expect(savedConfig[field], `${field} should be saved`).toBe(expectedFlags[field])
       }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('RemoteManagement config import/export', () => {
+  beforeEach(() => {
+    toastAdd.mockClear()
+    vi.mocked(open).mockReset()
+    vi.mocked(save).mockReset()
+    vi.mocked(readTextFile).mockReset()
+    vi.mocked(writeTextFile).mockReset()
+  })
+
+  afterEach(() => {
+    delete (window as any).__TAURI_INTERNALS__
+  })
+
+  it('exports through the native save dialog when running in Tauri', async () => {
+    ;(window as any).__TAURI_INTERNALS__ = {}
+    vi.mocked(save).mockResolvedValue('/tmp/exported.toml')
+    vi.mocked(writeTextFile).mockResolvedValue()
+    const api = makeRemoteApi()
+    const wrapper = mountRemoteManagement(api)
+
+    try {
+      await settleRemoteManagement()
+
+      const exportItem = wrapper.find('button[data-menu="web.device_management.export_config"]')
+      expect(exportItem.exists()).toBe(true)
+
+      await exportItem.trigger('click')
+      await flushPromises()
+
+      expect(save).toHaveBeenCalledWith({
+        defaultPath: `${INSTANCE_ID}.toml`,
+        filters: [{ name: 'TOML', extensions: ['toml'] }],
+      })
+      expect(writeTextFile).toHaveBeenCalledWith('/tmp/exported.toml', 'toml-config')
+      expect(toastAdd).toHaveBeenCalledWith(expect.objectContaining({
+        severity: 'success',
+        detail: 'web.device_management.config_exported',
+      }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('imports through the native open dialog when running in Tauri', async () => {
+    ;(window as any).__TAURI_INTERNALS__ = {}
+    vi.mocked(open).mockResolvedValue('/tmp/imported.toml')
+    vi.mocked(readTextFile).mockResolvedValue('toml-content')
+    const api = makeRemoteApi()
+    const wrapper = mountRemoteManagement(api)
+
+    try {
+      await settleRemoteManagement()
+
+      const importButton = wrapper.find('button[data-label="web.device_management.import_config"]')
+      expect(importButton.exists()).toBe(true)
+
+      await importButton.trigger('click')
+      await flushPromises()
+
+      expect(open).toHaveBeenCalledWith({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'TOML', extensions: ['toml'] }],
+      })
+      expect(readTextFile).toHaveBeenCalledWith('/tmp/imported.toml')
+      expect(api.parse_config).toHaveBeenCalledWith('toml-content')
+      expect(toastAdd).toHaveBeenCalledWith(expect.objectContaining({
+        severity: 'success',
+        summary: 'Import Success',
+      }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('reports export failures without a response field', async () => {
+    let fail = false
+    const api = makeRemoteApi({
+      get_network_config: vi.fn(async () => {
+        if (fail) throw new Error('rpc unavailable')
+        return cloneConfig(makeFlagConfig())
+      }),
+    })
+    const wrapper = mountRemoteManagement(api)
+
+    try {
+      await settleRemoteManagement()
+      fail = true
+
+      await wrapper.find('button[data-menu="web.device_management.export_config"]').trigger('click')
+      await flushPromises()
+
+      expect(toastAdd).toHaveBeenCalledWith(expect.objectContaining({
+        severity: 'error',
+        detail: 'Failed to export network config, error: rpc unavailable',
+      }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('reports edit failures without a response field', async () => {
+    const api = makeRemoteApi({
+      get_network_config: vi.fn(async () => {
+        throw new Error('rpc unavailable')
+      }),
+      list_network_instance_ids: vi.fn(async () => ({
+        disabled_inst_ids: [],
+        running_inst_ids: [INSTANCE_UUID],
+      })),
+    })
+    const wrapper = mountRemoteManagement(api)
+
+    try {
+      await settleRemoteManagement()
+
+      await wrapper.find('button[data-menu="web.device_management.edit_network"]').trigger('click')
+      await flushPromises()
+
+      expect(toastAdd).toHaveBeenCalledWith(expect.objectContaining({
+        severity: 'error',
+        detail: 'Failed to edit network, error: rpc unavailable',
+      }))
     } finally {
       wrapper.unmount()
     }
