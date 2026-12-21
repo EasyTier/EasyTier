@@ -491,6 +491,7 @@ web:
   device_management:
     edit_network: Edit Network
     export_config: Export Config
+    config_exported: Config Exported
     delete_network: Delete Network
     network: Network
     select_network: Select Network

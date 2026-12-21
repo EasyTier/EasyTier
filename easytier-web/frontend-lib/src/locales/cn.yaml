@@ -491,6 +491,7 @@ web:
   device_management:
     edit_network: 编辑网络
     export_config: 导出配置
+    config_exported: 配置已导出
     delete_network: 删除网络
     network: 网络
     select_network: 选择网络
