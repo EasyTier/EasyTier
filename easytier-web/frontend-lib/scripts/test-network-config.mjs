@@ -165,6 +165,7 @@ function allFieldFixture() {
     disable_encryption: true,
     enable_socks5: true,
     socks5_port: 1081,
+    socks5_proxy: 'socks5://alice:p%40ss@127.0.0.1:1081',
     disable_udp_hole_punching: true,
     mtu: 1280,
     mapped_listeners: ['tcp://127.0.0.1:13010'],
@@ -318,6 +319,7 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].protocol, 'TCP')
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].action, 'Allow')
   assert.equal(backend.port_forwards[1].proto, 'udp')
+  assert.equal(backend.socks5_proxy, input.socks5_proxy)
   assert.equal(backend.socket_mark, 1234)
 }
 

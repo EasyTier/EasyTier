@@ -25,5 +25,10 @@ socks5_proxy = "socks5://127.0.0.1:10001"
 
 The port-only `--socks5 10001` option still selects an anonymous listener on
 `0.0.0.0:10001`. Do not override an authenticated TOML listener with this option
-or `ET_SOCKS5`. Edit the file directly: port-only GUI and web forms cannot
-preserve the bind address or credentials when regenerating the configuration.
+or `ET_SOCKS5`.
+
+The management API carries the full URL in `NetworkConfig.socks5_proxy`.
+Treat this field as a secret. Editing the port changes only the port; turning
+SOCKS5 off disables the listener. Configure the address and credentials in TOML.
+Older editors that discard the URL can regenerate an anonymous listener on all
+interfaces. Use a matching client and core when editing these configurations.

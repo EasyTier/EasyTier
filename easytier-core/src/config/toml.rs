@@ -452,7 +452,7 @@ impl std::fmt::Debug for ManagedCredentialConfig {
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(try_from = "String")]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
-struct Socks5Proxy(url::Url);
+pub(super) struct Socks5Proxy(pub(super) url::Url);
 
 impl std::fmt::Debug for Socks5Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

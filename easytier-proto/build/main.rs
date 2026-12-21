@@ -165,6 +165,7 @@ fn main() -> anyhow::Result<()> {
             ".common.Ipv4Addr",
             ".common.Ipv6Addr",
             ".common.UUID",
+            ".api.manage.NetworkConfig",
             ".api.manage.ManagedCredentialConfig",
             ".api.manage.VpnPortalConfig",
         ])

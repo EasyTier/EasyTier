@@ -58,6 +58,15 @@ pub fn add_proxy_network_to_config(
 pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
+/// 两个配置读取入口都要保留完整 URL, 端口字段继续供现有表单编辑.
+pub(crate) fn set_socks5_proxy(result: &mut NetworkConfig, portal: Option<url::Url>) {
+    if let Some(url) = portal {
+        result.enable_socks5 = Some(true);
+        result.socks5_port = url.port().map(i32::from);
+        result.socks5_proxy = Some(url.into());
+    }
+}
+
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
     result.dev_name = flags.dev_name;
@@ -154,9 +163,20 @@ pub(crate) fn merge_network_config_toml(
     original_toml: &str,
     config: &NetworkConfig,
 ) -> Result<String, anyhow::Error> {
-    let generated_toml = config.gen_config()?.dump();
     let mut original = toml::from_str::<toml::Table>(original_toml)
         .context("failed to parse the original TOML document")?;
+    // 旧表单可能丢弃新字段. 有原始配置时拒绝将受限监听改成匿名通配监听.
+    if config.enable_socks5 == Some(true)
+        && config.socks5_proxy.is_none()
+        && let Some(value) = original.get("socks5_proxy").and_then(toml::Value::as_str)
+    {
+        let url = super::toml::Socks5Proxy::try_from(value.to_owned())?.0;
+        anyhow::ensure!(
+            url.host_str() == Some("0.0.0.0") && url.username().is_empty(),
+            "the form dropped the original socks5_proxy address or credentials"
+        );
+    }
+    let generated_toml = config.gen_config()?.dump();
     let mut generated = toml::from_str::<toml::Table>(&generated_toml)
         .context("failed to parse the generated TOML document")?;
 
@@ -461,12 +481,23 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_exit_nodes(exit_nodes);
         }
 
-        if self.enable_socks5.unwrap_or_default()
-            && let Some(socks5_port) = self.socks5_port
-        {
-            cfg.set_socks5_portal(Some(
-                format!("socks5://0.0.0.0:{}", socks5_port).parse().unwrap(),
-            ));
+        if self.enable_socks5.unwrap_or(self.socks5_proxy.is_some()) {
+            let port = self
+                .socks5_port
+                .map(u16::try_from)
+                .transpose()
+                .context("invalid SOCKS5 port")?;
+            if let Some(value) = &self.socks5_proxy {
+                // 先复用 TOML 校验. 表单只改端口时, 不能丢掉地址或凭证.
+                let mut url = super::toml::Socks5Proxy::try_from(value.clone())?.0;
+                if port.is_some() {
+                    url.set_port(port)
+                        .map_err(|_| anyhow::anyhow!("invalid SOCKS5 port"))?;
+                }
+                cfg.set_socks5_portal(Some(url));
+            } else if let Some(port) = port {
+                cfg.set_socks5_portal(Some(format!("socks5://0.0.0.0:{port}").parse()?));
+            }
         }
 
         if !self.mapped_listeners.is_empty() {
@@ -690,10 +721,7 @@ impl NetworkConfigExt for NetworkConfig {
             result.exit_nodes = exit_nodes.iter().map(|n| n.to_string()).collect();
         }
 
-        if let Some(socks5_portal) = config.get_socks5_portal() {
-            result.enable_socks5 = Some(true);
-            result.socks5_port = socks5_portal.port().map(|p| p as i32);
-        }
+        set_socks5_proxy(&mut result, config.get_socks5_portal());
 
         let mapped_listeners = config.get_mapped_listeners();
         if !mapped_listeners.is_empty() {
@@ -1381,6 +1409,21 @@ private_mode = false
                 );
             }
         }
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn browser_merge_preserves_socks5_proxy() {
+        let original = r#"socks5_proxy = "socks5://alice:p%40ss@127.0.0.1:10001""#;
+        let parsed = TomlConfigLoader::new_from_str(original).unwrap();
+        let mut form = NetworkConfig::new_from_config(&parsed).unwrap();
+        form.hostname = Some("edited".into());
+        let merged = merge_network_config_toml(original, &form).unwrap();
+        let saved = TomlConfigLoader::new_from_str(&merged).unwrap();
+        assert_eq!(saved.get_socks5_portal(), parsed.get_socks5_portal());
+
+        form.socks5_proxy = None;
+        assert!(merge_network_config_toml(original, &form).is_err());
     }
 
     #[cfg(feature = "browser-config")]
