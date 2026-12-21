@@ -16,11 +16,13 @@ import {
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AclManager from './acl/AclManager.vue'
+import type { DerpMapApi } from '../modules/api'
 import UrlListInput from './UrlListInput.vue'
 import { createVpnPortalConfig } from '../modules/vpnPortal'
 import type { VpnPortalClientConfig } from '../types/network'
 
 const props = defineProps<{
+  derpMapApi?: DerpMapApi
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
@@ -85,7 +87,7 @@ const secureModeEnabled = computed({
 
 const { t } = useI18n()
 
-const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv'])
+const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv', 'derp'])
 const listenerProtos: { [proto: string]: number } = Object.fromEntries(
   Object.entries(protos).filter(([proto]) => !listenerExcludedProtos.has(proto))
 )
@@ -357,7 +359,7 @@ function removeVpnPortalClient(index: number) {
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
                   </div>
                   <div class="items-center flex flex-col p-fluid gap-y-2">
-                    <UrlListInput id="initial_nodes" v-model="curNetwork.peer_urls" :protos="protos"
+                    <UrlListInput id="initial_nodes" :derp-map-api="derpMapApi" v-model="curNetwork.peer_urls" :protos="protos"
                       defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                       :placeholder="t('initial_node_placeholder')" />
                   </div>

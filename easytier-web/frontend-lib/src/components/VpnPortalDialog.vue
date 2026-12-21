@@ -5,7 +5,7 @@ import { Button, Dialog, InputNumber, InputText, MultiSelect, Tag } from 'primev
 import QRCode from 'qrcode'
 import { v4 as uuidv4 } from 'uuid'
 import type { RemoteClient } from '../modules/api'
-import { PeriodicTask } from '../modules/utils'
+import { copyText, PeriodicTask } from '../modules/utils'
 import {
   normalizeVpnPortalEndpoint, suggestVpnPortalAddress, validVpnPortalAddress,
   vpnPortalClientConfig, vpnPortalEndpoint, vpnPortalListener, vpnPortalUsedIps,
@@ -178,21 +178,7 @@ async function copyConfig() {
   if (!clientConfig.value) return
   const value = clientConfig.value
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value)
-    } else {
-      const textarea = document.createElement('textarea')
-      textarea.value = value
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      try {
-        textarea.select()
-        if (!document.execCommand('copy')) throw new Error(t('vpn_portal_copy_failed'))
-      } finally {
-        textarea.remove()
-      }
-    }
+    await copyText(value)
     if (clientConfig.value === value) copied.value = true
   } catch {
     error.value = t('vpn_portal_copy_failed')

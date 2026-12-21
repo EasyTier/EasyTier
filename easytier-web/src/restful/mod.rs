@@ -17,6 +17,7 @@ use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
 use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
 use easytier::common::config::{ConfigLoader, NetworkConfig, NetworkConfigExt, TomlConfigLoader};
+use easytier::derp_map;
 use easytier::proto::rpc_types;
 use network::NetworkApi;
 use sea_orm::DbErr;
@@ -59,6 +60,11 @@ pub struct RestfulServer {
 
 type AppStateInner = Arc<ClientManager>;
 type AppState = State<AppStateInner>;
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct ImportDerpMapRequest {
+    source: String,
+}
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct ListSessionJsonResp(Vec<StorageToken>);
@@ -238,6 +244,23 @@ impl RestfulServer {
         .into())
     }
 
+    async fn handle_import_derp_map(
+        Json(req): Json<ImportDerpMapRequest>,
+    ) -> Result<Json<Vec<String>>, (StatusCode, Json<derp_map::ImportError>)> {
+        derp_map::import(&req.source)
+            .await
+            .map(Json)
+            .map_err(|err| {
+                let status = match err {
+                    derp_map::ImportError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                    derp_map::ImportError::FetchFailed => StatusCode::BAD_GATEWAY,
+                    derp_map::ImportError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                (status, Json(err))
+            })
+    }
+
     async fn handle_generate_config(
         Json(req): Json<GenerateConfigRequest>,
     ) -> Result<Json<GenerateConfigResponse>, HttpHandleError> {
@@ -355,6 +378,7 @@ impl RestfulServer {
             .route("/api/v1/summary", get(Self::handle_get_summary))
             .route("/api/v1/console-info", get(Self::handle_get_console_info))
             .route("/api/v1/sessions", get(Self::handle_list_all_sessions))
+            .route("/api/v1/derp-map", post(Self::handle_import_derp_map))
             .merge(central_routes)
             .merge(NetworkApi::build_route())
             .merge(rpc::router())

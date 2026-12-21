@@ -18,6 +18,11 @@ const props = defineProps<{
 
 const { t } = useI18n()
 
+const routes = computed(() => props.curNetworkInst?.detail?.peer_route_pairs ?? [])
+const overlays = computed(() => new Map(routes.value
+  .filter(pair => pair.route?.feature_flag?.overlay_owner_peer_id != null)
+  .map(pair => [pair.route.peer_id, pair.route.feature_flag!.overlay_owner_peer_id!])))
+
 const peerRouteInfos = computed(() => {
   if (props.curNetworkInst) {
     const my_node_info = props.curNetworkInst.detail?.my_node_info
@@ -28,7 +33,7 @@ const peerRouteInfos = computed(() => {
         version: my_node_info?.version,
         stun_info: my_node_info?.stun_info
       },
-    }, ...(props.curNetworkInst.detail?.peer_route_pairs || [])]
+    }, ...routes.value.filter(pair => !overlays.value.has(pair.route?.peer_id))]
   }
 
   return []
@@ -37,6 +42,8 @@ const peerRouteInfos = computed(() => {
 function routeCost(info: any) {
   if (info.route) {
     const cost = info.route.cost
+    if (overlays.value.has(info.route.next_hop_peer_id))
+      return `${t('status.overlay')} (${cost})`
     return cost ? cost === 1 ? 'p2p' : `relay(${cost})` : t('status.local')
   }
 
@@ -437,6 +444,14 @@ function showEventLogs() {
               </template>
             </Column>
           </DataTable>
+          <details v-if="overlays.size" class="mt-3 text-sm">
+            <summary class="cursor-pointer">{{ t('status.overlay_peers') }} ({{ overlays.size }})</summary>
+            <ul class="mt-2 space-y-1">
+              <li v-for="[peerId, owner] in overlays" :key="peerId">
+                Peer ID {{ peerId }} · {{ t('status.overlay_owner') }} {{ owner }}
+              </li>
+            </ul>
+          </details>
         </template>
       </Card>
     </template>

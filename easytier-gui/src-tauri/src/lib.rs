@@ -374,6 +374,11 @@ async fn save_network_config(app: AppHandle, cfg: NetworkConfig) -> Result<(), S
 }
 
 #[tauri::command]
+async fn import_derp_map(source: String) -> Result<Vec<String>, easytier::derp_map::ImportError> {
+    easytier::derp_map::import(&source).await
+}
+
+#[tauri::command]
 async fn validate_config(
     app: AppHandle,
     config: NetworkConfig,
@@ -1126,6 +1131,7 @@ pub fn run_gui() -> std::process::ExitCode {
             remove_network_instance,
             update_network_config_state,
             save_network_config,
+            import_derp_map,
             validate_config,
             get_config,
             load_configs,

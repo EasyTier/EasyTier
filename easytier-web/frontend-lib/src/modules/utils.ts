@@ -152,3 +152,25 @@ export class PeriodicTask {
         clearTimeout(this.timer);
     }
 }
+
+export async function copyText(value: string) {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(value)
+            return
+        } catch {
+            // Some WebViews expose the API but deny clipboard writes.
+        }
+    }
+    const textarea = document.createElement('textarea')
+    textarea.value = value
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    try {
+        textarea.select()
+        if (!document.execCommand('copy')) throw new Error('Copy failed')
+    } finally {
+        textarea.remove()
+    }
+}

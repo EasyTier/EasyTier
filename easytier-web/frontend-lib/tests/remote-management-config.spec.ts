@@ -188,6 +188,7 @@ describe('RemoteManagement config save', () => {
       run_network: vi.fn(),
       save_config: vi.fn(async () => undefined),
       update_network_instance_state: vi.fn(),
+      import_derp_map: vi.fn(),
       validate_config: vi.fn(),
     }
 
