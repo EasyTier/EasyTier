@@ -225,6 +225,12 @@ pub trait VirtualTcpListener: Send + Sync + 'static {
 pub enum TcpListenPurpose {
     DirectConnect,
     HolePunch,
+    /// Accepts FakeTCP connections from one hole-punch peer. The host starts
+    /// capturing that peer's packets before it listens, so the handshake of
+    /// every accepted connection is known.
+    FakeTcpHolePunch {
+        peer_addr: SocketAddr,
+    },
     ManualConnect,
     ProxyNat,
     Socks5,

@@ -35,15 +35,17 @@ use crate::{
     proto::{
         common::{NatType, PeerFeatureFlag},
         peer_rpc::{
-            TcpHolePunchRequest, TcpHolePunchResponse, TcpHolePunchRpc, TcpHolePunchRpcServer,
+            FakeTcpHolePunchRpc, FakeTcpHolePunchRpcServer, TcpHolePunchRequest,
+            TcpHolePunchResponse, TcpHolePunchRpc, TcpHolePunchRpcServer,
         },
         rpc_types::{self, controller::BaseController},
     },
     socket::{
         IpVersion, SocketContext,
         tcp::{
-            TcpBindOptions, TcpConnectOptions, TcpListenOptions, VirtualTcpListener,
-            VirtualTcpListenerFactory, VirtualTcpSocketFactory,
+            TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose,
+            TcpSocketPurpose, VirtualTcpListener, VirtualTcpListenerFactory,
+            VirtualTcpSocketFactory,
         },
     },
 };
@@ -56,6 +58,36 @@ impl<T> TcpHolePunchHost for T where T: VirtualTcpListenerFactory + VirtualTcpSo
 pub enum TcpHolePunchAdmission {
     Client,
     Server,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpPunchTransport {
+    Tcp,
+    FakeTcp,
+}
+
+impl TcpPunchTransport {
+    fn connect_purpose(self) -> TcpSocketPurpose {
+        match self {
+            Self::Tcp => TcpSocketPurpose::HolePunch,
+            Self::FakeTcp => TcpSocketPurpose::FakeTcp,
+        }
+    }
+
+    fn listen_purpose(self, peer_addr: SocketAddr) -> TcpListenPurpose {
+        match self {
+            Self::Tcp => TcpListenPurpose::HolePunch,
+            Self::FakeTcp => TcpListenPurpose::FakeTcpHolePunch { peer_addr },
+        }
+    }
+
+    fn url(self, addr: SocketAddr) -> url::Url {
+        let scheme = match self {
+            Self::Tcp => "tcp",
+            Self::FakeTcp => "faketcp",
+        };
+        format!("{scheme}://{addr}").parse().unwrap()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +118,11 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
         &self,
         dst_peer_id: PeerId,
     ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>;
+
+    fn fake_tcp_rpc_stub(
+        &self,
+        dst_peer_id: PeerId,
+    ) -> Box<dyn FakeTcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -239,6 +276,7 @@ where
 }
 
 // TCP supports simultaneous connect, so both peers may dial from the mapped port.
+#[allow(clippy::too_many_arguments)]
 pub async fn try_connect_to_remote<H, AcceptedSocket>(
     host: Arc<H>,
     transport_sink: Arc<
@@ -250,6 +288,7 @@ pub async fn try_connect_to_remote<H, AcceptedSocket>(
     remote_mapped_addr: SocketAddr,
     local_port: u16,
     context: SocketContext,
+    transport: TcpPunchTransport,
     admission: TcpHolePunchAdmission,
     max_attempts: u32,
 ) -> anyhow::Result<()>
@@ -260,6 +299,7 @@ where
     tracing::info!(
         ?remote_mapped_addr,
         local_port,
+        ?transport,
         "tcp hole punch server start connect loop"
     );
 
@@ -269,7 +309,7 @@ where
     } else {
         IpVersion::V4
     });
-    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}").parse().unwrap();
+    let requested_url = transport.url(remote_mapped_addr);
 
     let start = crate::foundation::time::Instant::now();
     let mut attempts = 0_u32;
@@ -279,8 +319,9 @@ where
             .with_context(context.clone())
             .with_local_addr(Some(bind_addr))
             .with_only_v6(true);
-        let options =
-            TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
+        let options = TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr))
+            .with_purpose(transport.connect_purpose())
+            .with_bind(bind);
         if let Ok(Ok(socket)) =
             crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
                 .await
@@ -339,6 +380,7 @@ pub async fn accept_connections<L, ConnectedSocket>(
     transport_sink: Arc<
         dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
     >,
+    transport: TcpPunchTransport,
     dst_peer_id: PeerId,
 ) -> anyhow::Result<()>
 where
@@ -348,9 +390,8 @@ where
     loop {
         match listener.accept().await {
             Ok((socket, _)) => {
-                let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
-                    .parse()
-                    .unwrap();
+                let local_url =
+                    transport.url(bind_addr_for_port(listener.local_addr()?.port(), false));
                 if let Err(error) = transport_sink
                     .add_accepted_transport(socket, local_url)
                     .await
@@ -376,12 +417,13 @@ const BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 fn fallback_listener_options(
     socket_context: SocketContext,
     bind_addr: std::net::SocketAddr,
+    purpose: TcpListenPurpose,
 ) -> TcpListenOptions {
     let bind = TcpBindOptions::default()
         .with_context(socket_context.with_ip_version(IpVersion::V4))
         .with_local_addr(Some(bind_addr))
         .with_only_v6(true);
-    TcpListenOptions::hole_punch(bind_addr).with_bind(bind)
+    TcpListenOptions { bind, purpose }
 }
 
 struct TcpHolePunchBlacklist {
@@ -447,6 +489,7 @@ where
     stun: Arc<dyn StunInfoProvider>,
     socket_context: SocketContext,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    transport: TcpPunchTransport,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -461,12 +504,14 @@ where
         stun: Arc<dyn StunInfoProvider>,
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+        transport: TcpPunchTransport,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
             stun,
             socket_context,
             transport_sink,
+            transport,
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -504,21 +549,13 @@ where
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
-}
 
-#[async_trait]
-impl<H> TcpHolePunchRpc for TcpHolePunchServer<H>
-where
-    H: TcpHolePunchHost,
-{
-    type Controller = BaseController;
-
-    #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
-    async fn exchange_mapped_addr(
+    #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr, transport = ?self.transport), err)]
+    async fn handle_exchange_mapped_addr(
         &self,
-        _controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        let transport = self.transport;
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -556,6 +593,7 @@ where
             ?remote_mapped_addr,
             local_port,
             ?local_mapped_addr,
+            ?transport,
             "tcp hole punch rpc responding with listener mapped addr and start connecting"
         );
 
@@ -573,6 +611,7 @@ where
                 remote_mapped_addr,
                 local_port,
                 socket_context,
+                transport,
                 TcpHolePunchAdmission::Client,
                 5,
             )
@@ -582,6 +621,38 @@ where
         Ok(TcpHolePunchResponse {
             listener_mapped_addr: Some(local_mapped_addr.into()),
         })
+    }
+}
+
+#[async_trait]
+impl<H> TcpHolePunchRpc for TcpHolePunchServer<H>
+where
+    H: TcpHolePunchHost,
+{
+    type Controller = BaseController;
+
+    async fn exchange_mapped_addr(
+        &self,
+        _controller: Self::Controller,
+        input: TcpHolePunchRequest,
+    ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        self.handle_exchange_mapped_addr(input).await
+    }
+}
+
+#[async_trait]
+impl<H> FakeTcpHolePunchRpc for TcpHolePunchServer<H>
+where
+    H: TcpHolePunchHost,
+{
+    type Controller = BaseController;
+
+    async fn exchange_mapped_addr(
+        &self,
+        _controller: Self::Controller,
+        input: TcpHolePunchRequest,
+    ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        self.handle_exchange_mapped_addr(input).await
     }
 }
 
@@ -595,6 +666,7 @@ where
     socket_context: SocketContext,
     peer_source: Arc<P>,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    transport: TcpPunchTransport,
     blacklist: TcpHolePunchBlacklist,
 }
 
@@ -624,7 +696,7 @@ where
         Ok(())
     }
 
-    #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
+    #[tracing::instrument(skip(self), fields(dst_peer_id, transport = ?self.transport), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
@@ -649,26 +721,37 @@ where
             "tcp hole punch initiator got mapped addr, start rpc exchange"
         );
 
-        let rpc_stub = self.peer_source.rpc_stub(dst_peer_id);
-        let response = rpc_stub
-            .exchange_mapped_addr(
-                BaseController {
-                    timeout_ms: 6000,
-                    ..Default::default()
-                },
-                TcpHolePunchRequest {
-                    connector_mapped_addr: Some(local_mapped_addr.into()),
-                },
-            )
-            .await;
+        let ctrl = BaseController {
+            timeout_ms: 6000,
+            ..Default::default()
+        };
+        let req = TcpHolePunchRequest {
+            connector_mapped_addr: Some(local_mapped_addr.into()),
+        };
+        let response = match self.transport {
+            TcpPunchTransport::Tcp => {
+                self.peer_source
+                    .rpc_stub(dst_peer_id)
+                    .exchange_mapped_addr(ctrl, req)
+                    .await
+            }
+            TcpPunchTransport::FakeTcp => {
+                self.peer_source
+                    .fake_tcp_rpc_stub(dst_peer_id)
+                    .exchange_mapped_addr(ctrl, req)
+                    .await
+            }
+        };
         let response = handle_rpc_result(response, dst_peer_id, &self.blacklist)?;
         let remote_mapped_addr = response
             .listener_mapped_addr
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
         let remote_mapped_addr = remote_mapped_addr.into();
+        let transport = self.transport;
         tracing::info!(
             dst_peer_id,
             ?remote_mapped_addr,
+            ?transport,
             "tcp hole punch initiator rpc returned"
         );
 
@@ -678,6 +761,7 @@ where
             remote_mapped_addr,
             local_port,
             self.socket_context.clone(),
+            transport,
             TcpHolePunchAdmission::Server,
             1,
         )
@@ -688,6 +772,7 @@ where
                 dst_peer_id,
                 local_port,
                 ?remote_mapped_addr,
+                ?transport,
                 "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
             );
             return Ok(());
@@ -707,6 +792,7 @@ where
             .bind_tcp(fallback_listener_options(
                 self.socket_context.clone(),
                 bind_addr,
+                transport.listen_purpose(remote_mapped_addr),
             ))
             .await?;
         tracing::info!(
@@ -718,7 +804,12 @@ where
 
         crate::foundation::time::timeout(
             Duration::from_secs(10),
-            accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
+            accept_connections(
+                listener,
+                self.transport_sink.clone(),
+                transport,
+                dst_peer_id,
+            ),
         )
         .await??;
 
@@ -840,13 +931,21 @@ where
     }
 }
 
+struct TcpHolePunchEntry<H, P>
+where
+    H: TcpHolePunchHost,
+    P: TcpHolePunchPeerSource,
+{
+    server: Arc<TcpHolePunchServer<H>>,
+    client: PeerTaskManager<TcpHolePunchPeerTaskLauncher<H, P>>,
+}
+
 pub struct TcpHolePunchConnector<H, P>
 where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource + HolePunchTunnelSink + HolePunchRpcRegistry,
 {
-    server: Arc<TcpHolePunchServer<H>>,
-    client: PeerTaskManager<TcpHolePunchPeerTaskLauncher<H, P>>,
+    entries: Vec<TcpHolePunchEntry<H, P>>,
     peer_source: Arc<P>,
 }
 
@@ -863,47 +962,96 @@ where
         client_protocol: Arc<dyn ClientProtocolUpgrader<ConnectedTcpSocket<H>>>,
         server_protocol: Arc<dyn ServerProtocolUpgrader<AcceptedTcpSocket<H>>>,
     ) -> Self {
+        let mut enabled = Vec::new();
+        if !peer_source.tcp_hole_punching_disabled() {
+            enabled.push(TcpPunchTransport::Tcp);
+        }
+        if !peer_source.p2p_policy_flags().disable_faketcp_hole_punching
+            && client_protocol.supports_scheme("faketcp")
+        {
+            enabled.push(TcpPunchTransport::FakeTcp);
+        }
         let transport_sink: Arc<TcpHolePunchTransportSinkFor<H>> =
             Arc::new(ProtocolTcpHolePunchTransportSink::new(
                 client_protocol,
                 server_protocol,
                 peer_source.clone(),
             ));
-        let data = Arc::new(TcpHolePunchConnectorData {
-            host: host.clone(),
-            stun: stun.clone(),
-            socket_context: socket_context.clone(),
-            peer_source: peer_source.clone(),
-            transport_sink: transport_sink.clone(),
-            blacklist: TcpHolePunchBlacklist::new(),
-        });
+        let entries = enabled
+            .into_iter()
+            .map(|transport| {
+                let server = TcpHolePunchServer::new(
+                    host.clone(),
+                    stun.clone(),
+                    socket_context.clone(),
+                    transport_sink.clone(),
+                    transport,
+                );
+                let data = Arc::new(TcpHolePunchConnectorData {
+                    host: host.clone(),
+                    stun: stun.clone(),
+                    socket_context: socket_context.clone(),
+                    peer_source: peer_source.clone(),
+                    transport_sink: transport_sink.clone(),
+                    transport,
+                    blacklist: TcpHolePunchBlacklist::new(),
+                });
+                let client = PeerTaskManager::new_with_external_signal(
+                    TcpHolePunchPeerTaskLauncher(data),
+                    Some(peer_source.p2p_demand_notify()),
+                );
+                TcpHolePunchEntry { server, client }
+            })
+            .collect();
         Self {
-            server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
-            client: PeerTaskManager::new_with_external_signal(
-                TcpHolePunchPeerTaskLauncher(data),
-                Some(peer_source.p2p_demand_notify()),
-            ),
+            entries,
             peer_source,
         }
     }
 
     pub fn run(&self) {
-        if self.peer_source.tcp_hole_punching_disabled() {
-            tracing::debug!("tcp hole punch disabled by runtime configuration");
+        if self.entries.is_empty() {
+            tracing::debug!("tcp and faketcp hole punch disabled by runtime configuration");
             return;
         }
-        self.server.start();
-        self.peer_source
-            .register_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
-        self.client.start();
+        for entry in &self.entries {
+            entry.server.start();
+            match entry.server.transport {
+                TcpPunchTransport::Tcp => {
+                    self.peer_source
+                        .register_rpc_service(TcpHolePunchRpcServer::new_arc(entry.server.clone()));
+                }
+                TcpPunchTransport::FakeTcp => {
+                    self.peer_source
+                        .register_rpc_service(FakeTcpHolePunchRpcServer::new_arc(
+                            entry.server.clone(),
+                        ));
+                }
+            }
+            entry.client.start();
+        }
     }
 
     pub async fn stop(&self) {
-        self.client.stop().await;
-        self.server.begin_stop();
-        self.peer_source
-            .unregister_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
-        self.server.stop().await;
+        for entry in &self.entries {
+            entry.client.stop().await;
+            entry.server.begin_stop();
+            match entry.server.transport {
+                TcpPunchTransport::Tcp => {
+                    self.peer_source
+                        .unregister_rpc_service(TcpHolePunchRpcServer::new_arc(
+                            entry.server.clone(),
+                        ));
+                }
+                TcpPunchTransport::FakeTcp => {
+                    self.peer_source
+                        .unregister_rpc_service(FakeTcpHolePunchRpcServer::new_arc(
+                            entry.server.clone(),
+                        ));
+                }
+            }
+            entry.server.stop().await;
+        }
     }
 }
 
@@ -1063,6 +1211,92 @@ mod tests {
         ));
     }
 
+    #[derive(Default)]
+    struct RecordingHost {
+        dials: Mutex<Vec<TcpConnectOptions>>,
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for RecordingHost {
+        type Socket = crate::host::testkit::TestTcpSocket;
+
+        async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            self.dials.lock().unwrap().push(options);
+            Ok(crate::host::testkit::TestTcpSocket(tokio::io::duplex(64).0))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        connected: Mutex<Vec<url::Url>>,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for RecordingSink {
+        type ConnectedSocket = crate::host::testkit::TestTcpSocket;
+        type AcceptedSocket = ();
+
+        async fn add_connected_transport(
+            &self,
+            _socket: Self::ConnectedSocket,
+            requested_url: url::Url,
+            _admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.connected.lock().unwrap().push(requested_url);
+            Ok(())
+        }
+
+        async fn add_accepted_transport(
+            &self,
+            _socket: (),
+            _local_url: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            unreachable!("a punch dial never accepts")
+        }
+    }
+
+    #[tokio::test]
+    async fn punch_dials_selected_transport_from_mapped_port() {
+        let remote_mapped_addr: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        for (transport, purpose, url) in [
+            (
+                TcpPunchTransport::Tcp,
+                TcpSocketPurpose::HolePunch,
+                "tcp://198.51.100.7:40000",
+            ),
+            (
+                TcpPunchTransport::FakeTcp,
+                TcpSocketPurpose::FakeTcp,
+                "faketcp://198.51.100.7:40000",
+            ),
+        ] {
+            let host = Arc::new(RecordingHost::default());
+            let sink = Arc::new(RecordingSink::default());
+
+            try_connect_to_remote(
+                host.clone(),
+                sink.clone(),
+                remote_mapped_addr,
+                23456,
+                SocketContext::default(),
+                transport,
+                TcpHolePunchAdmission::Client,
+                1,
+            )
+            .await
+            .unwrap();
+
+            let dials = host.dials.lock().unwrap();
+            let dials: Vec<_> = dials
+                .iter()
+                .map(|dial| (dial.purpose, dial.remote_addr, dial.bind.local_addr))
+                .collect();
+            let local_addr = Some("0.0.0.0:23456".parse().unwrap());
+            assert_eq!(dials, vec![(purpose, remote_mapped_addr, local_addr)]);
+            assert_eq!(*sink.connected.lock().unwrap(), vec![url.parse().unwrap()]);
+        }
+    }
+
     #[test]
     fn bind_address_tracks_requested_family_and_port() {
         assert_eq!(
@@ -1098,12 +1332,8 @@ mod tests {
             .with_socket_mark(Some(0))
             .with_netns(Some(crate::socket::NetNamespace::new("test-netns")));
 
-        let options = fallback_listener_options(context, bind_addr);
+        let options = fallback_listener_options(context, bind_addr, TcpListenPurpose::HolePunch);
 
-        assert_eq!(
-            options.purpose,
-            crate::socket::tcp::TcpListenPurpose::HolePunch
-        );
         assert_eq!(options.bind.local_addr, Some(bind_addr));
         assert_eq!(options.bind.context.ip_version, IpVersion::V4);
         assert_eq!(options.bind.context.socket_mark, Some(0));
@@ -1119,5 +1349,14 @@ mod tests {
         assert!(options.bind.only_v6);
         assert_eq!(options.bind.reuse_addr, None);
         assert!(!options.bind.reuse_port);
+    }
+
+    #[test]
+    fn fake_tcp_fallback_listener_captures_the_punched_peer() {
+        let peer_addr = "198.51.100.7:40000".parse().unwrap();
+        assert_eq!(
+            TcpPunchTransport::FakeTcp.listen_purpose(peer_addr),
+            TcpListenPurpose::FakeTcpHolePunch { peer_addr }
+        );
     }
 }

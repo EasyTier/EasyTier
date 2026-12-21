@@ -116,6 +116,7 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+  optional bool disable_faketcp_hole_punching = 81;
 }
 
 message ManagedCredentialConfig {

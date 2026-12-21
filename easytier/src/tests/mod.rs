@@ -16,6 +16,14 @@ mod credential_tests;
 #[cfg(feature = "upnp")]
 mod upnp_test;
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "faketcp",
+    feature = "tcp-hole-punch",
+    feature = "tun"
+))]
+mod faketcp_hole_punch;
+
 use crate::instance::test_instance::TestInstance as Instance;
 use easytier_core::config::PeerId;
 

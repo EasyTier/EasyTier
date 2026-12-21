@@ -92,6 +92,7 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+  bool disable_faketcp_hole_punching = 48 [(easytier.flag) = { default: "false" }];
 }
 
 
