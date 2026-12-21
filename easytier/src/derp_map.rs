@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -71,7 +73,129 @@ pub(crate) async fn load(source: &str) -> Result<Vec<Url>> {
             .to_vec()
     };
 
-    parse(&input)
+    let peers = parse(&input)?;
+    ensure!(!peers.is_empty(), "no usable DERP nodes");
+    Ok(peers)
+}
+
+const MAX_MAP_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportError {
+    InvalidSource,
+    FetchFailed,
+    Timeout,
+    TooLarge,
+    InvalidMap,
+    NoNodes,
+}
+
+/// Import untrusted GUI and Web input without granting access to local files.
+pub async fn import(source: &str) -> Result<Vec<String>, ImportError> {
+    let source = source.trim();
+    if source.len() > MAX_MAP_BYTES {
+        return Err(ImportError::TooLarge);
+    }
+    let downloaded;
+    let input = if source.starts_with('{') {
+        source.as_bytes()
+    } else {
+        downloaded = tokio::time::timeout(Duration::from_secs(10), fetch(source))
+            .await
+            .map_err(|_| ImportError::Timeout)??;
+        &downloaded
+    };
+    let peers = parse(input).map_err(|_| ImportError::InvalidMap)?;
+    if peers.is_empty() {
+        return Err(ImportError::NoNodes);
+    }
+    Ok(peers.into_iter().map(String::from).collect())
+}
+
+fn public_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0 | 224..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18..=19, ..]
+                )
+        }
+        // Global unicast only. Exclude transition and special-purpose ranges.
+        IpAddr::V6(ip) => {
+            matches!(ip.segments()[0], 0x2000..=0x3fff)
+                && !matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, ..]
+                )
+        }
+    }
+}
+
+async fn fetch(source: &str) -> Result<Vec<u8>, ImportError> {
+    let url = Url::parse(source).map_err(|_| ImportError::InvalidSource)?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(ImportError::InvalidSource);
+    }
+
+    // Resolve once and pin the checked addresses. Redirects and proxies could
+    // otherwise send the request to a different destination.
+    let host = url.host().ok_or(ImportError::InvalidSource)?;
+    let addresses = match host {
+        url::Host::Domain(name) => tokio::net::lookup_host((name, url.port().unwrap_or(443)))
+            .await
+            .map_err(|_| ImportError::FetchFailed)?
+            .collect::<Vec<_>>(),
+        _ => url
+            .socket_addrs(|| None)
+            .map_err(|_| ImportError::InvalidSource)?,
+    };
+    if addresses.is_empty() || addresses.iter().any(|addr| !public_address(addr.ip())) {
+        return Err(ImportError::InvalidSource);
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host.to_string(), &addresses)
+        .build()
+        .map_err(|_| ImportError::FetchFailed)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| ImportError::FetchFailed)?;
+    read_response(response).await
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<Vec<u8>, ImportError> {
+    if !response.status().is_success() {
+        return Err(ImportError::FetchFailed);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ImportError::FetchFailed)?
+    {
+        if bytes.len() + chunk.len() > MAX_MAP_BYTES {
+            return Err(ImportError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn parse(input: &[u8]) -> Result<Vec<Url>> {
@@ -105,7 +229,6 @@ fn parse(input: &[u8]) -> Result<Vec<Url>> {
             peers.push(Url::parse(&format!("derp://{}:{port}", node.host))?);
         }
     }
-    ensure!(!peers.is_empty(), "no usable DERP nodes");
     Ok(peers)
 }
 
@@ -128,6 +251,69 @@ fn local_file_url(source: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn imports_inline_maps_with_cli_rules() {
+        let input = r#"{"Regions":{"1":{"RegionID":1,"Nodes":[
+            {"RegionID":1,"HostName":"skip.example","STUNOnly":true},
+            {"RegionID":1,"HostName":"one.example","DERPPort":0},
+            {"RegionID":1,"HostName":"two.example","DERPPort":8443}
+        ]}}}"#;
+        assert_eq!(
+            import(input).await.unwrap(),
+            ["derp://one.example:443", "derp://two.example:8443"]
+        );
+        assert_eq!(
+            import(&input.replace("one.example", "bad/host")).await,
+            Err(ImportError::InvalidMap)
+        );
+        assert_eq!(import(r#"{"Regions":{}}"#).await, Err(ImportError::NoNodes));
+        assert_eq!(import("{}").await, Err(ImportError::InvalidMap));
+    }
+
+    #[tokio::test]
+    async fn import_rejects_local_or_unsafe_sources() {
+        for source in [
+            "map.json",
+            "file:///map.json",
+            "http://example.org",
+            "https://user@example.org",
+            "https://example.org/#fragment",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://10.0.0.1",
+            "https://169.254.169.254",
+            "https://[fc00::1]",
+        ] {
+            assert_eq!(
+                import(source).await,
+                Err(ImportError::InvalidSource),
+                "{source}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_redirects_errors_and_oversized_responses() {
+        for status in [302, 404, 500] {
+            let response = http::Response::builder()
+                .status(status)
+                .body("error")
+                .unwrap();
+            assert_eq!(
+                read_response(response.into()).await,
+                Err(ImportError::FetchFailed)
+            );
+        }
+        let response = http::Response::new(vec![0u8; MAX_MAP_BYTES + 1]);
+        assert_eq!(
+            read_response(response.into()).await,
+            Err(ImportError::TooLarge)
+        );
+        let response = http::Response::new("map");
+        assert_eq!(read_response(response.into()).await.unwrap(), b"map");
+    }
 
     #[test]
     fn expands_all_usable_nodes_in_region_order() {

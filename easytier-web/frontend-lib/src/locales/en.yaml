@@ -11,6 +11,21 @@ initial_nodes_help: |
   • Adding a derp:// initial node = discovering peers and relaying connections through DERP.
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
+derp_map:
+  add: Add DERP map
+  source: Paste a public HTTPS URL or the contents of a local DERP map JSON file
+  help: EasyTier reads the map once when you add it. It appends ordinary derp:// initial nodes and never refreshes them automatically. DERP requires Secure Mode and does not support temporary credentials.
+  example: Public map hosted by Tailscale (Tailcat)
+  copy: Copy URL
+  tailcat: Tailcat uses a shared address and public keys. No Tailscale account or control-plane authorization is required. Hosted DERP relays traffic only when direct connections fail. It limits bandwidth, covers few regions and keeps metadata logs, making it unsuitable for privacy-sensitive or high-throughput use. Run your own DERP service for greater privacy, throughput or control.
+  confirm: Add nodes
+  success: "DERP nodes added: {added}. Duplicates skipped: {skipped}."
+  invalid_source: Use a public HTTPS URL without credentials or a fragment, or paste the map JSON.
+  fetch_failed: Could not fetch the DERP map. Check that the URL returns the map directly.
+  timeout: The DERP map request timed out. Try again.
+  too_large: The DERP map exceeds the 1 MiB limit.
+  invalid_map: Invalid DERP map. Check the JSON and node details.
+  no_nodes: This map contains no usable DERP nodes.
 initial_node_placeholder: "Example: node.example.com"
 virtual_ipv4: Virtual IPv4
 virtual_ipv4_dhcp: DHCP

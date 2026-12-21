@@ -84,6 +84,7 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         let result = {};
         if (path === '/summary') result = { device_count: state.machines.length };
         else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, config_server_host: state.configServerHost, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/derp-map') result = ['derp://relay.example:443', 'derp://relay.example:443'];
         else if (path === '/machines') result = { machines: state.machines };
         else if (path === '/networks/gateway-info') {
             await delay(state.gatewayDelay);
@@ -287,6 +288,44 @@ test('network secrets can be entered on creation and edited in settings', async 
     assert.equal(state.networks.at(-1).network_secret, 'changed-secret');
     await page.waitForFunction(() => document.querySelector('#settings-network-secret')?.value === 'changed-secret');
     assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'the saved secret becomes the new baseline');
+});
+
+test('network settings append DERP map nodes only after explicit input', async t => {
+    const { page, state } = await open(t, '/h/networks/network-1', {}, state => {
+        state.networks[1].secure_mode = true;
+    });
+    // Initial peers come from the network, never from a member override.
+    await page.getByRole('button', { name: 'Edit Member' }).click();
+    const member = page.getByRole('dialog');
+    await member.getByRole('tab', { name: 'Advanced Config' }).click();
+    await member.locator('#initial_nodes').waitFor();
+    assert.equal(await member.getByRole('button', { name: 'Add DERP map' }).count(), 0);
+    await member.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await member.waitFor({ state: 'detached' });
+
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Add DERP map' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add DERP map' });
+    const source = dialog.getByRole('textbox');
+    const add = dialog.getByRole('button', { name: 'Add nodes' });
+    assert.equal(await source.inputValue(), '');
+    assert.equal(await add.isDisabled(), true);
+    await dialog.getByRole('button', { name: 'Copy URL' }).click();
+    await dialog.getByText('Copied', { exact: true }).waitFor();
+    assert.equal(await source.inputValue(), '');
+    assert.equal(state.requests.some(request => request.path === '/derp-map'), false);
+
+    await source.fill('https://example.org/map');
+    await add.click();
+    await dialog.getByText('DERP nodes added: 1. Duplicates skipped: 1.').waitFor();
+    assert.deepEqual(state.writes.at(-1), {
+        path: '/derp-map', method: 'POST', payload: { source: 'https://example.org/map' },
+    });
+    await dialog.getByText('Close', { exact: true }).click();
+    const saved = page.waitForResponse(response => response.request().method() === 'PATCH');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await saved;
+    assert.deepEqual(state.writes.at(-1).payload.settings.peer_urls, ['tcp://192.0.2.1:11010', 'derp://relay.example:443']);
 });
 
 for (const action of ['creation', 'settings']) {

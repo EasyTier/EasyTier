@@ -576,7 +576,7 @@ onUnmounted(() => {
 
                 <Divider />
 
-                <Config :cur-network="currentNetworkConfig" :config-invalid="!currentNetworkConfig"
+                <Config :derp-map-api="api" :cur-network="currentNetworkConfig" :config-invalid="!currentNetworkConfig"
                     @run-network="saveAndRunNewNetwork"></Config>
             </div>
 

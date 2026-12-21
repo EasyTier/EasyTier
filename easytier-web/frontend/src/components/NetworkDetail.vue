@@ -1201,7 +1201,7 @@ const switchTab = async (tab: string) => {
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
                 </div>
                 <div class="items-center flex flex-col p-fluid gap-y-2">
-                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos"
+                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos" :derp-map-api="api"
                         defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                         :placeholder="t('initial_node_placeholder')" />
                 </div>
