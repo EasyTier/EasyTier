@@ -387,7 +387,6 @@ struct MockVirtualUdpSocket {
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     send_attempts: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
     source_send_error: Mutex<Option<io::ErrorKind>>,
-    send_error: Mutex<Option<io::ErrorKind>>,
 }
 
 impl MockVirtualUdpSocket {
@@ -402,7 +401,6 @@ impl MockVirtualUdpSocket {
             sent: Mutex::new(Vec::new()),
             send_attempts: Mutex::new(Vec::new()),
             source_send_error: Mutex::new(None),
-            send_error: Mutex::new(None),
         }
     }
 
@@ -422,12 +420,8 @@ impl MockVirtualUdpSocket {
         self.incoming_notify.notify_one();
     }
 
-    fn reject_source_sends_with(&self, kind: io::ErrorKind) {
-        *self.source_send_error.lock().unwrap() = Some(kind);
-    }
-
-    fn reject_sends_with(&self, kind: io::ErrorKind) {
-        *self.send_error.lock().unwrap() = Some(kind);
+    fn set_source_send_error(&self, kind: Option<io::ErrorKind>) {
+        *self.source_send_error.lock().unwrap() = kind;
     }
 
     fn sent(&self) -> Vec<(Vec<u8>, SocketAddr)> {
@@ -446,9 +440,6 @@ impl VirtualUdpSocket for MockVirtualUdpSocket {
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        if let Some(kind) = *self.send_error.lock().unwrap() {
-            return Err(io::Error::new(kind, "injected send failure"));
-        }
         self.sent.lock().unwrap().push((data.to_vec(), addr));
         Ok(data.len())
     }
@@ -1819,51 +1810,37 @@ async fn easy_tier_syn_sack_and_data_pin_received_destination_ip() {
 }
 
 #[tokio::test]
-async fn pinned_source_send_falls_back_on_source_error() {
-    for error_kind in [
-        io::ErrorKind::Unsupported,
-        io::ErrorKind::InvalidInput,
-        io::ErrorKind::NetworkUnreachable,
-        io::ErrorKind::AddrNotAvailable,
-        io::ErrorKind::NetworkDown,
-        io::ErrorKind::HostUnreachable,
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::Other,
-    ] {
-        let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
-        let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::1".parse().unwrap();
-        let conn_id = 0x1122_3344;
-        let magic = 0x0102_0304_0506_0708;
-        let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
-        socket.reject_source_sends_with(error_kind);
-        let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
-        socket.push_incoming(
-            new_syn_packet(conn_id, magic).into_bytes().to_vec(),
-            peer_addr,
-            Some(local_dst_ip),
-        );
+async fn pinned_source_sack_failure_cleans_up_and_allows_syn_retry() {
+    let local_addr = SocketAddr::from(([0, 0, 0, 0], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let local_dst_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let syn = new_syn_packet(0x1122_3344, 0x0102_0304_0506_0708).into_bytes();
+    let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+    let layer = UdpSessionLayer::new(socket.clone());
 
-        let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let sent = wait_for_sent(|| socket.sent(), 1).await;
-        assert_eq!(sent[0].1, peer_addr);
-        let attempts = socket.send_attempts();
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].2.src_ip, Some(local_dst_ip));
+    socket.set_source_send_error(Some(io::ErrorKind::InvalidInput));
+    socket.push_incoming(syn.to_vec(), peer_addr, Some(local_dst_ip));
+    let attempts = wait_for_send_attempts(|| socket.send_attempts(), 1).await;
+    assert_eq!(attempts[0].2.src_ip, Some(local_dst_ip));
+    assert!(socket.sent().is_empty());
+    assert_eq!(layer.active_session_count(), 0);
 
-        assert_eq!(session.send(b"payload").await.unwrap(), 7);
-        let sent = wait_for_sent(|| socket.sent(), 2).await;
-        assert_eq!(sent[1].1, peer_addr);
-        let attempts = wait_for_send_attempts(|| socket.send_attempts(), 2).await;
-        assert_eq!(attempts[1].2.src_ip, Some(local_dst_ip));
-    }
+    socket.set_source_send_error(None);
+    socket.push_incoming(syn.to_vec(), peer_addr, Some(local_dst_ip));
+    let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.peer_addr().unwrap(), peer_addr);
+    assert_eq!(layer.active_session_count(), 1);
+    assert_eq!(socket.sent().len(), 1);
+    let attempts = socket.send_attempts();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1], attempts[0]);
 }
 
 #[tokio::test]
-async fn pinned_source_fallback_failure_surfaces_and_closes_session() {
+async fn pinned_source_data_failure_surfaces_and_closes_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let local_dst_ip: IpAddr = "2001:db8::1".parse().unwrap();
@@ -1881,11 +1858,10 @@ async fn pinned_source_fallback_failure_surfaces_and_closes_session() {
         .await
         .unwrap()
         .unwrap();
-    socket.reject_source_sends_with(io::ErrorKind::NetworkUnreachable);
-    socket.reject_sends_with(io::ErrorKind::PermissionDenied);
+    socket.set_source_send_error(Some(io::ErrorKind::NetworkUnreachable));
 
     let err = session.send(b"payload").await.unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
 
     let mut buf = [0; 16];
     let err = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
@@ -2081,7 +2057,7 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
             ),
         ],
     ));
-    socket.reject_source_sends_with(io::ErrorKind::AddrNotAvailable);
+    socket.set_source_send_error(Some(io::ErrorKind::AddrNotAvailable));
     let stun_responder = Arc::new(MockVirtualUdpSocketFactory::new(13000));
     let layer = UdpSessionLayer::new_with_stun_responder(socket.clone(), stun_responder.clone());
 

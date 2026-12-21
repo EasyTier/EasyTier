@@ -92,10 +92,8 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
 
 /// Sends a UDP datagram, pinning `src_ip` when the socket supports source selection.
 ///
-/// Replies to datagrams received on a wildcard listener must leave from the
-/// local address the peer targeted. Pinned sends are best-effort: if the socket
-/// rejects the selected source for any reason, the send falls back once to the
-/// ordinary route-selected path.
+/// The peer identifies the session by its remote address. Retrying a failed
+/// pinned send with a route-selected source can change that address.
 pub(super) async fn send_to_with_pinned_source<S>(
     socket: &S,
     data: &[u8],
@@ -108,7 +106,7 @@ where
     let Some(src_ip) = src_ip else {
         return socket.send_to(data, addr).await;
     };
-    match socket
+    socket
         .send_to_with_meta(
             data,
             addr,
@@ -118,18 +116,6 @@ where
             },
         )
         .await
-    {
-        Ok(len) => Ok(len),
-        Err(err) => {
-            tracing::trace!(
-                ?err,
-                ?src_ip,
-                ?addr,
-                "udp source address selection failed, using route-selected source"
-            );
-            socket.send_to(data, addr).await
-        }
-    }
 }
 
 async fn recv_portable_datagram<S>(

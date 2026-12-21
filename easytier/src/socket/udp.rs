@@ -97,6 +97,11 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
             return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data);
         }
         if let Some(src_ip) = meta.src_ip {
+            // OHOS reports IPv6 destinations but cannot select an IPv6 source.
+            #[cfg(target_env = "ohos")]
+            if src_ip.is_ipv6() {
+                return self.socket.send_to(data, addr).await;
+            }
             return udp_src::send_to_with_src_ip(&self.socket, src_ip, addr, data).await;
         }
         self.socket.send_to(data, addr).await
