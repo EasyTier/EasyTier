@@ -387,6 +387,7 @@ struct MockVirtualUdpSocket {
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     send_attempts: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
     source_send_error: Mutex<Option<io::ErrorKind>>,
+    send_error: Mutex<Option<io::ErrorKind>>,
 }
 
 impl MockVirtualUdpSocket {
@@ -401,6 +402,7 @@ impl MockVirtualUdpSocket {
             sent: Mutex::new(Vec::new()),
             send_attempts: Mutex::new(Vec::new()),
             source_send_error: Mutex::new(None),
+            send_error: Mutex::new(None),
         }
     }
 
@@ -424,6 +426,10 @@ impl MockVirtualUdpSocket {
         *self.source_send_error.lock().unwrap() = Some(kind);
     }
 
+    fn reject_sends_with(&self, kind: io::ErrorKind) {
+        *self.send_error.lock().unwrap() = Some(kind);
+    }
+
     fn sent(&self) -> Vec<(Vec<u8>, SocketAddr)> {
         self.sent.lock().unwrap().clone()
     }
@@ -440,6 +446,9 @@ impl VirtualUdpSocket for MockVirtualUdpSocket {
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        if let Some(kind) = *self.send_error.lock().unwrap() {
+            return Err(io::Error::new(kind, "injected send failure"));
+        }
         self.sent.lock().unwrap().push((data.to_vec(), addr));
         Ok(data.len())
     }
@@ -1810,8 +1819,17 @@ async fn easy_tier_syn_sack_and_data_pin_received_destination_ip() {
 }
 
 #[tokio::test]
-async fn pinned_source_send_falls_back_when_platform_unsupported() {
-    for error_kind in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
+async fn pinned_source_send_falls_back_on_source_error() {
+    for error_kind in [
+        io::ErrorKind::Unsupported,
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::AddrNotAvailable,
+        io::ErrorKind::NetworkDown,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Other,
+    ] {
         let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
         let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
         let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::1".parse().unwrap();
@@ -1842,6 +1860,41 @@ async fn pinned_source_send_falls_back_when_platform_unsupported() {
         let attempts = wait_for_send_attempts(|| socket.send_attempts(), 2).await;
         assert_eq!(attempts[1].2.src_ip, Some(local_dst_ip));
     }
+}
+
+#[tokio::test]
+async fn pinned_source_fallback_failure_surfaces_and_closes_session() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let local_dst_ip: IpAddr = "2001:db8::1".parse().unwrap();
+    let conn_id = 0x1122_3344;
+    let magic = 0x0102_0304_0506_0708;
+    let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    socket.push_incoming(
+        new_syn_packet(conn_id, magic).into_bytes().to_vec(),
+        peer_addr,
+        Some(local_dst_ip),
+    );
+
+    let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    socket.reject_source_sends_with(io::ErrorKind::NetworkUnreachable);
+    socket.reject_sends_with(io::ErrorKind::PermissionDenied);
+
+    let err = session.send(b"payload").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let mut buf = [0; 16];
+    let err = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(socket.send_attempts().len(), 2);
+    assert_eq!(socket.sent().len(), 1);
 }
 
 #[tokio::test]
