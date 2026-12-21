@@ -99,6 +99,19 @@ pub struct SelectPunchListener {
 pub struct SelectPunchListenerResponse {
     pub listener_mapped_addr: SocketAddr,
     pub transaction_id: Option<u32>,
+    pub extra_listener_mapped_addrs: Vec<SocketAddr>,
+    pub supports_sym_observed_echo: bool,
+}
+
+pub(crate) const MAX_EXTRA_LISTENER_MAPPED_ADDRS: usize = 4;
+
+pub(crate) fn is_valid_hole_punch_extra_addr(primary: SocketAddr, candidate: SocketAddr) -> bool {
+    candidate != primary
+        && candidate.is_ipv4() == primary.is_ipv4()
+        && candidate.port() != 0
+        && !candidate.ip().is_unspecified()
+        && !candidate.ip().is_multicast()
+        && !matches!(candidate.ip(), IpAddr::V4(v4) if v4.is_broadcast())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +131,7 @@ pub struct SendPunchPacketHardSym {
     pub transaction_id: u32,
     pub port_index: u32,
     pub round: u32,
+    pub echo_observed_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +147,7 @@ pub struct SendPunchPacketEasySym {
     pub base_port_num: u32,
     pub max_port_num: u32,
     pub is_incremental: bool,
+    pub echo_observed_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +365,18 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
     ) -> anyhow::Result<UdpPunchSocket>;
+
+    async fn connect_with_hole_punch_socket(
+        &self,
+        socket: Arc<Self::Socket>,
+        remotes: &[SocketAddr],
+        _hole_punch_tid: Option<u32>,
+    ) -> anyhow::Result<UdpPunchSocket> {
+        let primary = *remotes
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("missing remote socket address"))?;
+        self.connect_with_socket(socket, primary).await
+    }
 }
 
 #[async_trait]

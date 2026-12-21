@@ -205,8 +205,14 @@ pub(super) type PendingUdpSessionConnects = DashMap<u32, PendingUdpSessionConnec
 pub(super) type UdpHolePunchObserverMap = DashMap<u32, UdpHolePunchObserverEntry>;
 
 #[derive(Debug)]
+pub(super) enum UdpHolePunchObserverSink {
+    First(Arc<watch::Sender<Option<SocketAddr>>>),
+    Many(Arc<mpsc::Sender<SocketAddr>>),
+}
+
+#[derive(Debug)]
 pub(super) struct UdpHolePunchObserverEntry {
-    pub(super) source: Arc<watch::Sender<Option<SocketAddr>>>,
+    pub(super) sink: UdpHolePunchObserverSink,
     // Only unclaimed listener-selection registrations expire here. Once an RPC
     // takes the observer, its guard owns cleanup through completion/cancellation.
     expires_at: Option<Instant>,
@@ -237,7 +243,7 @@ impl UdpHolePunchObserverRegistry {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 let (sender, _) = watch::channel(None);
                 entry.insert(UdpHolePunchObserverEntry {
-                    source: Arc::new(sender),
+                    sink: UdpHolePunchObserverSink::First(Arc::new(sender)),
                     expires_at: Some(Instant::now() + timeout),
                 });
                 Ok(())
@@ -272,14 +278,22 @@ impl UdpHolePunchObserverRegistry {
                         "UDP hole-punch registration expired",
                     ));
                 }
-                entry.get().source.clone()
+                match &entry.get().sink {
+                    UdpHolePunchObserverSink::First(sender) => sender.clone(),
+                    UdpHolePunchObserverSink::Many(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "UDP hole-punch transaction already observed",
+                        ));
+                    }
+                }
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 // Older clients select a listener without preparing a transaction.
                 let (sender, _) = watch::channel(None);
                 let sender = Arc::new(sender);
                 entry.insert(UdpHolePunchObserverEntry {
-                    source: sender.clone(),
+                    sink: UdpHolePunchObserverSink::First(sender.clone()),
                     expires_at: None,
                 });
                 sender
@@ -290,6 +304,36 @@ impl UdpHolePunchObserverRegistry {
             observers: self.observers.clone(),
             sender: Arc::downgrade(&sender),
             source: sender.subscribe(),
+        })
+    }
+
+    pub fn observe_many(
+        &self,
+        transaction_id: u32,
+        capacity: usize,
+    ) -> io::Result<UdpHolePunchSourceStream> {
+        self.ensure_running()?;
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let sender = Arc::new(tx);
+        match self.observers.entry(transaction_id) {
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(UdpHolePunchObserverEntry {
+                    sink: UdpHolePunchObserverSink::Many(sender.clone()),
+                    expires_at: None,
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "UDP hole-punch transaction already observed",
+                ));
+            }
+        }
+        Ok(UdpHolePunchSourceStream {
+            transaction_id,
+            observers: self.observers.clone(),
+            sender: Arc::downgrade(&sender),
+            rx,
         })
     }
 }
@@ -327,7 +371,31 @@ impl UdpHolePunchObserver {
 impl Drop for UdpHolePunchObserver {
     fn drop(&mut self) {
         self.observers.remove_if(&self.transaction_id, |_, entry| {
-            self.sender.ptr_eq(&Arc::downgrade(&entry.source))
+            matches!(&entry.sink, UdpHolePunchObserverSink::First(source) if self.sender.ptr_eq(&Arc::downgrade(source)))
+        });
+    }
+}
+
+/// Observes all incoming valid hole-punch sources for one active transaction.
+/// Dropping the stream unregisters it from the socket's receive loop.
+#[derive(Debug)]
+pub struct UdpHolePunchSourceStream {
+    pub(super) transaction_id: u32,
+    pub(super) observers: Arc<UdpHolePunchObserverMap>,
+    pub(super) sender: Weak<mpsc::Sender<SocketAddr>>,
+    pub(super) rx: mpsc::Receiver<SocketAddr>,
+}
+
+impl UdpHolePunchSourceStream {
+    pub async fn recv(&mut self) -> Option<SocketAddr> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for UdpHolePunchSourceStream {
+    fn drop(&mut self) {
+        self.observers.remove_if(&self.transaction_id, |_, entry| {
+            matches!(&entry.sink, UdpHolePunchObserverSink::Many(tx) if self.sender.ptr_eq(&Arc::downgrade(tx)))
         });
     }
 }
@@ -362,7 +430,8 @@ pub(super) struct UdpSessionRegistryEntry {
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingUdpSessionConnect {
-    pub(super) expected_addr: SocketAddr,
+    pub(super) expected_addrs: Vec<SocketAddr>,
+    pub(super) hole_punch_tid: Option<u32>,
     pub(super) magic: u64,
     pub(super) session_key: Arc<StdMutex<Option<UdpSessionKey>>>,
     pub(super) entry: UdpSessionRegistryEntry,
