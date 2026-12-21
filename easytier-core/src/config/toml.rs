@@ -662,11 +662,21 @@ impl TomlConfig {
         config_str: &str,
     ) -> Result<Self, anyhow::Error> {
         let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
-            // The normal diagnostic includes the source line, including any password.
-            if err.message().contains("socks5_proxy") {
-                return anyhow::anyhow!(
-                    "failed to load config from {source_name}: {}",
+            // 未闭合的字符串可能只报告文件末尾, 错误消息也不一定包含字段名.
+            // 两种诊断模式都不能回显原文, 也不能把含原文的错误保留在错误链里.
+            if config_str.contains("socks5_proxy") || err.message().contains("socks5_proxy") {
+                let location = err
+                    .span()
+                    .and_then(|span| config_str.get(..span.start))
+                    .map(|prefix| format!(":{}", prefix.matches('\n').count() + 1))
+                    .unwrap_or_default();
+                let detail = if err.message().contains('@') {
+                    "invalid configuration (socks5_proxy redacted)"
+                } else {
                     err.message()
+                };
+                return anyhow::anyhow!(
+                    "failed to parse config TOML from {source_name}{location}: {detail}"
                 );
             }
             let message = format_toml_parse_error(source_name, config_str, &err);

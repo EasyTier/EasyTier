@@ -1,18 +1,20 @@
-#![cfg(feature = "management")]
-
+use easytier_core::config::toml::TomlConfig;
+#[cfg(feature = "management")]
 use easytier_core::{
     config::{
         api::network_config_from_toml,
         api_input::{NetworkConfig, NetworkConfigExt},
         gateway::GatewayRuntimeConfig,
-        toml::{ConfigLoader, TomlConfig},
+        toml::ConfigLoader,
     },
     instance::CoreInstanceConfig,
 };
+#[cfg(feature = "management")]
 use prost::Message;
 
 const PROXY: &str = "socks5://alice:p%40ss%3Aword@127.0.0.1:10001";
 
+#[cfg(feature = "management")]
 fn gateway(config: &TomlConfig) -> GatewayRuntimeConfig {
     CoreInstanceConfig::from_toml(config)
         .unwrap()
@@ -21,6 +23,28 @@ fn gateway(config: &TomlConfig) -> GatewayRuntimeConfig {
         .gateway
 }
 
+#[test]
+fn malformed_socks5_toml_does_not_echo_credentials() {
+    for line in [
+        format!("socks5_proxy = \"{PROXY}"),
+        format!("'socks5_proxy' = '{PROXY}' trailing"),
+        format!("socks5_proxy = \"\"\"\n{PROXY}"),
+    ] {
+        let input = format!("hostname = 'node'\n{line}");
+        let error = TomlConfig::new_from_str_with_source("proxy.toml", &input).unwrap_err();
+        assert!(error.to_string().contains("proxy.toml"));
+        for diagnostic in [
+            error.to_string(),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(!diagnostic.contains("alice"));
+            assert!(!diagnostic.contains("p%40ss%3Aword"));
+        }
+    }
+}
+
+#[cfg(feature = "management")]
 #[test]
 fn socks5_structured_edits_preserve_runtime_bind_and_authentication() {
     let original = TomlConfig::new_from_str(&format!("socks5_proxy = '{PROXY}'")).unwrap();
@@ -55,6 +79,7 @@ fn socks5_structured_edits_preserve_runtime_bind_and_authentication() {
     }
 }
 
+#[cfg(feature = "management")]
 #[test]
 fn socks5_invalid_url_never_falls_back_to_anonymous_port() {
     let mut config = network_config_from_toml(&TomlConfig::default());
