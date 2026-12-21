@@ -1,10 +1,10 @@
 use std::{
     collections::VecDeque,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc, Mutex, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -380,10 +380,13 @@ async fn udp_session_listener_reports_bound_local_addr_before_accept() {
 struct MockVirtualUdpSocket {
     local_addr: SocketAddr,
     incoming: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+    incoming_dst_ips: Mutex<VecDeque<Option<IpAddr>>>,
+    incoming_notify: tokio::sync::Notify,
+    wait_on_empty: bool,
     recv_capacities: Mutex<Vec<usize>>,
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     send_attempts: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
-    reject_preferred_source: AtomicBool,
+    source_send_error: Mutex<Option<io::ErrorKind>>,
 }
 
 impl MockVirtualUdpSocket {
@@ -391,11 +394,34 @@ impl MockVirtualUdpSocket {
         Self {
             local_addr,
             incoming: Mutex::new(incoming.into()),
+            incoming_dst_ips: Mutex::new(VecDeque::new()),
+            incoming_notify: tokio::sync::Notify::new(),
+            wait_on_empty: false,
             recv_capacities: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             send_attempts: Mutex::new(Vec::new()),
-            reject_preferred_source: AtomicBool::new(false),
+            source_send_error: Mutex::new(None),
         }
+    }
+
+    fn new_waiting(local_addr: SocketAddr) -> Self {
+        let mut socket = Self::new(local_addr, Vec::new());
+        socket.wait_on_empty = true;
+        socket
+    }
+
+    fn push_incoming(&self, data: Vec<u8>, remote_addr: SocketAddr, dst_ip: Option<IpAddr>) {
+        {
+            let mut incoming = self.incoming.lock().unwrap();
+            let mut dst_ips = self.incoming_dst_ips.lock().unwrap();
+            incoming.push_back((data, remote_addr));
+            dst_ips.push_back(dst_ip);
+        }
+        self.incoming_notify.notify_one();
+    }
+
+    fn reject_source_sends_with(&self, kind: io::ErrorKind) {
+        *self.source_send_error.lock().unwrap() = Some(kind);
     }
 
     fn sent(&self) -> Vec<(Vec<u8>, SocketAddr)> {
@@ -428,24 +454,46 @@ impl VirtualUdpSocket for MockVirtualUdpSocket {
             .lock()
             .unwrap()
             .push((data.to_vec(), addr, meta));
-        if meta.src_ip.is_some() && self.reject_preferred_source.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "injected preferred source failure",
-            ));
+        if meta.src_ip.is_some()
+            && let Some(kind) = *self.source_send_error.lock().unwrap()
+        {
+            return Err(io::Error::new(kind, "injected source address failure"));
         }
         self.send_to(data, addr).await
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.recv_capacities.lock().unwrap().push(buf.len());
-        let (data, remote_addr) =
-            self.incoming.lock().unwrap().pop_front().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "no incoming datagram")
-            })?;
-        let len = data.len().min(buf.len());
-        buf[..len].copy_from_slice(&data[..len]);
+        let (len, remote_addr, _) = self.recv_from_with_meta(buf).await?;
         Ok((len, remote_addr))
+    }
+
+    async fn recv_from_with_meta(
+        &self,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
+        self.recv_capacities.lock().unwrap().push(buf.len());
+        loop {
+            let next = {
+                let mut incoming = self.incoming.lock().unwrap();
+                let mut dst_ips = self.incoming_dst_ips.lock().unwrap();
+                incoming.pop_front().map(|(data, remote_addr)| {
+                    let dst_ip = dst_ips.pop_front().flatten();
+                    (data, remote_addr, dst_ip)
+                })
+            };
+            if let Some((data, remote_addr, dst_ip)) = next {
+                let len = data.len().min(buf.len());
+                buf[..len].copy_from_slice(&data[..len]);
+                return Ok((len, remote_addr, UdpSocketRecvMeta { dst_ip }));
+            }
+            if !self.wait_on_empty {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "no incoming datagram",
+                ));
+            }
+            self.incoming_notify.notified().await;
+        }
     }
 }
 
@@ -807,6 +855,7 @@ where
         socket,
         local_addr,
         key.peer_addr,
+        None,
         UdpSessionKind::EasyTierMux,
         UdpSessionCodec::EasyTierData {
             conn_id: key.conn_id,
@@ -834,10 +883,40 @@ where
     .unwrap()
 }
 
+async fn wait_for_send_attempts<F>(
+    mut attempts: F,
+    min_len: usize,
+) -> Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>
+where
+    F: FnMut() -> Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>,
+{
+    tokio::time::timeout(Duration::from_secs(1), async move {
+        loop {
+            let packets = attempts();
+            if packets.len() >= min_len {
+                return packets;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 fn wireguard_transport_packet(payload: &[u8]) -> Vec<u8> {
     let mut packet = vec![0; 32.max(4 + payload.len())];
     packet[..4].copy_from_slice(&4u32.to_le_bytes());
     packet[4..4 + payload.len()].copy_from_slice(payload);
+    packet
+}
+
+fn quic_initial_packet() -> Vec<u8> {
+    let mut packet = vec![0u8; 1200];
+    packet[0] = 0xC0;
+    packet[1..5].copy_from_slice(&1u32.to_be_bytes());
+    packet[5] = 8;
+    packet[6..14].copy_from_slice(b"dcid0000");
+    packet[16] = 0x3f;
     packet
 }
 
@@ -1616,6 +1695,7 @@ async fn udp_session_layer_accepts_syn_and_sends_sack() {
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
         shutdown_rx,
     );
 
@@ -1659,6 +1739,7 @@ async fn duplicate_syn_sack_send_failure_closes_existing_session() {
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
         session_shutdown_rx,
     );
 
@@ -1669,6 +1750,211 @@ async fn duplicate_syn_sack_send_failure_closes_existing_session() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert!(!sessions.contains_key(&key));
+}
+
+#[tokio::test]
+async fn easy_tier_syn_sack_and_data_pin_received_destination_ip() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::1".parse().unwrap();
+    let duplicate_dst_ip: IpAddr = "2001:db8::2".parse().unwrap();
+    let conn_id = 0x1122_3344;
+    let magic = 0x0102_0304_0506_0708;
+    let syn = new_syn_packet(conn_id, magic).into_bytes().to_vec();
+    let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    socket.push_incoming(syn.clone(), peer_addr, Some(local_dst_ip));
+
+    let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let attempts = socket.send_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].1, peer_addr);
+    assert_eq!(
+        attempts[0].2,
+        UdpSocketSendMeta {
+            src_ip: Some(local_dst_ip),
+            src_ifindex: None,
+        }
+    );
+    let sack = parse_udp_session_datagram(BytesMut::from(attempts[0].0.as_slice()), false)
+        .expect("sent datagram should be sack");
+    assert_eq!(
+        sack.udp_tunnel_header().unwrap().msg_type,
+        UdpPacketType::Sack as u8
+    );
+
+    assert_eq!(session.send(b"payload").await.unwrap(), 7);
+    let attempts = wait_for_send_attempts(|| socket.send_attempts(), 2).await;
+    assert_eq!(attempts[1].1, peer_addr);
+    assert_eq!(
+        attempts[1].2,
+        UdpSocketSendMeta {
+            src_ip: Some(local_dst_ip),
+            src_ifindex: None,
+        }
+    );
+
+    socket.push_incoming(syn, peer_addr, Some(duplicate_dst_ip));
+    let attempts = wait_for_send_attempts(|| socket.send_attempts(), 3).await;
+    assert_eq!(attempts[2].1, peer_addr);
+    assert_eq!(
+        attempts[2].2,
+        UdpSocketSendMeta {
+            src_ip: Some(duplicate_dst_ip),
+            src_ifindex: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn pinned_source_send_falls_back_when_platform_unsupported() {
+    for error_kind in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+        let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::1".parse().unwrap();
+        let conn_id = 0x1122_3344;
+        let magic = 0x0102_0304_0506_0708;
+        let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+        socket.reject_source_sends_with(error_kind);
+        let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+        socket.push_incoming(
+            new_syn_packet(conn_id, magic).into_bytes().to_vec(),
+            peer_addr,
+            Some(local_dst_ip),
+        );
+
+        let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = wait_for_sent(|| socket.sent(), 1).await;
+        assert_eq!(sent[0].1, peer_addr);
+        let attempts = socket.send_attempts();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].2.src_ip, Some(local_dst_ip));
+
+        assert_eq!(session.send(b"payload").await.unwrap(), 7);
+        let sent = wait_for_sent(|| socket.sent(), 2).await;
+        assert_eq!(sent[1].1, peer_addr);
+        let attempts = wait_for_send_attempts(|| socket.send_attempts(), 2).await;
+        assert_eq!(attempts[1].2.src_ip, Some(local_dst_ip));
+    }
+}
+
+#[tokio::test]
+async fn sessions_without_received_destination_ip_use_plain_send() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let conn_id = 0x1122_3344;
+    let magic = 0x0102_0304_0506_0708;
+    let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    socket.push_incoming(
+        new_syn_packet(conn_id, magic).into_bytes().to_vec(),
+        peer_addr,
+        None,
+    );
+
+    let session = tokio::time::timeout(Duration::from_secs(1), layer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.send(b"payload").await.unwrap(), 7);
+    let sent = wait_for_sent(|| socket.sent(), 2).await;
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|(_, addr)| *addr == peer_addr));
+    assert!(
+        socket.send_attempts().is_empty(),
+        "datagrams without a received destination IP use plain send"
+    );
+}
+
+#[tokio::test]
+async fn active_connect_pins_sack_destination_ip_for_session_data() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::2".parse().unwrap();
+    let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let connect = tokio::spawn({
+        let layer = layer.clone();
+        async move { layer.connect(peer_addr).await }
+    });
+    let sent = wait_for_sent(|| socket.sent(), 1).await;
+    let syn = parse_udp_session_datagram(BytesMut::from(sent[0].0.as_slice()), false)
+        .expect("first sent datagram should be syn");
+    let header = syn.udp_tunnel_header().unwrap();
+    assert_eq!(header.msg_type, UdpPacketType::Syn as u8);
+    let conn_id = header.conn_id.get();
+    let magic = u64::from_le_bytes(syn.udp_payload()[..8].try_into().unwrap());
+    socket.push_incoming(
+        new_sack_packet(conn_id, magic).into_bytes().to_vec(),
+        peer_addr,
+        Some(local_dst_ip),
+    );
+
+    let session = tokio::time::timeout(Duration::from_secs(1), connect)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.kind(), UdpSessionKind::EasyTierMux);
+    assert_eq!(session.send(b"payload").await.unwrap(), 7);
+    let attempts = wait_for_send_attempts(|| socket.send_attempts(), 1).await;
+    assert_eq!(attempts[0].1, peer_addr);
+    assert_eq!(
+        attempts[0].2,
+        UdpSocketSendMeta {
+            src_ip: Some(local_dst_ip),
+            src_ifindex: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn accepted_classified_sessions_pin_first_datagram_destination_ip() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let local_dst_ip: IpAddr = "2409:8a20:38c1:65b0::3".parse().unwrap();
+    let other_dst_ip: IpAddr = "2001:db8::9".parse().unwrap();
+    for (protocol, initial) in [
+        (
+            UdpSessionProtocol::WireGuard,
+            wireguard_transport_packet(b"wg-inbound"),
+        ),
+        (UdpSessionProtocol::Quic, quic_initial_packet()),
+    ] {
+        let socket = Arc::new(MockVirtualUdpSocket::new_waiting(local_addr));
+        let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+        layer.enable_classified_accept(protocol).unwrap();
+        socket.push_incoming(initial.clone(), peer_addr, Some(local_dst_ip));
+
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            layer.accept_classified_session(protocol),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        socket.push_incoming(initial, peer_addr, Some(other_dst_ip));
+        let mut buf = [0u8; 2048];
+        accepted.recv(&mut buf).await.unwrap();
+        accepted.recv(&mut buf).await.unwrap();
+
+        assert_eq!(accepted.send(b"reply").await.unwrap(), 5);
+        let attempts = wait_for_send_attempts(|| socket.send_attempts(), 1).await;
+        assert_eq!(attempts[0].1, peer_addr);
+        assert_eq!(
+            attempts[0].2,
+            UdpSocketSendMeta {
+                src_ip: Some(local_dst_ip),
+                src_ifindex: None,
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -1696,6 +1982,7 @@ async fn full_accept_queue_does_not_block_udp_session_recv_loop() {
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
         shutdown_rx,
     );
 
@@ -1741,9 +2028,7 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
             ),
         ],
     ));
-    socket
-        .reject_preferred_source
-        .store(true, Ordering::Relaxed);
+    socket.reject_source_sends_with(io::ErrorKind::AddrNotAvailable);
     let stun_responder = Arc::new(MockVirtualUdpSocketFactory::new(13000));
     let layer = UdpSessionLayer::new_with_stun_responder(socket.clone(), stun_responder.clone());
 
@@ -1986,6 +2271,7 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
         actual_addr,
         conn_id,
         &new_sack_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
     );
     assert!(
         dispatch_data_packet(
@@ -2003,7 +2289,13 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
     assert!(pending_connects.is_empty());
     assert_eq!(*session_key.lock().unwrap(), Some(actual_key));
     sack_rx.changed().await.unwrap();
-    assert_eq!(*sack_rx.borrow_and_update(), Some(actual_addr));
+    assert_eq!(
+        *sack_rx.borrow_and_update(),
+        Some(UdpSessionSack {
+            recv_addr: actual_addr,
+            dst_ip: None,
+        })
+    );
 
     let payload = futures::StreamExt::next(&mut incoming_rx)
         .await
@@ -2047,6 +2339,7 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
         first_addr,
         conn_id,
         &new_sack_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
     );
     dispatch_sack_packet(
         &sessions,
@@ -2054,6 +2347,7 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
         replay_addr,
         conn_id,
         &new_sack_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
     );
 
     assert!(sessions.contains_key(&first_key));
@@ -2061,7 +2355,13 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
     assert!(!sessions.contains_key(&replay_key));
     assert_eq!(*session_key.lock().unwrap(), Some(first_key));
     sack_rx.changed().await.unwrap();
-    assert_eq!(*sack_rx.borrow_and_update(), Some(first_addr));
+    assert_eq!(
+        *sack_rx.borrow_and_update(),
+        Some(UdpSessionSack {
+            recv_addr: first_addr,
+            dst_ip: None,
+        })
+    );
 }
 
 #[tokio::test]
@@ -2095,6 +2395,7 @@ async fn stale_sack_after_pending_removal_does_not_register_session() {
         actual_addr,
         conn_id,
         &new_sack_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
     );
 
     assert!(sessions.is_empty());
@@ -2132,6 +2433,7 @@ async fn sack_after_connect_receiver_drop_removes_registered_session() {
         actual_addr,
         conn_id,
         &new_sack_packet(conn_id, magic),
+        UdpSocketRecvMeta::default(),
     );
 
     assert!(sessions.is_empty());
