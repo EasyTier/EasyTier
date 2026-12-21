@@ -120,11 +120,17 @@ vi.mock('primevue', async () => {
     },
     setup(props, { expose }) {
       expose({ toggle: vi.fn() })
-      return () => h('div', { 'data-stub': 'menu' }, (props.model ?? []).map((item: any) => h('button', {
-        type: 'button',
-        'data-menu': typeof item.label === 'function' ? item.label() : item.label,
-        onClick: () => item.command?.(),
-      })))
+      return () => h('div', { 'data-stub': 'menu' }, (props.model ?? []).map((item: any) => {
+        const disabled = typeof item.disabled === 'function' ? item.disabled() : Boolean(item.disabled)
+        return h('button', {
+          type: 'button',
+          disabled,
+          'data-menu': typeof item.label === 'function' ? item.label() : item.label,
+          onClick: () => {
+            if (!disabled) item.command?.()
+          },
+        })
+      }))
     },
   })
 
@@ -336,6 +342,57 @@ describe('RemoteManagement config import/export', () => {
         severity: 'success',
         summary: 'Import Success',
       }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('serializes native import and export dialogs while one is pending', async () => {
+    ;(window as any).__TAURI_INTERNALS__ = {}
+    let resolveOpen!: (value: string | null) => void
+    const pendingOpen = new Promise<string | null>((resolve) => {
+      resolveOpen = resolve
+    })
+    vi.mocked(open).mockReturnValue(pendingOpen as any)
+    vi.mocked(readTextFile).mockResolvedValue('toml-content')
+    const api = makeRemoteApi()
+    const wrapper = mountRemoteManagement(api)
+
+    try {
+      await settleRemoteManagement()
+
+      const importButton = wrapper.find('button[data-label="web.device_management.import_config"]')
+      expect(importButton.attributes('disabled')).toBeUndefined()
+
+      await importButton.trigger('click')
+      await flushPromises()
+
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(importButton.attributes('disabled')).toBeDefined()
+
+      const exportItem = wrapper.find('button[data-menu="web.device_management.export_config"]')
+      expect(exportItem.attributes('disabled')).toBeDefined()
+      await exportItem.trigger('click')
+      await importButton.trigger('click')
+      await flushPromises()
+
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(save).not.toHaveBeenCalled()
+      expect(api.generate_config).not.toHaveBeenCalled()
+
+      resolveOpen('/tmp/imported.toml')
+      await flushPromises()
+
+      expect(readTextFile).toHaveBeenCalledWith('/tmp/imported.toml')
+      expect(api.parse_config).toHaveBeenCalledWith('toml-content')
+      expect(toastAdd).toHaveBeenCalledWith(expect.objectContaining({
+        severity: 'success',
+        summary: 'Import Success',
+      }))
+      expect(importButton.attributes('disabled')).toBeUndefined()
+      expect(
+        wrapper.find('button[data-menu="web.device_management.export_config"]').attributes('disabled'),
+      ).toBeUndefined()
     } finally {
       wrapper.unmount()
     }

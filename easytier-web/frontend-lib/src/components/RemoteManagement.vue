@@ -26,6 +26,9 @@ const emits = defineEmits(['update']);
 const toast = useToast();
 
 const configFile = ref();
+// Native open/save dialogs share a single callback slot on iOS, so only one
+// import/export dialog may be in flight at a time.
+const nativeDialogPending = ref(false);
 
 const curNetworkInfo = ref<NetworkTypes.NetworkInstance | null>(null);
 
@@ -340,13 +343,19 @@ const exportConfig = async () => {
         return;
     }
 
+    const native = isTauriRuntime();
+    if (native) {
+        if (nativeDialogPending.value) return;
+        nativeDialogPending.value = true;
+    }
+
     try {
         const { instance_id, ...networkConfig } = await props.api.get_network_config(instanceId.value!);
         let { toml_config: tomlConfig, error } = await props.api.generate_config(networkConfig as NetworkTypes.NetworkConfig);
         if (error) {
             throw { response: { data: error } };
         }
-        if (isTauriRuntime()) {
+        if (native) {
             const savedPath = await saveTomlFile(instanceId.value + '.toml', tomlConfig ?? '');
             if (!savedPath) return;
             toast.add({ severity: 'success', summary: t("web.common.success"), detail: t("web.device_management.config_exported"), life: 2000 });
@@ -357,6 +366,8 @@ const exportConfig = async () => {
         console.error(e);
         toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to export network config, error: ' + formatError(e), life: 2000 });
         return;
+    } finally {
+        if (native) nativeDialogPending.value = false;
     }
 }
 
@@ -380,6 +391,9 @@ const importConfig = async () => {
         return;
     }
 
+    if (nativeDialogPending.value) return;
+    nativeDialogPending.value = true;
+
     try {
         const tomlConfig = await openTomlFile();
         if (!tomlConfig) return;
@@ -387,6 +401,8 @@ const importConfig = async () => {
     } catch (error) {
         console.error(error);
         toast.add({ severity: 'error', summary: 'Error', detail: 'Config file import error: ' + formatError(error), life: 2000 });
+    } finally {
+        nativeDialogPending.value = false;
     }
 }
 
@@ -460,6 +476,7 @@ const actionMenu: Ref<MenuItem[]> = ref([
     {
         label: () => t('web.device_management.export_config'),
         icon: 'pi pi-download',
+        disabled: () => nativeDialogPending.value,
         command: () => exportConfig()
     },
     {
@@ -602,7 +619,7 @@ onUnmounted(() => {
                     <Button @click="showConfigEditDialog = true" icon="pi pi-file-edit"
                         :label="t('web.device_management.edit_as_file')" iconPos="left" severity="secondary" />
                     <Button @click="importConfig" icon="pi pi-upload" :label="t('web.device_management.import_config')"
-                        iconPos="left" severity="help" />
+                        :disabled="nativeDialogPending" iconPos="left" severity="help" />
                     <Button v-if="networkIsDisabled" @click="saveNetworkConfig" :disabled="!currentNetworkConfig"
                         icon="pi pi-save" :label="t('web.device_management.save_config')" iconPos="left"
                         severity="success" />
