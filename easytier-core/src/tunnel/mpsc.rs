@@ -29,7 +29,7 @@ pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 
 struct QueuedPacket {
     packet: ZCPacket,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: OwnedSemaphorePermit,
     enqueued_at: Option<Instant>,
 }
 
@@ -54,170 +54,182 @@ fn can_expire(packet: &ZCPacket) -> bool {
 
 #[derive(Clone)]
 pub struct MpscTunnelSender {
+    // Tokio allocates blocks of 32 entries on 64-bit targets even for an
+    // eight-slot heartbeat queue. Keep only pointers in low-rate queues.
+    control: Sender<Box<ZCPacket>>,
+    connection: Option<ConnectionSender>,
+}
+
+#[derive(Clone)]
+struct ConnectionSender {
     sender: Sender<QueuedPacket>,
-    heartbeat: Option<Sender<QueuedPacket>>,
-    base_slots: Option<Arc<Semaphore>>,
+    base_slots: Arc<Semaphore>,
     network_slots: Option<Arc<Semaphore>>,
-    max_queue_delay_us: Option<Arc<AtomicU32>>,
+    max_queue_delay_us: Arc<AtomicU32>,
 }
 
 impl MpscTunnelSender {
+    pub(crate) fn control_channel(capacity: usize) -> (Self, Receiver<Box<ZCPacket>>) {
+        let (control, rx) = channel(capacity);
+        (
+            Self {
+                control,
+                connection: None,
+            },
+            rx,
+        )
+    }
+
     pub(crate) fn set_network_slots(&mut self, slots: Arc<Semaphore>) {
-        self.network_slots = Some(slots);
+        if let Some(connection) = &mut self.connection {
+            connection.network_slots = Some(slots);
+        }
     }
 
     pub(crate) fn set_max_queue_delay_us(&self, delay: u32) {
-        if let Some(max_queue_delay_us) = &self.max_queue_delay_us {
-            max_queue_delay_us.store(delay, Ordering::Relaxed);
+        if let Some(connection) = &self.connection {
+            connection
+                .max_queue_delay_us
+                .store(delay, Ordering::Relaxed);
         }
     }
 
-    fn prepare(
-        &self,
-        packet: ZCPacket,
-    ) -> Result<(&Sender<QueuedPacket>, QueuedPacket), TunnelError> {
-        if let Some(heartbeat) = &self.heartbeat
-            && is_heartbeat(&packet)
-        {
-            return Ok((
-                heartbeat,
-                QueuedPacket {
-                    packet,
-                    _slot: None,
-                    enqueued_at: None,
-                },
-            ));
-        }
-        if self.sender.is_closed() {
-            return Err(TunnelError::Shutdown);
-        }
-        let slot = if let Some(base_slots) = &self.base_slots {
-            Some(
-                base_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .ok()
-                    .or_else(|| {
-                        self.network_slots
-                            .as_ref()?
-                            .clone()
-                            .try_acquire_owned()
-                            .ok()
-                    })
-                    .ok_or(TunnelError::BufferFull)?,
-            )
-        } else {
-            None
-        };
-        let enqueued_at = (slot.is_some() && can_expire(&packet)).then(Instant::now);
-        Ok((
-            &self.sender,
-            QueuedPacket {
-                packet,
-                _slot: slot,
-                enqueued_at,
-            },
-        ))
+    fn ordinary_queue(&self, packet: &ZCPacket) -> Option<&ConnectionSender> {
+        self.connection.as_ref().filter(|_| !is_heartbeat(packet))
     }
 
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        let (sender, item) = self.prepare(item)?;
-        match sender.try_send(item) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(item)) => {
-                sender.send(item).await.map_err(|_| TunnelError::Shutdown)
-            }
-            Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
+        if let Some(conn) = self.ordinary_queue(&item) {
+            send(&conn.sender, conn.prepare(item)?).await
+        } else {
+            send(&self.control, Box::new(item)).await
         }
     }
 
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        let (sender, item) = self.prepare(item)?;
-        sender.try_send(item).map_err(|e| match e {
-            TrySendError::Full(_) => TunnelError::BufferFull,
-            TrySendError::Closed(_) => TunnelError::Shutdown,
-        })
+        if let Some(conn) = self.ordinary_queue(&item) {
+            try_send(&conn.sender, conn.prepare(item)?)
+        } else {
+            try_send(&self.control, Box::new(item))
+        }
     }
 
     pub(crate) fn should_yield_after_send(&self) -> bool {
-        self.sender.max_capacity() - self.sender.capacity() == ORDINARY_QUEUE_CAPACITY
+        let queued = self.connection.as_ref().map_or_else(
+            || self.control.max_capacity() - self.control.capacity(),
+            |conn| conn.sender.max_capacity() - conn.sender.capacity(),
+        );
+        queued == ORDINARY_QUEUE_CAPACITY
     }
+}
+
+impl ConnectionSender {
+    fn prepare(&self, packet: ZCPacket) -> Result<QueuedPacket, TunnelError> {
+        if self.sender.is_closed() {
+            return Err(TunnelError::Shutdown);
+        }
+        let slot = self
+            .base_slots
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .or_else(|| {
+                self.network_slots
+                    .as_ref()?
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+            })
+            .ok_or(TunnelError::BufferFull)?;
+        let enqueued_at = can_expire(&packet).then(Instant::now);
+        Ok(QueuedPacket {
+            packet,
+            _slot: slot,
+            enqueued_at,
+        })
+    }
+}
+
+async fn send<T>(sender: &Sender<T>, item: T) -> Result<(), TunnelError> {
+    match sender.try_send(item) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(item)) => sender.send(item).await.map_err(|_| TunnelError::Shutdown),
+        Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
+    }
+}
+
+fn try_send<T>(sender: &Sender<T>, item: T) -> Result<(), TunnelError> {
+    sender.try_send(item).map_err(|e| match e {
+        TrySendError::Full(_) => TunnelError::BufferFull,
+        TrySendError::Closed(_) => TunnelError::Shutdown,
+    })
 }
 
 /// Only connection writers expand batches. Internal RPC rings keep one entry
 /// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
 pub(crate) struct MpscTunnelReceiver {
+    // Non-connection tunnels use this queue exclusively. Connections use it for
+    // Ping/Pong only, with priority over the ordinary packet queue.
+    control: Receiver<Box<ZCPacket>>,
+    connection: Option<ConnectionReceiver>,
+}
+
+struct ConnectionReceiver {
     receiver: Receiver<QueuedPacket>,
-    heartbeat: Option<Receiver<QueuedPacket>>,
-    max_queue_delay_us: Option<Arc<AtomicU32>>,
+    max_queue_delay_us: Arc<AtomicU32>,
     pending: std::vec::IntoIter<ZCPacket>,
 }
 
 impl MpscTunnelReceiver {
     pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
-        let (sender, receiver) = channel(if connection {
-            ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS
+        let (mut tx, rx) = MpscTunnelSender::control_channel(if connection {
+            8
         } else {
             ORDINARY_QUEUE_CAPACITY
         });
-        let (heartbeat_tx, heartbeat_rx) = if connection {
-            let (tx, rx) = channel(8);
-            (Some(tx), Some(rx))
+        let (sender, receiver) = if connection {
+            let (sender, receiver) = channel(ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS);
+            let max_queue_delay_us = Arc::new(AtomicU32::new(0));
+            (
+                Some(ConnectionSender {
+                    sender,
+                    base_slots: Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY)),
+                    network_slots: None,
+                    max_queue_delay_us: max_queue_delay_us.clone(),
+                }),
+                Some(ConnectionReceiver {
+                    receiver,
+                    max_queue_delay_us,
+                    pending: Vec::new().into_iter(),
+                }),
+            )
         } else {
             (None, None)
         };
-        let max_queue_delay_us = connection.then(|| Arc::new(AtomicU32::new(0)));
+        tx.connection = sender;
         (
-            MpscTunnelSender {
-                sender,
-                heartbeat: heartbeat_tx,
-                base_slots: connection.then(|| Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY))),
-                network_slots: None,
-                max_queue_delay_us: max_queue_delay_us.clone(),
-            },
+            tx,
             Self {
-                receiver,
-                heartbeat: heartbeat_rx,
-                max_queue_delay_us,
-                pending: Vec::new().into_iter(),
+                control: rx,
+                connection: receiver,
             },
         )
     }
 
-    fn dequeue(&mut self, queued: QueuedPacket) -> Option<ZCPacket> {
-        if let Some(enqueued_at) = queued.enqueued_at
-            && let Some(max_queue_delay_us) = &self.max_queue_delay_us
-        {
-            let limit_us = max_queue_delay_us.load(Ordering::Relaxed);
-            let age = enqueued_at.elapsed();
-            if limit_us != 0 && age > Duration::from_micros(limit_us.into()) {
-                tracing::trace!(?age, limit_us, "dropping expired peer send packet");
-                return None;
-            }
-        }
-
-        let QueuedPacket { mut packet, .. } = queued;
-        if self.heartbeat.is_some() {
-            self.pending = packet.take_batch();
-        }
-        Some(packet)
-    }
-
     fn try_recv(&mut self) -> Option<ZCPacket> {
         loop {
-            if let Some(heartbeat) = &mut self.heartbeat
-                && let Ok(packet) = heartbeat.try_recv()
-            {
-                return Some(packet.packet);
+            if let Ok(packet) = self.control.try_recv() {
+                return Some(*packet);
             }
-            if let Some(packet) = self.pending.next() {
-                if self.pending.as_slice().is_empty() {
-                    self.pending = Vec::new().into_iter();
+            let conn = self.connection.as_mut()?;
+            if let Some(packet) = conn.pending.next() {
+                if conn.pending.as_slice().is_empty() {
+                    conn.pending = Vec::new().into_iter();
                 }
                 return Some(packet);
             }
-            let queued = self.receiver.try_recv().ok()?;
-            if let Some(packet) = self.dequeue(queued) {
+            let queued = conn.receiver.try_recv().ok()?;
+            if let Some(packet) = conn.dequeue(queued) {
                 return Some(packet);
             }
         }
@@ -228,26 +240,42 @@ impl MpscTunnelReceiver {
             if let Some(packet) = self.try_recv() {
                 return Some(packet);
             }
-            let queued = if let Some(heartbeat) = &mut self.heartbeat {
-                tokio::select! {
-                    biased;
-                    packet = heartbeat.recv() => packet,
-                    packet = self.receiver.recv() => packet,
-                }
-            } else {
-                self.receiver.recv().await
-            }?;
-            if let Some(packet) = self.dequeue(queued) {
+            let Some(conn) = &mut self.connection else {
+                return self.control.recv().await.map(|packet| *packet);
+            };
+            let queued = tokio::select! {
+                biased;
+                packet = self.control.recv() => return packet.map(|packet| *packet),
+                packet = conn.receiver.recv() => packet?,
+            };
+            if let Some(packet) = conn.dequeue(queued) {
                 return Some(packet);
             }
         }
     }
 
     pub(crate) fn close(&mut self) {
-        self.receiver.close();
-        if let Some(heartbeat) = &mut self.heartbeat {
-            heartbeat.close();
+        if let Some(conn) = &mut self.connection {
+            conn.receiver.close();
         }
+        self.control.close();
+    }
+}
+
+impl ConnectionReceiver {
+    fn dequeue(&mut self, queued: QueuedPacket) -> Option<ZCPacket> {
+        if let Some(enqueued_at) = queued.enqueued_at {
+            let limit_us = self.max_queue_delay_us.load(Ordering::Relaxed);
+            let age = enqueued_at.elapsed();
+            if limit_us != 0 && age > Duration::from_micros(limit_us.into()) {
+                tracing::trace!(?age, limit_us, "dropping expired peer send packet");
+                return None;
+            }
+        }
+
+        let QueuedPacket { mut packet, .. } = queued;
+        self.pending = packet.take_batch();
+        Some(packet)
     }
 }
 
@@ -317,7 +345,7 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
     ) -> Result<(), TunnelError> {
-        let connection = rx.heartbeat.is_some();
+        let connection = rx.connection.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
         sink.feed(initial_item).await?;
         if heartbeat {
@@ -399,11 +427,8 @@ mod tests {
     async fn sender_falls_back_to_waiting_when_channel_is_full() {
         let (tx, mut rx) = channel(1);
         let sender = MpscTunnelSender {
-            sender: tx,
-            heartbeat: None,
-            base_slots: None,
-            network_slots: None,
-            max_queue_delay_us: None,
+            control: tx,
+            connection: None,
         };
         sender
             .send(ZCPacket::new_with_payload(b"first"))
@@ -418,17 +443,46 @@ mod tests {
                 .is_err()
         );
 
-        assert_eq!(rx.recv().await.unwrap().packet.payload(), b"first");
+        assert_eq!(rx.recv().await.unwrap().payload(), b"first");
         tokio::time::timeout(Duration::from_secs(1), &mut blocked_send)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.recv().await.unwrap().packet.payload(), b"second");
+        assert_eq!(rx.recv().await.unwrap().payload(), b"second");
     }
+
     fn rpc_fragment(payload: &[u8]) -> ZCPacket {
         let mut packet = ZCPacket::new_with_payload(payload);
         packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
         packet
+    }
+
+    #[tokio::test]
+    async fn internal_queue_preserves_batches_and_drains_after_close() {
+        let (tx, mut rx) = MpscTunnelReceiver::channel(false);
+        for i in 0..ORDINARY_QUEUE_CAPACITY {
+            tx.try_send(ZCPacket::batch(vec![
+                rpc_fragment(&[i as u8]),
+                rpc_fragment(b"tail"),
+            ]))
+            .unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(rpc_fragment(b"full")),
+            Err(TunnelError::BufferFull)
+        ));
+        rx.close();
+        assert!(matches!(
+            tx.send(rpc_fragment(b"closed")).await,
+            Err(TunnelError::Shutdown)
+        ));
+        for i in 0..ORDINARY_QUEUE_CAPACITY {
+            let mut head = rx.recv().await.unwrap();
+            assert_eq!(head.payload(), &[i as u8]);
+            assert_eq!(head.batch_len(), 2);
+            assert_eq!(head.take_batch().next().unwrap().payload(), b"tail");
+        }
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -527,11 +581,12 @@ mod tests {
         other.try_send(rpc_fragment(b"borrow")).unwrap();
 
         drop(winner_rx);
-        let (channel, queued) = loser.prepare(rpc_fragment(b"borrow")).unwrap();
+        let conn = loser.connection.as_ref().unwrap();
+        let queued = conn.prepare(rpc_fragment(b"borrow")).unwrap();
         assert_eq!(network_slots.available_permits(), 0);
         drop(loser_rx);
         assert!(matches!(
-            channel.try_send(queued),
+            conn.sender.try_send(queued),
             Err(TrySendError::Closed(_))
         ));
         assert_eq!(network_slots.available_permits(), 1);

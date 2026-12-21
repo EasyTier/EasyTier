@@ -317,16 +317,18 @@ impl Debug for RingStream {
     }
 }
 
-pub struct RingSink {
+pub struct RingSink<T = RingItem> {
     id: RingSocketId,
-    inner: RingSocketSender<RingItem>,
+    inner: RingSocketSender<T>,
+}
+
+impl<T> RingSink<T> {
+    pub fn new(inner: RingSocketSender<T>, id: RingSocketId) -> Self {
+        Self { id, inner }
+    }
 }
 
 impl RingSink {
-    pub fn new(inner: RingSocketSender<RingItem>, id: RingSocketId) -> Self {
-        Self { id, inner }
-    }
-
     pub fn try_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
         self.inner.try_send(item)
     }
@@ -336,14 +338,14 @@ impl RingSink {
     }
 }
 
-fn map_ring_send_error(error: RingSinkSendError) -> TunnelError {
+fn map_ring_send_error<T>(error: RingSocketSendError<T>) -> TunnelError {
     match error {
         RingSocketSendError::Closed(_) => TunnelError::Shutdown,
         RingSocketSendError::Full(_) => TunnelError::BufferFull,
     }
 }
 
-impl Sink<SinkItem> for RingSink {
+impl<T: From<SinkItem>> Sink<SinkItem> for RingSink<T> {
     type Error = SinkError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -355,7 +357,7 @@ impl Sink<SinkItem> for RingSink {
     fn start_send(self: Pin<&mut Self>, item: SinkItem) -> Result<(), Self::Error> {
         self.get_mut()
             .inner
-            .force_send(item)
+            .force_send(item.into())
             .map_err(map_ring_send_error)
     }
 
@@ -372,7 +374,7 @@ impl Sink<SinkItem> for RingSink {
     }
 }
 
-impl Debug for RingSink {
+impl<T> Debug for RingSink<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RingSink")
             .field("id", &self.id)
@@ -441,13 +443,7 @@ fn ring_url(id: RingSocketId) -> url::Url {
 }
 
 pub fn create_ring_tunnel_pair() -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
-    create_ring_tunnel_pair_with_capacity(RING_TUNNEL_CAP)
-}
-
-pub(crate) fn create_ring_tunnel_pair_with_capacity(
-    capacity: usize,
-) -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
-    let (first, second) = create_ring_socket_pair(capacity);
+    let (first, second) = create_ring_socket_pair(RING_TUNNEL_CAP);
     (
         Box::new(RingTunnel::new(first, None)),
         Box::new(RingTunnel::new(second, None)),
