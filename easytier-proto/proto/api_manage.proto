@@ -116,6 +116,8 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+  // 完整监听 URL 可能包含凭证, 不能只用端口重建.
+  optional string socks5_proxy = 81;
 }
 
 message ManagedCredentialConfig {

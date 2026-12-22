@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::{
     config::{
         EncryptionAlgorithm, IpPrefix, NodeConfig, ProxyNetworkConfig, RouteConfig,
-        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
+        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig, parse_socks5_proxy},
         peers::{AclRuleConfig, HostRoutingPolicy, PublicIpv6ProviderConfig},
         runtime::CoreRuntimeConfig,
         toml::{ConfigLoader as _, Flags, TomlConfig},
@@ -302,21 +302,13 @@ impl CoreInstanceConfig {
             flags.enable_ipv6,
             socket_context.clone(),
         ));
-        let socks5_bind = (!host.ignore_unsupported_config || host.gateway_enabled)
-            .then(|| config.get_socks5_portal())
-            .flatten()
-            .map(|url| {
-                let host = url
-                    .host_str()
-                    .ok_or_else(|| anyhow::anyhow!("SOCKS5 portal host is missing"))?;
-                let port = url
-                    .port()
-                    .ok_or_else(|| anyhow::anyhow!("SOCKS5 portal port is missing"))?;
-                format!("{host}:{port}")
-                    .parse()
-                    .map_err(|error| anyhow::anyhow!("invalid SOCKS5 portal address: {error}"))
-            })
-            .transpose()?;
+        let (socks5_bind, socks5_auth) = match config.get_socks5_portal() {
+            Some(url) if !host.ignore_unsupported_config || host.gateway_enabled => {
+                let (bind, auth) = parse_socks5_proxy(&url)?;
+                (Some(bind), auth)
+            }
+            _ => (None, None),
+        };
         let runtime = CoreRuntimeConfig {
             acl: AclRuleConfig {
                 acl,
@@ -330,6 +322,7 @@ impl CoreInstanceConfig {
             dhcp_ipv6_cidr: config.get_dhcpv6_config().cidr(),
             gateway: GatewayRuntimeConfig {
                 socks5_bind,
+                socks5_auth,
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
@@ -451,6 +444,74 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
     use super::*;
+
+    #[test]
+    fn socks5_proxy_preserves_bind_and_credentials() {
+        for prefix in ["", "socks5://"] {
+            let config = TomlConfig::new_from_str(&format!(
+                "socks5_proxy = '{prefix}user:p%40ss%3Aword@127.0.0.1:10001'"
+            ))
+            .unwrap();
+            let gateway = CoreInstanceConfig::from_toml(&config)
+                .unwrap()
+                .connectivity
+                .runtime
+                .gateway;
+            assert_eq!(
+                gateway.socks5_bind,
+                Some("127.0.0.1:10001".parse().unwrap())
+            );
+            let credentials = gateway.socks5_auth.unwrap();
+            assert_eq!(credentials.username, "user");
+            assert_eq!(credentials.password, "p@ss:word");
+            assert!(!format!("{credentials:?}").contains("p@ss"));
+            assert!(!format!("{config:?}").contains("p%40ss"));
+            #[cfg(feature = "config-write")]
+            {
+                let redacted = config.dump_redacted();
+                assert!(!redacted.contains("p%40ss"));
+                assert!(!redacted.contains("user:"));
+                let saved = TomlConfig::new_from_str(&config.dump()).unwrap();
+                assert_eq!(saved.get_socks5_portal(), config.get_socks5_portal());
+            }
+        }
+    }
+
+    #[test]
+    fn socks5_proxy_keeps_anonymous_listeners() {
+        for address in ["0.0.0.0:1080", "127.0.0.1:10001", "[::1]:10001"] {
+            let config =
+                TomlConfig::new_from_str(&format!("socks5_proxy = 'socks5://{address}'")).unwrap();
+            let gateway = CoreInstanceConfig::from_toml(&config)
+                .unwrap()
+                .connectivity
+                .runtime
+                .gateway;
+            assert_eq!(gateway.socks5_bind, Some(address.parse().unwrap()));
+            assert!(gateway.socks5_auth.is_none());
+        }
+    }
+
+    #[test]
+    fn socks5_proxy_rejects_incomplete_credentials_and_invalid_addresses() {
+        for value in [
+            ":secret@127.0.0.1:10001",
+            "user@127.0.0.1:10001",
+            "user:@127.0.0.1:10001",
+            ":@127.0.0.1:10001",
+            "localhost:10001",
+            "127.0.0.1",
+            "127.0.0.1:65536",
+            "127.0.0.1:10001/24",
+            &format!("user:{}@127.0.0.1:10001", "a".repeat(256)),
+            &format!("{}:secret@127.0.0.1:10001", "a".repeat(256)),
+        ] {
+            let error = TomlConfig::new_from_str(&format!("socks5_proxy = 'socks5://{value}'"))
+                .unwrap_err();
+            assert!(error.to_string().contains("socks5_proxy"));
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+    }
 
     #[test]
     fn udp_fec_rejects_mtu_overhead_underflow() {

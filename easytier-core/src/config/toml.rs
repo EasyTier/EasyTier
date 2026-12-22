@@ -448,6 +448,38 @@ impl std::fmt::Debug for ManagedCredentialConfig {
     }
 }
 
+/// Keep the URL wire format without exposing its userinfo in Debug output.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+#[cfg_attr(feature = "config-write", derive(Serialize))]
+pub(super) struct Socks5Proxy(pub(super) url::Url);
+
+impl std::fmt::Debug for Socks5Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Socks5Proxy(<redacted>)")
+    }
+}
+
+impl TryFrom<String> for Socks5Proxy {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let url = if value.contains("://") {
+            url::Url::parse(&value)
+        } else {
+            url::Url::parse(&format!("socks5://{value}"))
+        }
+        .context("invalid socks5_proxy URL")?;
+        // Url drops empty userinfo. Reject it before it can become an anonymous listener.
+        anyhow::ensure!(
+            !value.contains('@') || !url.username().is_empty(),
+            "socks5_proxy requires a username and password"
+        );
+        super::gateway::parse_socks5_proxy(&url)?;
+        Ok(Self(url))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -475,7 +507,7 @@ struct Config {
 
     routes: Option<Vec<cidr::Ipv4Cidr>>,
 
-    socks5_proxy: Option<url::Url>,
+    socks5_proxy: Option<Socks5Proxy>,
 
     port_forward: Option<Vec<PortForwardConfig>>,
 
@@ -569,6 +601,14 @@ impl TomlConfig {
     fn redact_secrets(config: &mut Config) {
         const REDACTED: &str = "<redacted>";
 
+        if let Some(Socks5Proxy(url)) = config.socks5_proxy.as_mut()
+            && url.password().is_some()
+        {
+            // Keep the authentication mode visible without logging either credential.
+            let _ = url.set_password(Some(REDACTED));
+            let _ = url.set_username(REDACTED);
+        }
+
         if let Some(secret) = config
             .network_identity
             .as_mut()
@@ -622,6 +662,23 @@ impl TomlConfig {
         config_str: &str,
     ) -> Result<Self, anyhow::Error> {
         let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
+            // 未闭合的字符串可能只报告文件末尾, 错误消息也不一定包含字段名.
+            // 两种诊断模式都不能回显原文, 也不能把含原文的错误保留在错误链里.
+            if config_str.contains("socks5_proxy") || err.message().contains("socks5_proxy") {
+                let location = err
+                    .span()
+                    .and_then(|span| config_str.get(..span.start))
+                    .map(|prefix| format!(":{}", prefix.matches('\n').count() + 1))
+                    .unwrap_or_default();
+                let detail = if err.message().contains('@') {
+                    "invalid configuration (socks5_proxy redacted)"
+                } else {
+                    err.message()
+                };
+                return anyhow::anyhow!(
+                    "failed to parse config TOML from {source_name}{location}: {detail}"
+                );
+            }
             let message = format_toml_parse_error(source_name, config_str, &err);
             anyhow::Error::new(err).context(message)
         })?;
@@ -999,11 +1056,16 @@ impl ConfigLoader for TomlConfig {
     }
 
     fn get_socks5_portal(&self) -> Option<url::Url> {
-        self.config.lock().unwrap().socks5_proxy.clone()
+        self.config
+            .lock()
+            .unwrap()
+            .socks5_proxy
+            .clone()
+            .map(|p| p.0)
     }
 
     fn set_socks5_portal(&self, addr: Option<url::Url>) {
-        self.config.lock().unwrap().socks5_proxy = addr;
+        self.config.lock().unwrap().socks5_proxy = addr.map(Socks5Proxy);
     }
 
     fn get_port_forwards(&self) -> Vec<PortForwardConfig> {

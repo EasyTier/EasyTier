@@ -30,8 +30,8 @@ use crate::{
 };
 
 use super::{
-    AcceptAuthentication, AsyncTcpConnector, Config, HostSocks5ServerRuntime, Result, Socks5Socket,
-    SocksError, codec::ReplyError,
+    AsyncTcpConnector, Config, HostSocks5ServerRuntime, Result, Socks5Socket, SocksError,
+    codec::ReplyError,
 };
 
 struct Socks5DataPlaneConnector<H>
@@ -88,20 +88,16 @@ async fn handle_socks5_stream<H, S>(
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
+    config: Arc<Config>,
 ) where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
     S: VirtualTcpSocket,
 {
-    let mut config = Config::<AcceptAuthentication>::default();
-    config.set_request_timeout(10);
-    config.set_skip_auth(false);
-    config.set_allow_no_auth(true);
-
     let connector = Socks5DataPlaneConnector {
         data_plane,
         source_addr,
     };
-    let socket = Socks5Socket::new(stream, Arc::new(config), connector, command_runtime);
+    let socket = Socks5Socket::new(stream, config, connector, command_runtime);
     if let Err(error) = socket.upgrade_to_socks5().await {
         tracing::error!(?error, "SOCKS5 session failed");
     }
@@ -147,9 +143,12 @@ where
     }
 
     async fn start_inner(&self) -> anyhow::Result<()> {
-        let Some(bind_addr) = self.runtime_config.snapshot().services.gateway.socks5_bind else {
+        let snapshot = self.runtime_config.snapshot();
+        let gateway = &snapshot.services.gateway;
+        let Some(bind_addr) = gateway.socks5_bind else {
             return Ok(());
         };
+        let config = Arc::new(Config::new(gateway.socks5_auth.clone()));
         let options = TcpListenOptions::socks5(bind_addr);
         let bind = options
             .bind
@@ -175,6 +174,7 @@ where
                             data_plane.clone(),
                             source_addr,
                             command_runtime.clone(),
+                            config.clone(),
                         ));
                     }
                     Err(error) => {

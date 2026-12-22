@@ -379,6 +379,16 @@ pub mod manage {
         }
     }
 
+    // 只记录实例标识, 避免请求日志输出含凭证的 SOCKS5 URL 和其他密钥.
+    impl std::fmt::Debug for NetworkConfig {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("NetworkConfig")
+                .field("instance_id", &self.instance_id)
+                .finish_non_exhaustive()
+        }
+    }
+
     impl std::fmt::Debug for ManagedCredentialConfig {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter

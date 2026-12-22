@@ -8,7 +8,66 @@ use easytier_proto::common::{PortForwardConfigPb, SocketType};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRuntimeConfig {
     pub socks5_bind: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_auth: Option<Socks5Credentials>,
     pub port_forwards: Vec<PortForwardConfig>,
+}
+
+/// A single credential pair. Only an absent pair permits anonymous access.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Socks5Credentials {
+    pub(crate) username: String,
+    pub(crate) password: String,
+}
+
+impl std::fmt::Debug for Socks5Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Socks5Credentials(<redacted>)")
+    }
+}
+
+/// Validate both TOML input and URLs supplied directly through ConfigLoader.
+pub(crate) fn parse_socks5_proxy(
+    url: &url::Url,
+) -> anyhow::Result<(SocketAddr, Option<Socks5Credentials>)> {
+    anyhow::ensure!(
+        url.scheme() == "socks5"
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid socks5_proxy URL"
+    );
+    let host = url.host_str().unwrap_or_default();
+    let port = url
+        .port()
+        .ok_or_else(|| anyhow::anyhow!("socks5_proxy requires a port"))?;
+    let bind = format!("{host}:{port}")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("socks5_proxy requires a single IP:port"))?;
+    Ok((bind, Socks5Credentials::from_url(url)?))
+}
+
+impl Socks5Credentials {
+    /// RFC 1929 counts bytes after URL decoding, not characters or escape sequences.
+    fn from_url(url: &url::Url) -> anyhow::Result<Option<Self>> {
+        if url.username().is_empty() && url.password().is_none() {
+            return Ok(None);
+        }
+        let decode = |value: &str| -> anyhow::Result<String> {
+            let value = percent_encoding::percent_decode_str(value)
+                .decode_utf8()
+                .map_err(|_| anyhow::anyhow!("invalid UTF-8 in socks5_proxy credentials"))?;
+            anyhow::ensure!(
+                (1..=255).contains(&value.len()),
+                "socks5_proxy requires both username and password (1-255 bytes each)"
+            );
+            Ok(value.into_owned())
+        };
+        Ok(Some(Self {
+            username: decode(url.username())?,
+            password: decode(url.password().unwrap_or_default())?,
+        }))
+    }
 }
 
 /// One TCP or UDP port-forward rule.
