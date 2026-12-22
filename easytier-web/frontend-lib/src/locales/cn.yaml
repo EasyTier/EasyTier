@@ -267,6 +267,15 @@ disable_udp_hole_punching_help: 禁用UDP打洞功能
 enable_udp_broadcast_relay: UDP 广播中继
 enable_udp_broadcast_relay_help: "仅 Windows：捕获物理网卡上的本机 UDP 广播包并转发给 EasyTier 对等节点，帮助局域网游戏发现房间。需要管理员权限。"
 
+enable_udp_fec: 启用 UDP 前向纠错（FEC）
+enable_udp_fec_help: 双方都支持 FEC 时，只需一端开启即可在 UDP 连接上双向纠错。
+
+enable_udp_fec_kcp: 对 KCP 代理流量启用 FEC
+enable_udp_fec_kcp_help: 任一端启用 UDP 前向纠错时，将 KCP 代理流量纳入纠错范围。
+
+enable_udp_fec_quic: 对 QUIC 代理流量启用 FEC
+enable_udp_fec_quic_help: 任一端启用 UDP 前向纠错时，将 QUIC 代理流量纳入纠错范围。
+
 disable_upnp: 禁用 UPnP
 disable_upnp_help: 禁用符合条件监听器的运行时 UPnP/NAT-PMP 端口映射；自动端口映射默认开启。
 
