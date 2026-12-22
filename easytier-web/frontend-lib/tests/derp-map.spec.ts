@@ -29,21 +29,16 @@ async function openDialog() {
   return { wrapper, peers, api, click }
 }
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => vi.unstubAllGlobals())
 
 describe('DERP map import', () => {
-  it('keeps the example in help only, including after copying and reopening', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue({ writeText } as unknown as Clipboard)
+  it('explains service options and waits for an explicit source on each open', async () => {
     const { wrapper, click, api } = await openDialog()
     const source = wrapper.get('textarea')
-    const example = 'https://tailcat.dev/derpmap.json'
-    expect(wrapper.get('code').text()).toBe(example)
+    expect(wrapper.text()).toContain(en.derp_map.services)
+    expect(wrapper.text()).not.toMatch(/https?:\/\//i)
     expect(source.element.value).toBe('')
     expect(source.attributes('placeholder')).toBeUndefined()
-    await click('Copy URL')
-    expect(writeText).toHaveBeenCalledWith(example)
-    expect(source.element.value).toBe('')
     for (const value of ['', 'file:///tmp/map', 'http://example.org', 'https://', 'https://user@example.org', '{']) {
       await source.setValue(value)
       expect(wrapper.findAll('button').at(-1)!.element.disabled).toBe(true)
@@ -53,6 +48,21 @@ describe('DERP map import', () => {
     await click('Add DERP map')
     expect(wrapper.get('textarea').element.value).toBe('')
     expect(api.import_derp_map).not.toHaveBeenCalled()
+  })
+
+  it('allows HTTP in the native dialog while rejecting local files and credentials', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {})
+    const { wrapper, click, api } = await openDialog()
+    expect(wrapper.get('label').text()).toBe(en.derp_map.local_source)
+    const source = wrapper.get('textarea')
+    for (const value of ['file:///tmp/map', 'http://user@example.org/map', 'http://example.org/map#test']) {
+      await source.setValue(value)
+      expect(wrapper.get('[role="alert"]').text()).toBe(en.derp_map.invalid_local_source)
+    }
+    api.import_derp_map.mockResolvedValue(['derp://relay.example:443'])
+    await source.setValue('http://192.168.1.1/map')
+    await click('Add nodes')
+    expect(api.import_derp_map).toHaveBeenCalledWith('http://192.168.1.1/map')
   })
 
   it('appends unique peers in order and counts existing and repeated endpoints', async () => {
@@ -68,7 +78,7 @@ describe('DERP map import', () => {
   it('reports fetch and map errors without changing existing peers', async () => {
     const { wrapper, click, peers, api } = await openDialog()
     await wrapper.get('textarea').setValue('{"Regions":{}}')
-    for (const error of ['fetch_failed', 'timeout', 'invalid_map', 'no_nodes', 'too_large']) {
+    for (const error of ['fetch_failed', 'non_public_address', 'timeout', 'invalid_map', 'no_nodes', 'too_large']) {
       api.import_derp_map.mockRejectedValueOnce(error)
       await click('Add nodes')
       expect(wrapper.get('[role="alert"]').text()).toBe(en.derp_map[error])

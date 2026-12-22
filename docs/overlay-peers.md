@@ -17,18 +17,13 @@ and wait until OSPF has withdrawn every overlay adjacency across the graph.
 
 ## Using DERP
 
+EasyTier supports relay services compatible with the Tailscale DERP
+protocol. You can run your own DERP service or use one that allows
+third-party clients.
+
 On each device enter the same network name and a strong, randomly generated
 network secret. Pass a `derp://host[:port]` URI through `--peers`, or pass
-`--derp-map` with an HTTP(S) URL or a local DERP map JSON file. The latter may
-use the Tailscale-operated `https://tailcat.dev/derpmap.json`. Before using
-that hosted map, read the Tailcat usage information at
-`https://tailscale.com/tailcat` and `https://tailscale.com/blog/tailcat`.
-Tailcat does not require a Tailscale account or control-plane authorization,
-and access uses a shared Tailcat address and public keys. Its hosted DERP is
-only a relay fallback when direct connectivity fails, is bandwidth-limited,
-available in few regions, and retains metadata logs, so it is unsuitable for
-privacy or high-throughput use. Users needing higher throughput, privacy, or
-control should run their own DERP service.
+`--derp-map` with an HTTP(S) URL or a local DERP map JSON file.
 
 DERP peers require secure mode. Explicitly disabling secure mode or using a
 temporary credential prevents startup. The secret must contain at least 16

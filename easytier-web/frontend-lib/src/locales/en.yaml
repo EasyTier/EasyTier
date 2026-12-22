@@ -13,14 +13,16 @@ initial_nodes_help: |
   Initial nodes can be your own nodes or ones shared by others.
 derp_map:
   add: Add DERP map
-  source: Paste a public HTTPS URL or the contents of a local DERP map JSON file
-  help: EasyTier reads the map once when you add it. It appends ordinary derp:// initial nodes and never refreshes them automatically. DERP requires Secure Mode and does not support temporary credentials.
-  example: Public map hosted by Tailscale (Tailcat)
-  copy: Copy URL
-  tailcat: Tailcat uses a shared address and public keys. No Tailscale account or control-plane authorization is required. Hosted DERP relays traffic only when direct connections fail. It limits bandwidth, covers few regions and keeps metadata logs, making it unsuitable for privacy-sensitive or high-throughput use. Run your own DERP service for greater privacy, throughput or control.
+  purpose: DERP helps peers discover each other and relays traffic when a direct connection fails.
+  services: EasyTier supports relay services compatible with the Tailscale DERP protocol. You can run your own DERP service or use one that allows third-party clients.
+  source: Enter a public HTTPS URL for the DERP map or paste its JSON content.
+  local_source: Enter an HTTP or HTTPS URL for the DERP map or paste its JSON content.
+  help: EasyTier adds usable nodes to the initial peer list on import. It does not refresh the map automatically. DERP requires Secure Mode and does not support temporary credentials.
   confirm: Add nodes
   success: "DERP nodes added: {added}. Duplicates skipped: {skipped}."
   invalid_source: Use a public HTTPS URL without credentials or a fragment, or paste the map JSON.
+  invalid_local_source: Use an HTTP or HTTPS URL without credentials or a fragment, or paste the map JSON.
+  non_public_address: The server resolved the URL to a non-public IP address. Check the server’s DNS settings or paste the map JSON.
   fetch_failed: Could not fetch the DERP map. Check that the URL returns the map directly.
   timeout: The DERP map request timed out. Try again.
   too_large: The DERP map exceeds the 1 MiB limit.
@@ -263,6 +265,15 @@ disable_udp_hole_punching_help: Disable udp hole punching
 
 enable_udp_broadcast_relay: UDP Broadcast Relay
 enable_udp_broadcast_relay_help: "Windows only: capture local UDP broadcast packets from physical interfaces and forward them to EasyTier peers. Helps games to find rooms in local network. Requires administrator privileges."
+
+enable_udp_fec: Enable UDP FEC
+enable_udp_fec_help: If both peers support forward error correction (FEC), enabling it on either peer protects UDP traffic in both directions.
+
+enable_udp_fec_kcp: Enable FEC for KCP Proxy Traffic
+enable_udp_fec_kcp_help: Include KCP proxy traffic in forward error correction when either peer enables UDP FEC.
+
+enable_udp_fec_quic: Enable FEC for QUIC Proxy Traffic
+enable_udp_fec_quic_help: Include QUIC proxy traffic in forward error correction when either peer enables UDP FEC.
 
 disable_upnp: Disable UPnP
 disable_upnp_help: Disable runtime UPnP/NAT-PMP port mapping for eligible listeners; automatic port mapping is enabled by default.

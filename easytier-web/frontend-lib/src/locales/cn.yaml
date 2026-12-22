@@ -13,14 +13,16 @@ initial_nodes_help: |
   初始节点可以用自己的，也可以用别人分享的。
 derp_map:
   add: 添加 DERP map
-  source: 粘贴公网 HTTPS 地址或本地 DERP map 的 JSON 文件内容
-  help: 添加时仅读取一次 map，将可用节点追加为普通 derp:// 初始节点，后续不会自动刷新。DERP 要求开启安全模式，且不支持临时凭据。
-  example: Tailscale 托管的 Tailcat 公共 map
-  copy: 复制地址
-  tailcat: Tailcat 使用共享地址和公钥，无需 Tailscale 账号或控制平面授权。托管的 DERP 仅在直连失败时中继流量，带宽受限、覆盖区域较少，并保留元数据日志，不适合注重隐私或需要高吞吐的场景。如果需要更高吞吐、更好的隐私保护或更多控制权，建议自建 DERP 服务。
+  purpose: DERP 可用于节点发现，并在直连失败时提供中继连接。
+  services: EasyTier 支持兼容 Tailscale DERP 协议的中继服务。你可以自行部署 DERP 服务，或使用允许第三方客户端接入的服务。
+  source: 输入 DERP map 的公网 HTTPS 地址，或粘贴 JSON 内容。
+  local_source: 输入 DERP map 的 HTTP(S) 地址，或粘贴 JSON 内容。
+  help: 导入时会将可用节点添加到初始节点列表，后续不会自动刷新。使用 DERP 需要开启安全模式，且不支持临时凭据。
   confirm: 添加节点
   success: 已添加 {added} 个 DERP 节点（跳过 {skipped} 个重复项）
   invalid_source: 请输入不含凭据和片段标识的公网 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  invalid_local_source: 请输入不含用户名、密码和片段标识（#）的 HTTP 或 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  non_public_address: 服务器解析到非公网 IP 地址，无法下载 DERP map。请检查服务器的 DNS 设置，或直接粘贴 map 的 JSON 内容。
   fetch_failed: 拉取 DERP map 失败，请检查该地址能否直接返回 map。
   timeout: 拉取 DERP map 超时，请重试。
   too_large: DERP map 超过 1 MiB 大小限制。
@@ -264,6 +266,15 @@ disable_udp_hole_punching_help: 禁用UDP打洞功能
 
 enable_udp_broadcast_relay: UDP 广播中继
 enable_udp_broadcast_relay_help: "仅 Windows：捕获物理网卡上的本机 UDP 广播包并转发给 EasyTier 对等节点，帮助局域网游戏发现房间。需要管理员权限。"
+
+enable_udp_fec: 启用 UDP 前向纠错（FEC）
+enable_udp_fec_help: 双方都支持 FEC 时，只需一端开启即可在 UDP 连接上双向纠错。
+
+enable_udp_fec_kcp: 对 KCP 代理流量启用 FEC
+enable_udp_fec_kcp_help: 任一端启用 UDP 前向纠错时，将 KCP 代理流量纳入纠错范围。
+
+enable_udp_fec_quic: 对 QUIC 代理流量启用 FEC
+enable_udp_fec_quic_help: 任一端启用 UDP 前向纠错时，将 QUIC 代理流量纳入纠错范围。
 
 disable_upnp: 禁用 UPnP
 disable_upnp_help: 禁用符合条件监听器的运行时 UPnP/NAT-PMP 端口映射；自动端口映射默认开启。
