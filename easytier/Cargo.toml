@@ -322,6 +322,7 @@ smoltcp = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 defguard_wireguard_rs = "0.12.0"
+nix = { version = "0.31.3", features = ["time"] }
 tokio-socks = "0.5.3"
 
 
