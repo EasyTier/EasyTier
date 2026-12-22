@@ -1514,9 +1514,18 @@ pub async fn quic_proxy() {
     drop_insts(insts).await;
 }
 
+fn subnet_queue_time() -> tokio::time::Instant {
+    use nix::time::{ClockId, clock_gettime};
+    use std::sync::OnceLock;
+
+    static EPOCH: OnceLock<tokio::time::Instant> = OnceLock::new();
+    let cpu_time = clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).unwrap();
+    *EPOCH.get_or_init(tokio::time::Instant::now) + Duration::from(cpu_time)
+}
+
 #[rstest::rstest]
 #[serial_test::serial]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 pub async fn subnet_proxy_three_node_test(
     #[values(true, false)] no_tun: bool,
     #[values(true, false)] relay_by_public_server: bool,
@@ -1527,6 +1536,11 @@ pub async fn subnet_proxy_three_node_test(
     #[values(true, false)] dst_enable_kcp_proxy: bool,
     #[values(true, false)] dst_enable_quic_proxy: bool,
 ) {
+    // All three peers run on this thread. A preemption longer than the 50 ms
+    // queue age floor can drop the only UDP request or reply before it is sent.
+    // Measure queue age in thread CPU time. All I/O deadlines still use wall
+    // time and both payloads must round-trip in a single attempt.
+    let _queue_clock = easytier_core::tunnel::mpsc::use_queue_clock_for_test(subnet_queue_time);
     let network = prepare_linux_namespaces();
     let insts = init_three_node_ex(
         &network,
