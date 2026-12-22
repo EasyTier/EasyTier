@@ -38,8 +38,8 @@ core_clap:
     en: "ipv4 address of this vpn node, if empty, this node will only forward packets and no TUN device will be created"
     zh-CN: "此VPN节点的IPv4地址，如果为空，则此节点将仅转发数据包，不会创建TUN设备"
   derp_map:
-    en: "DERP map URL or local JSON file. Before using Tailscale's hosted Tailcat DERP map at https://tailcat.dev/derpmap.json, read https://tailscale.com/tailcat and https://tailscale.com/blog/tailcat. Tailcat requires no Tailscale account or control-plane authorization, and access uses a shared Tailcat address and public keys. Its hosted DERP only provides relay fallback when direct connectivity fails, is bandwidth-limited, available in few regions, and retains metadata logs, so it is unsuitable for privacy or high-throughput use. Users needing higher throughput, privacy, or control should run their own DERP service. The map is read once at startup and all usable nodes are connected."
-    zh-CN: "DERP map 的 URL 或本地 JSON 文件。使用 Tailscale 托管的 Tailcat DERP map（https://tailcat.dev/derpmap.json）前，请先阅读 https://tailscale.com/tailcat 和 https://tailscale.com/blog/tailcat。Tailcat 不需要 Tailscale 账号或控制平面授权，访问依靠共享的 Tailcat 地址和公钥。其托管 DERP 仅作直连失败时的 relay，带宽受限、区域较少，并保留元数据日志，不适合隐私或高吞吐场景。需要更高吞吐、隐私性或可控性时，建议用户自建 DERP 服务。map 只在启动时读取一次，并连接其中所有可用节点。"
+    en: "Specify an HTTP(S) URL or a local JSON file path for the DERP map. EasyTier reads the map once at startup and adds all usable nodes as initial peers.\nEasyTier supports relay services compatible with the Tailscale DERP protocol. You can run your own DERP service or use one that allows third-party clients."
+    zh-CN: "指定 DERP map 的 HTTP(S) 地址或本地 JSON 文件路径。启动时读取一次，将所有可用节点添加为初始节点。\nEasyTier 支持兼容 Tailscale DERP 协议的中继服务。你可以自行部署 DERP 服务，或使用允许第三方客户端接入的服务。"
   ipv6:
     en: "ipv6 address of this vpn node, can be used together with ipv4 for dual-stack operation"
     zh-CN: "此VPN节点的IPv6地址，可与IPv4一起使用以进行双栈操作"

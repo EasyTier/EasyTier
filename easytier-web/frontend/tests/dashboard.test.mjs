@@ -310,9 +310,8 @@ test('network settings append DERP map nodes only after explicit input', async t
     const add = dialog.getByRole('button', { name: 'Add nodes' });
     assert.equal(await source.inputValue(), '');
     assert.equal(await add.isDisabled(), true);
-    await dialog.getByRole('button', { name: 'Copy URL' }).click();
-    await dialog.getByText('Copied', { exact: true }).waitFor();
-    assert.equal(await source.inputValue(), '');
+    assert.equal(await dialog.getByRole('button', { name: 'Copy URL' }).count(), 0);
+    await dialog.getByText(/Tailscale DERP protocol/).waitFor();
     assert.equal(state.requests.some(request => request.path === '/derp-map'), false);
 
     await source.fill('https://example.org/map');

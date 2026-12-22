@@ -4,17 +4,14 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DerpMapApi } from '../modules/api'
 import { isTauriRuntime } from '../modules/desktopFile'
-import { copyText } from '../modules/utils'
 
 const props = defineProps<{ api: DerpMapApi }>()
 const peers = defineModel<string[]>({ required: true })
 const { t } = useI18n()
 const local = isTauriRuntime()
 const invalidSource = local ? 'invalid_local_source' : 'invalid_source'
-const publicMap = 'https://tailcat.dev/derpmap.json'
 const visible = ref(false)
 const source = ref('')
-const copyingResult = ref('')
 const loading = ref(false)
 const error = ref('')
 const result = ref<{ added: number, skipped: number }>()
@@ -47,18 +44,8 @@ const inputError = computed(() => {
 function open() {
   source.value = ''
   error.value = ''
-  copyingResult.value = ''
   result.value = undefined
   visible.value = true
-}
-
-async function copyAddress() {
-  try {
-    await copyText(publicMap)
-    copyingResult.value = 'config_copied'
-  } catch {
-    copyingResult.value = 'config_copy_failed'
-  }
 }
 
 function peerKey(peer: string) {
@@ -119,6 +106,8 @@ async function addPeers() {
   <Dialog :visible="visible" modal :header="t('derp_map.add')" :style="{ width: '34rem', maxWidth: '95vw' }"
     @update:visible="close">
     <div class="flex flex-col gap-3">
+      <p>{{ t('derp_map.purpose') }}</p>
+      <p>{{ t('derp_map.services') }}</p>
       <label for="derp-map-source">{{ t(local ? 'derp_map.local_source' : 'derp_map.source') }}</label>
       <Textarea id="derp-map-source" v-model="source" rows="3" spellcheck="false" autocomplete="off"
         class="w-full font-mono text-sm" :disabled="loading" :invalid="!!inputError"
@@ -128,16 +117,6 @@ async function addPeers() {
       </div>
       <div v-if="result" role="status" class="text-primary">{{ t('derp_map.success', result) }}</div>
       <p class="text-sm">{{ t('derp_map.help') }}</p>
-      <div class="flex flex-col gap-2 rounded-lg p-3 bg-surface-100 dark:bg-surface-800 text-sm">
-        <strong>{{ t('derp_map.example') }}</strong>
-        <div class="flex items-center flex-wrap gap-2">
-          <code class="break-all select-all">{{ publicMap }}</code>
-          <Button type="button" severity="secondary" size="small" icon="pi pi-copy"
-            :label="t('derp_map.copy')" @click="copyAddress" />
-          <span role="status">{{ copyingResult ? t(copyingResult) : '' }}</span>
-        </div>
-        <p>{{ t('derp_map.tailcat') }}</p>
-      </div>
     </div>
     <template #footer>
       <Button type="button" severity="secondary" text :label="t('close')" @click="close" />

@@ -29,24 +29,16 @@ async function openDialog() {
   return { wrapper, peers, api, click }
 }
 
-afterEach(() => {
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
-})
+afterEach(() => vi.unstubAllGlobals())
 
 describe('DERP map import', () => {
-  it('keeps the example in help only, including after copying and reopening', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue({ writeText } as unknown as Clipboard)
+  it('explains service options and waits for an explicit source on each open', async () => {
     const { wrapper, click, api } = await openDialog()
     const source = wrapper.get('textarea')
-    const example = 'https://tailcat.dev/derpmap.json'
-    expect(wrapper.get('code').text()).toBe(example)
+    expect(wrapper.text()).toContain(en.derp_map.services)
+    expect(wrapper.text()).not.toMatch(/https?:\/\//i)
     expect(source.element.value).toBe('')
     expect(source.attributes('placeholder')).toBeUndefined()
-    await click('Copy URL')
-    expect(writeText).toHaveBeenCalledWith(example)
-    expect(source.element.value).toBe('')
     for (const value of ['', 'file:///tmp/map', 'http://example.org', 'https://', 'https://user@example.org', '{']) {
       await source.setValue(value)
       expect(wrapper.findAll('button').at(-1)!.element.disabled).toBe(true)
