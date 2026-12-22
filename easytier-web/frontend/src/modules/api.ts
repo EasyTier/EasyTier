@@ -537,8 +537,19 @@ export class ApiClient {
         return this.client.defaults.baseURL + '/auth/oidc/login';
     }
 
+    public async import_derp_map(source: string): Promise<string[]> {
+        try {
+            return await this.client.post<unknown, string[]>('/derp-map', { source });
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response) {
+                throw error.response.status === 413 ? 'too_large' : error.response.data;
+            }
+            throw error;
+        }
+    }
+
     public get_remote_client(machine_id: string): Api.RemoteClient {
-        return new WebRemoteClient(machine_id, this.client);
+        return new WebRemoteClient(machine_id, this.client, this);
     }
 }
 
@@ -546,9 +557,12 @@ class WebRemoteClient implements Api.RemoteClient {
     private machine_id: string;
     private client: AxiosInstance;
 
-    constructor(machine_id: string, client: AxiosInstance) {
+    constructor(machine_id: string, client: AxiosInstance, private maps: Api.DerpMapApi) {
         this.machine_id = machine_id;
         this.client = client;
+    }
+    import_derp_map(source: string): Promise<string[]> {
+        return this.maps.import_derp_map(source);
     }
     async validate_config(config: NetworkTypes.NetworkConfig): Promise<Api.ValidateConfigResponse> {
         const response = await this.client.post<NetworkTypes.NetworkConfig, ValidateConfigResponse>(`/machines/${this.machine_id}/validate-config`, {

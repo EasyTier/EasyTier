@@ -7,9 +7,25 @@ initial_nodes: 初始节点
 initial_nodes_help: |
   EasyTier 不分服务端/客户端。
   • 填“初始节点” = 插上网线，直接加入已有网络。
-  • 留空 = 节点独立启动，等别人来连，或你后续手动连。
+  • 留空 = 节点独立启动，等待其他节点连接。
+  • 填写 derp:// 初始节点 = 通过 DERP 发现节点并中继连接。
   • 无论直接还是间接连通（通过其他节点搭桥），都能组网互通。
   初始节点可以用自己的，也可以用别人分享的。
+derp_map:
+  add: 添加 DERP map
+  source: 粘贴公网 HTTPS 地址或本地 DERP map 的 JSON 文件内容
+  help: 添加时仅读取一次 map，将可用节点追加为普通 derp:// 初始节点，后续不会自动刷新。DERP 要求开启安全模式，且不支持临时凭据。
+  example: Tailscale 托管的 Tailcat 公共 map
+  copy: 复制地址
+  tailcat: Tailcat 使用共享地址和公钥，无需 Tailscale 账号或控制平面授权。托管的 DERP 仅在直连失败时中继流量，带宽受限、覆盖区域较少，并保留元数据日志，不适合注重隐私或需要高吞吐的场景。如果需要更高吞吐、更好的隐私保护或更多控制权，建议自建 DERP 服务。
+  confirm: 添加节点
+  success: 已添加 {added} 个 DERP 节点（跳过 {skipped} 个重复项）
+  invalid_source: 请输入不含凭据和片段标识的公网 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  fetch_failed: 拉取 DERP map 失败，请检查该地址能否直接返回 map。
+  timeout: 拉取 DERP map 超时，请重试。
+  too_large: DERP map 超过 1 MiB 大小限制。
+  invalid_map: DERP map 格式无效，请检查 JSON 和节点信息。
+  no_nodes: 此 map 中没有可用的 DERP 节点。
 initial_node_placeholder: 例如：node.example.com
 virtual_ipv4: 虚拟IPv4地址
 virtual_ipv4_dhcp: DHCP
@@ -303,6 +319,9 @@ mapped_listeners_help: |
   例如：tcp://123.123.123.123:11223，可以指定多个。
 
 status:
+  overlay: 逻辑中继
+  overlay_peers: 逻辑中继节点
+  overlay_owner: 所属设备 Peer ID
   version: 内核版本
   local: 本机
   server: 服务器
@@ -480,6 +499,7 @@ web:
   device_management:
     edit_network: 编辑网络
     export_config: 导出配置
+    config_exported: 配置已导出
     delete_network: 删除网络
     network: 网络
     select_network: 选择网络
@@ -542,6 +562,7 @@ web:
     add_temporary_member: 添加为临时节点
     add_temporary_hint: 临时节点使用专属凭证接入，不会收到网络密钥；凭证到期或被吊销后自动断开
     add_temporary_needs_secure: 需要先在网络设置中开启安全模式才能添加临时节点
+    add_temporary_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭据，无法添加临时节点
     expires_at: 到期
     locate_credential: 查看凭证
     no_candidate_devices: 暂无可添加的设备
@@ -573,6 +594,7 @@ web:
     proxy_cidr_invalid: 无法识别的地址，请输入 IPv4 地址或 CIDR（如 192.168.1.0/24）
     tab_credentials: 临时凭证
     credentials_hint: 凭证用于临时设备短期接入本网络，到期自动失效
+    credentials_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭证，请先吊销已有凭证再使用 DERP
     generate_credential: 生成凭证
     credential_id: 凭证 ID
     credential_secret: 凭证密钥

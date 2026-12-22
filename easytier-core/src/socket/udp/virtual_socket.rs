@@ -90,6 +90,34 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     }
 }
 
+/// Sends a UDP datagram, pinning `src_ip` when the socket supports source selection.
+///
+/// The peer identifies the session by its remote address. Retrying a failed
+/// pinned send with a route-selected source can change that address.
+pub(super) async fn send_to_with_pinned_source<S>(
+    socket: &S,
+    data: &[u8],
+    addr: SocketAddr,
+    src_ip: Option<IpAddr>,
+) -> io::Result<usize>
+where
+    S: VirtualUdpSocket + ?Sized,
+{
+    let Some(src_ip) = src_ip else {
+        return socket.send_to(data, addr).await;
+    };
+    socket
+        .send_to_with_meta(
+            data,
+            addr,
+            UdpSocketSendMeta {
+                src_ip: Some(src_ip),
+                src_ifindex: None,
+            },
+        )
+        .await
+}
+
 async fn recv_portable_datagram<S>(
     socket: &S,
     capacity: usize,

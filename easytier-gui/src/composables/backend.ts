@@ -129,6 +129,10 @@ export async function saveNetworkConfig(cfg: NetworkConfig) {
   return await invoke('save_network_config', { cfg: NetworkTypes.toBackendNetworkConfig(cfg) })
 }
 
+export function importDerpMap(source: string) {
+  return invoke<string[]>('import_derp_map', { source })
+}
+
 export async function validateConfig(cfg: NetworkConfig) {
   return await invoke<ValidateConfigResponse>('validate_config', { cfg: NetworkTypes.toBackendNetworkConfig(cfg) })
 }

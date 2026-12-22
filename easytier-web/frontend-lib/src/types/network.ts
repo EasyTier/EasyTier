@@ -50,6 +50,7 @@ export const PEER_PROTOCOLS: { [proto: string]: number } = {
   wss: 11012,
   quic: 11012,
   faketcp: 11013,
+  derp: 443,
   http: 80,
   https: 443,
   txt: 0,

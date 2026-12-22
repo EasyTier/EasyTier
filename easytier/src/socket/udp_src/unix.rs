@@ -347,7 +347,12 @@ fn send_to_with_src_ip_raw(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 fn send_to_with_src_ipv4(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,
@@ -413,13 +418,7 @@ fn send_to_with_src_ipv4(
     }
 }
 
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "macos",
-    target_os = "ios"
-))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 fn send_to_with_src_ipv4(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,

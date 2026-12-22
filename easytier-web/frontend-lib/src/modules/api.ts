@@ -54,7 +54,11 @@ export interface GetNetworkMetasResponse {
     metas: Record<string, NetworkMeta>;
 }
 
-export interface RemoteClient {
+export interface DerpMapApi {
+    import_derp_map(source: string): Promise<string[]>;
+}
+
+export interface RemoteClient extends DerpMapApi {
     validate_config(config: NetworkConfig): Promise<ValidateConfigResponse>;
     run_network(config: NetworkConfig, save: boolean): Promise<undefined>;
     get_network_info(inst_id: string): Promise<NetworkInstanceRunningInfo | undefined>;

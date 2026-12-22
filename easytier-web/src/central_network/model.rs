@@ -87,6 +87,20 @@ pub enum NetworkMode {
     Gateway { peer_url: String },
 }
 
+impl NetworkMode {
+    pub fn has_derp_peer(&self) -> bool {
+        let peer_urls = match self {
+            Self::PublicServer { url } => std::slice::from_ref(url),
+            Self::Standalone => return false,
+            Self::Manual { peer_urls } => peer_urls,
+            Self::Gateway { peer_url } => std::slice::from_ref(peer_url),
+        };
+        peer_urls.iter().any(|peer_url| {
+            url::Url::parse(peer_url).is_ok_and(|peer_url| peer_url.scheme() == "derp")
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkMemberIntent {
     pub id: Uuid,
