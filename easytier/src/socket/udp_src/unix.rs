@@ -371,7 +371,7 @@ fn send_to_with_src_ipv4(
     if let SocketAddr::V4(local_addr) = socket.local_addr()?
         && !local_addr.ip().is_unspecified()
     {
-        return socket.try_send_to(buf, SocketAddr::V4(dst_addr));
+        return socket2::SockRef::from(socket).send_to(buf, &SocketAddr::V4(dst_addr).into());
     }
 
     let pktinfo = libc::in_pktinfo {
