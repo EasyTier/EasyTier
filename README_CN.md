@@ -143,11 +143,13 @@ sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<公共�
 
 EasyTier 本质上是去中心化的，没有服务器和客户端的区分。只要一个设备能与虚拟网络中的任何节点通信，它就可以加入虚拟网络。以下是如何设置去中心化网络：
 
+自建节点供自己或团队使用时，建议开启私有模式（`--private-mode`），防止未经授权的其他网络借用节点中继流量。使用 TOML 配置时，在 `[flags]` 下设置 `private_mode = true`。运行以下命令前，请在每台设备上将 `NETWORK_SECRET` 环境变量设为同一个强随机密钥。
+
 1. 启动第一个节点（节点 A）：
 
 ```bash
 # 启动第一个节点
-sudo easytier-core -i 10.144.144.1
+sudo easytier-core -i 10.144.144.1 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}"
 ```
 
 启动后，该节点将默认监听以下端口：
@@ -161,7 +163,7 @@ sudo easytier-core -i 10.144.144.1
 
 ```bash
 # 使用第一个节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.2 -p udp://第一个节点的公网IP:11010
+sudo easytier-core -i 10.144.144.2 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://第一个节点的公网IP:11010
 ```
 
 3. 验证连接：
@@ -184,7 +186,7 @@ easytier-cli node
 
 ```bash
 # 使用任何现有节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.3 -p udp://任何现有节点的公网IP:11010
+sudo easytier-core -i 10.144.144.3 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://任何现有节点的公网IP:11010
 ```
 
 ### 🔍 高级功能
@@ -282,11 +284,11 @@ easytier-cli vpn-portal
 
 您可以运行自己的公共共享节点来帮助其他节点相互发现。公共共享节点只是一个普通的 EasyTier 网络（具有相同的网络名称和密钥），其他网络可以连接到它。
 
-要运行公共共享节点：
+如果您打算向其他网络公开提供中继，请保持私有模式关闭（默认设置）。启动前，请将 `NETWORK_SECRET` 环境变量设为您自己的强随机密钥。
 
 ```bash
 # 公共共享节点无需指定 IPv4 地址
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
+sudo easytier-core --network-name mysharednode --network-secret "${NETWORK_SECRET:?}"
 ```
 
 网络设置成功后，您可以轻松配置它以在系统启动时自动启动。请参阅 [一键注册服务指南](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) 了解如何将 EasyTier 注册为系统服务。
