@@ -366,6 +366,14 @@ fn send_to_with_src_ipv4(
     #[repr(align(8))]
     struct ControlBuffer([u8; 128]);
 
+    // On older XNU, IP_PKTINFO resets an explicit IPv4 bind to INADDR_ANY after sendmsg.
+    #[cfg(target_vendor = "apple")]
+    if let SocketAddr::V4(local_addr) = socket.local_addr()?
+        && !local_addr.ip().is_unspecified()
+    {
+        return socket2::SockRef::from(socket).send_to(buf, &SocketAddr::V4(dst_addr).into());
+    }
+
     let pktinfo = libc::in_pktinfo {
         ipi_ifindex: 0,
         ipi_spec_dst: libc::in_addr {
@@ -607,4 +615,33 @@ pub(crate) fn send_to_with_src_ipv6(
         io::ErrorKind::Unsupported,
         "sending UDP with a selected IPv6 source is not supported on this platform",
     ))
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[tokio::test]
+async fn ipv4_source_selection_preserves_explicit_bind() {
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bound = sender.local_addr().unwrap();
+
+    send_to_with_src_ip(
+        &sender,
+        bound.ip(),
+        receiver.local_addr().unwrap(),
+        b"reply",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sender.local_addr().unwrap(), bound);
+    let mut buf = [0; 16];
+    let (len, source) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        receiver.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(source, bound);
+    assert_eq!(&buf[..len], b"reply");
 }
