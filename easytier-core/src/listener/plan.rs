@@ -151,7 +151,6 @@ where
             schemes = schemes.support(scheme, kind);
         }
     }
-    schemes = schemes.disable_ipv6_shadow("quic");
     if server_protocol.is_some_and(|protocol| protocol.supports_scheme("faketcp"))
         && external_factory.is_some_and(|factory| factory.supports_scheme("faketcp"))
     {
@@ -259,6 +258,7 @@ pub(crate) fn plan_listeners(
         source: ListenerPlanSource::Ring,
     });
 
+    let explicit_listeners = request.listeners.clone();
     for url in request.listeners {
         let Some(kind) = registry.classify(&url) else {
             plan.failures.push(unsupported_listener(&url));
@@ -272,7 +272,8 @@ pub(crate) fn plan_listeners(
             source: ListenerPlanSource::Configured,
         });
 
-        if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry) {
+        if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry, &explicit_listeners)
+        {
             match ipv6_shadow_listener(&url) {
                 Ok(ipv6_url) => plan.listeners.push(PlannedListener {
                     url: ipv6_url,
@@ -341,11 +342,13 @@ fn should_add_ipv6_shadow_listener(
     url: &Url,
     enable_ipv6: bool,
     registry: &ListenerSchemeRegistry,
+    listeners: &[Url],
 ) -> bool {
     enable_ipv6
         && registry.allows_ipv6_shadow(url)
         && !is_url_host_ipv6(url)
         && is_url_host_unspecified(url)
+        && (url.scheme() != "quic" || !has_explicit_ipv6_listener(listeners, url))
 }
 
 fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
@@ -354,6 +357,19 @@ fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
         .set_host(Some("[::]"))
         .map_err(|_| format!("failed to set ipv6 host for listener: {url}"))?;
     Ok(ipv6_url)
+}
+
+fn has_explicit_ipv6_listener(listeners: &[Url], original: &Url) -> bool {
+    let port = original
+        .port()
+        .or_else(|| listener_default_port(original.scheme()));
+    port.is_some_and(|port| port != 0)
+        && listeners.iter().any(|url| {
+            url.scheme() == original.scheme()
+                && url.host_str() == Some("[::]")
+                && url.port().or_else(|| listener_default_port(url.scheme())) == port
+                && listener_url_bind_device(url) == listener_url_bind_device(original)
+        })
 }
 
 fn unsupported_listener(url: &Url) -> ListenerPlanFailure {
@@ -375,9 +391,8 @@ mod tests {
         ListenerSchemeRegistry::new()
             .support("tcp", ListenerKind::TcpStream)
             .support("udp", ListenerKind::UdpSession)
-            .support("quic", ListenerKind::External)
+            .support("quic", ListenerKind::UdpSession)
             .support("faketcp", ListenerKind::External)
-            .disable_ipv6_shadow("quic")
             .disable_ipv6_shadow("faketcp")
     }
 
@@ -438,16 +453,176 @@ mod tests {
     }
 
     #[test]
-    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
-        for url in ["quic://0.0.0.0:11012", "faketcp://0.0.0.0:11013"] {
+    fn listener_plan_adds_ipv6_shadow_for_quic() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], true),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 3);
+        assert_eq!(plan.listeners[1].url, original);
+        assert_eq!(plan.listeners[1].kind, ListenerKind::UdpSession);
+        assert!(plan.listeners[1].must_succeed);
+        assert_eq!(plan.listeners[1].source, ListenerPlanSource::Configured);
+        assert_eq!(plan.listeners[2].url, "quic://[::]:11012".parse().unwrap());
+        assert_eq!(plan.listeners[2].kind, ListenerKind::UdpSession);
+        assert!(!plan.listeners[2].must_succeed);
+        assert_eq!(
+            plan.listeners[2].source,
+            ListenerPlanSource::Ipv6Shadow { original }
+        );
+    }
+
+    #[test]
+    fn listener_plan_skips_quic_ipv6_shadow_when_ipv6_disabled() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], false),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 2);
+        assert_eq!(plan.listeners[1].url, original);
+    }
+
+    #[test]
+    fn listener_plan_skips_quic_ipv6_shadow_for_specific_addresses() {
+        for url in [
+            "quic://127.0.0.1:11012",
+            "quic://192.168.1.10:11012",
+            "quic://[::]:11012",
+            "quic://[::1]:11012",
+            "quic://localhost:11012",
+        ] {
+            let original: Url = url.parse().unwrap();
             let plan = plan_listeners(
-                ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![url.parse().unwrap()], true),
+                ListenerPlanRequest::new(uuid::Uuid::new_v4(), vec![original.clone()], true),
                 &registry(),
             );
 
             assert_eq!(plan.failures, Vec::new());
             assert_eq!(plan.listeners.len(), 2);
+            assert_eq!(plan.listeners[1].url, original);
         }
+    }
+
+    #[test]
+    fn listener_plan_skips_quic_ipv6_shadow_for_explicit_listener() {
+        for (urls, expected) in [
+            (["quic://0.0.0.0:11012", "quic://[::]:11012"], 3),
+            (["quic://[::]:11012", "quic://0.0.0.0:11012"], 3),
+            (["quic://0.0.0.0", "quic://[::]"], 3),
+            (["quic://0.0.0.0:11012/eth0", "quic://[::]:11012/eth1"], 4),
+            (["quic://0.0.0.0:0", "quic://[::]:0"], 4),
+        ] {
+            let urls = urls.map(|url| url.parse().unwrap()).to_vec();
+            let plan = plan_listeners(
+                ListenerPlanRequest::new(uuid::Uuid::new_v4(), urls, true),
+                &registry(),
+            );
+
+            assert_eq!(plan.failures, Vec::new());
+            assert_eq!(plan.listeners.len(), expected, "{plan:?}");
+            if expected == 3 {
+                assert!(plan.listeners.iter().all(|entry| entry.must_succeed));
+            }
+        }
+    }
+
+    struct QuicServerProtocol;
+
+    #[async_trait::async_trait]
+    impl ServerProtocolUpgrader<()> for QuicServerProtocol {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            matches!(scheme, "quic" | "faketcp")
+        }
+
+        async fn upgrade_tcp(
+            &self,
+            _socket: (),
+            _local_url: Url,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+
+        async fn upgrade_udp(
+            &self,
+            _session: crate::socket::udp::UdpSession,
+            _local_url: Url,
+            _admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+
+        async fn upgrade_byte_stream(
+            &self,
+            _socket: (),
+            _local_url: Url,
+            _remote_url: Option<Url>,
+        ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn prepare_listener_plan_adds_ipv6_shadow_for_quic() {
+        let original: Url = "quic://0.0.0.0:11012".parse().unwrap();
+        let config =
+            ListenerRuntimeConfig::new(vec![original.clone()], true, SocketContext::default());
+
+        let plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            uuid::Uuid::new_v4(),
+            Some(&QuicServerProtocol),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.transports.len(), 3);
+        assert_eq!(plan.transports[1].url(), &original);
+        assert!(plan.transports[1].must_succeed());
+        assert!(matches!(
+            &plan.transports[1],
+            TransportListenerConfig::Udp {
+                accept_kind: UdpSessionAcceptKind::Classified(
+                    crate::socket::udp::UdpSessionProtocol::Quic
+                ),
+                ..
+            }
+        ));
+        assert_eq!(
+            plan.transports[2].url(),
+            &"quic://[::]:11012".parse().unwrap()
+        );
+        assert!(!plan.transports[2].must_succeed());
+        assert!(matches!(
+            &plan.transports[2],
+            TransportListenerConfig::Udp {
+                accept_kind: UdpSessionAcceptKind::Classified(
+                    crate::socket::udp::UdpSessionProtocol::Quic
+                ),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(
+                uuid::Uuid::new_v4(),
+                vec!["faketcp://0.0.0.0:11013".parse().unwrap()],
+                true,
+            ),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        assert_eq!(plan.listeners.len(), 2);
     }
 
     #[test]
