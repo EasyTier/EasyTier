@@ -380,6 +380,7 @@ ring-crypto = ["easytier-core/ring-crypto"]
 tun = ["dep:tun", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
 linux-netlink = ["dep:netlink-sys"]
 proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
+system-proxy = ["reqwest/system-proxy"]
 websocket = [
     "dep:tokio-websockets",
     "dep:forwarded-header-value",

@@ -3,11 +3,14 @@ import { Button, Dialog, Textarea } from 'primevue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DerpMapApi } from '../modules/api'
+import { isTauriRuntime } from '../modules/desktopFile'
 import { copyText } from '../modules/utils'
 
 const props = defineProps<{ api: DerpMapApi }>()
 const peers = defineModel<string[]>({ required: true })
 const { t } = useI18n()
+const local = isTauriRuntime()
+const invalidSource = local ? 'invalid_local_source' : 'invalid_source'
 const publicMap = 'https://tailcat.dev/derpmap.json'
 const visible = ref(false)
 const source = ref('')
@@ -29,13 +32,16 @@ const inputError = computed(() => {
   }
   try {
     const url = new URL(value)
-    if (/^https:\/\/[^/\s]/i.test(value) && !url.username && !url.password && !value.includes('#') && url.port !== '0') {
+    const allowed = url.protocol === 'https:' || (local && url.protocol === 'http:')
+    if (allowed
+      && /^https?:\/\/[^/\s]/i.test(value)
+      && !url.username && !url.password && !value.includes('#') && url.port !== '0') {
       return ''
     }
   } catch {
-    // The field accepts only JSON objects and absolute HTTPS URLs.
+    // Only absolute HTTP(S) URLs and JSON objects are supported.
   }
-  return 'invalid_source'
+  return invalidSource
 })
 
 function open() {
@@ -96,7 +102,11 @@ async function addPeers() {
     result.value = { added, skipped: urls.length - added }
   } catch (reason) {
     if (request !== id) return
-    const codes = ['invalid_source', 'timeout', 'too_large', 'invalid_map', 'no_nodes']
+    if (reason === 'invalid_source') {
+      error.value = invalidSource
+      return
+    }
+    const codes = ['non_public_address', 'timeout', 'too_large', 'invalid_map', 'no_nodes']
     error.value = typeof reason === 'string' && codes.includes(reason) ? reason : 'fetch_failed'
   } finally {
     if (request === id) loading.value = false
@@ -109,7 +119,7 @@ async function addPeers() {
   <Dialog :visible="visible" modal :header="t('derp_map.add')" :style="{ width: '34rem', maxWidth: '95vw' }"
     @update:visible="close">
     <div class="flex flex-col gap-3">
-      <label for="derp-map-source">{{ t('derp_map.source') }}</label>
+      <label for="derp-map-source">{{ t(local ? 'derp_map.local_source' : 'derp_map.source') }}</label>
       <Textarea id="derp-map-source" v-model="source" rows="3" spellcheck="false" autocomplete="off"
         class="w-full font-mono text-sm" :disabled="loading" :invalid="!!inputError"
         @update:model-value="error = ''; result = undefined" />

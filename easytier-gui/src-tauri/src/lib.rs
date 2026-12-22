@@ -375,7 +375,7 @@ async fn save_network_config(app: AppHandle, cfg: NetworkConfig) -> Result<(), S
 
 #[tauri::command]
 async fn import_derp_map(source: String) -> Result<Vec<String>, easytier::derp_map::ImportError> {
-    easytier::derp_map::import(&source).await
+    easytier::derp_map::import(&source, easytier::derp_map::ImportMode::Local).await
 }
 
 #[tauri::command]

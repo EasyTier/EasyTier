@@ -14,6 +14,7 @@ initial_nodes_help: |
 derp_map:
   add: Add DERP map
   source: Paste a public HTTPS URL or the contents of a local DERP map JSON file
+  local_source: Paste an HTTP or HTTPS URL or the DERP map JSON
   help: EasyTier reads the map once when you add it. It appends ordinary derp:// initial nodes and never refreshes them automatically. DERP requires Secure Mode and does not support temporary credentials.
   example: Public map hosted by Tailscale (Tailcat)
   copy: Copy URL
@@ -21,6 +22,8 @@ derp_map:
   confirm: Add nodes
   success: "DERP nodes added: {added}. Duplicates skipped: {skipped}."
   invalid_source: Use a public HTTPS URL without credentials or a fragment, or paste the map JSON.
+  invalid_local_source: Use an HTTP or HTTPS URL without credentials or a fragment, or paste the map JSON.
+  non_public_address: The server resolved the URL to a non-public IP address. Check the server’s DNS settings or paste the map JSON.
   fetch_failed: Could not fetch the DERP map. Check that the URL returns the map directly.
   timeout: The DERP map request timed out. Try again.
   too_large: The DERP map exceeds the 1 MiB limit.

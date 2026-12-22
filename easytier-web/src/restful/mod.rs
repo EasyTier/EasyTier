@@ -247,7 +247,7 @@ impl RestfulServer {
     async fn handle_import_derp_map(
         Json(req): Json<ImportDerpMapRequest>,
     ) -> Result<Json<Vec<String>>, (StatusCode, Json<derp_map::ImportError>)> {
-        derp_map::import(&req.source)
+        derp_map::import(&req.source, derp_map::ImportMode::Web)
             .await
             .map(Json)
             .map_err(|err| {

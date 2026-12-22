@@ -14,6 +14,7 @@ initial_nodes_help: |
 derp_map:
   add: 添加 DERP map
   source: 粘贴公网 HTTPS 地址或本地 DERP map 的 JSON 文件内容
+  local_source: 粘贴 HTTP 或 HTTPS 地址，或 DERP map 的 JSON 内容
   help: 添加时仅读取一次 map，将可用节点追加为普通 derp:// 初始节点，后续不会自动刷新。DERP 要求开启安全模式，且不支持临时凭据。
   example: Tailscale 托管的 Tailcat 公共 map
   copy: 复制地址
@@ -21,6 +22,8 @@ derp_map:
   confirm: 添加节点
   success: 已添加 {added} 个 DERP 节点（跳过 {skipped} 个重复项）
   invalid_source: 请输入不含凭据和片段标识的公网 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  invalid_local_source: 请输入不含用户名、密码和片段标识（#）的 HTTP 或 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  non_public_address: 服务器解析到非公网 IP 地址，无法下载 DERP map。请检查服务器的 DNS 设置，或直接粘贴 map 的 JSON 内容。
   fetch_failed: 拉取 DERP map 失败，请检查该地址能否直接返回 map。
   timeout: 拉取 DERP map 超时，请重试。
   too_large: DERP map 超过 1 MiB 大小限制。
