@@ -7,6 +7,7 @@ use url::Url;
 pub mod composite;
 #[cfg(feature = "derp")]
 pub mod derp;
+mod dial;
 pub mod direct;
 pub mod hole_punch;
 // Kept public: the host-driven adapter chain is WASI-only production code
