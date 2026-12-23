@@ -347,6 +347,9 @@ struct AcceptResult {
 impl FakeTcpSocketListener {
     pub(crate) async fn accept_socket(&mut self) -> Result<FakeTcpSocket, TunnelError> {
         tracing::debug!("FakeTcpSocketListener waiting for accept");
+        // TODO: segments that arrive before the tuple is registered below are
+        // lost. A fast peer sends its first one right after the handshake, so
+        // its connection attempt then times out and has to be repeated.
         let (res, stack, socket) = loop {
             let res = self.do_accept().await?;
             let stack = self.get_stack(&res).await?;
