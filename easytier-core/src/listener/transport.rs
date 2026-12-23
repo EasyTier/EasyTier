@@ -105,7 +105,19 @@ where
         match upgrade {
             ServerProtocolUpgrade::Tunnel(tunnel) => self.handle_tunnel(tunnel).await,
             ServerProtocolUpgrade::Acceptor(mut acceptor) => loop {
-                let tunnel = acceptor.accept().await?;
+                let tunnel = match acceptor.accept().await {
+                    Ok(tunnel) => tunnel,
+                    // An idle per-session acceptor can finish normally.
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<crate::tunnel::TunnelError>(),
+                            Some(crate::tunnel::TunnelError::Shutdown)
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
                 let _ = self.handle_tunnel(tunnel).await;
             },
         }
@@ -1393,6 +1405,16 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(tcp_result.to_string(), "server tunnel acceptor finished");
+        struct IdleAcceptor;
+        #[async_trait]
+        impl ServerTunnelAcceptor for IdleAcceptor {
+            async fn accept(&mut self) -> anyhow::Result<Box<dyn crate::tunnel::Tunnel>> {
+                Err(crate::tunnel::TunnelError::Shutdown.into())
+            }
+        }
+        handler
+            .handle_upgrade(ServerProtocolUpgrade::Acceptor(Box::new(IdleAcceptor)))
+            .await?;
         assert_eq!(protocol.tcp_calls.load(Ordering::Relaxed), 1);
         assert_eq!(tunnel_handler.calls.load(Ordering::Relaxed), 2);
 

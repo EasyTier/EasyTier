@@ -97,9 +97,14 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
             return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data);
         }
         if let Some(src_ip) = meta.src_ip {
+            // OHOS reports IPv6 destinations but cannot select an IPv6 source.
+            #[cfg(target_env = "ohos")]
+            if src_ip.is_ipv6() {
+                return self.socket.send_to(data, addr).await;
+            }
             return udp_src::send_to_with_src_ip(&self.socket, src_ip, addr, data).await;
         }
-        self.socket.try_send_to(data, addr)
+        self.socket.send_to(data, addr).await
     }
 
     async fn recv_from_with_meta(
@@ -350,6 +355,231 @@ mod tests {
         .unwrap();
 
         assert_eq!(datagram.payload, b"after-oversized".as_slice());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn runtime_udp_socket_pins_configured_source_address() {
+        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let runtime_socket = RuntimeUdpSocket::new(socket.clone());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_port = socket.local_addr().unwrap().port();
+        let target = SocketAddr::from(([127, 0, 0, 2], server_port));
+
+        client.send_to(b"ping", target).await.unwrap();
+        let datagram = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime_socket.recv_datagram(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(datagram.payload, b"ping".as_slice());
+        assert_eq!(
+            datagram.meta.dst_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
+        );
+
+        runtime_socket
+            .send_to_with_meta(
+                b"pong",
+                datagram.remote_addr,
+                UdpSocketSendMeta {
+                    src_ip: datagram.meta.dst_ip,
+                    src_ifindex: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..len], b"pong");
+        assert_eq!(source, SocketAddr::from(([127, 0, 0, 2], server_port)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn runtime_udp_socket_dual_stack_pins_ipv4_source_address() {
+        let socket = Arc::new(UdpSocket::bind("[::]:0").await.unwrap());
+        let runtime_socket = RuntimeUdpSocket::new(socket.clone());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_port = socket.local_addr().unwrap().port();
+        let target = SocketAddr::from(([127, 0, 0, 2], server_port));
+
+        client.send_to(b"ping", target).await.unwrap();
+        let datagram = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime_socket.recv_datagram(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(datagram.payload, b"ping".as_slice());
+        assert_eq!(
+            datagram.meta.dst_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
+        );
+
+        runtime_socket
+            .send_to_with_meta(
+                b"pong",
+                datagram.remote_addr,
+                UdpSocketSendMeta {
+                    src_ip: datagram.meta.dst_ip,
+                    src_ifindex: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..len], b"pong");
+        assert_eq!(source, SocketAddr::from(([127, 0, 0, 2], server_port)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn runtime_udp_socket_pins_ipv6_source_address() {
+        use std::net::Ipv6Addr;
+
+        let socket = Arc::new(UdpSocket::bind("[::]:0").await.unwrap());
+        let runtime_socket = RuntimeUdpSocket::new(socket.clone());
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        let server_port = socket.local_addr().unwrap().port();
+        let target = SocketAddr::from((Ipv6Addr::LOCALHOST, server_port));
+
+        client.send_to(b"ping", target).await.unwrap();
+        let datagram = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime_socket.recv_datagram(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(datagram.payload, b"ping".as_slice());
+        assert_eq!(datagram.meta.dst_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        runtime_socket
+            .send_to_with_meta(
+                b"pong",
+                datagram.remote_addr,
+                UdpSocketSendMeta {
+                    src_ip: datagram.meta.dst_ip,
+                    src_ifindex: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..len], b"pong");
+        assert_eq!(source, target);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn runtime_udp_socket_default_meta_uses_normal_send() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender_addr = sender.local_addr().unwrap();
+        let runtime_socket = RuntimeUdpSocket::new(sender);
+
+        runtime_socket
+            .send_to_with_meta(
+                b"plain",
+                server.local_addr().unwrap(),
+                UdpSocketSendMeta::default(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            server.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..len], b"plain");
+        assert_eq!(source, sender_addr);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn runtime_udp_session_replies_from_received_destination_address() {
+        use easytier_core::socket::udp::{UdpSessionSocket, new_syn_packet};
+
+        let local_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+        let mut listener = new_runtime_udp_session_listener(
+            "udp://0.0.0.0:0".parse().unwrap(),
+            UdpSessionListenRequest::new(UdpBindOptions::port_bound_listener(local_addr)),
+            UdpSessionAcceptKind::EasyTierMux,
+            NetNS::new(None),
+        );
+        listener.listen().await.unwrap();
+        let port = listener.local_url().port().unwrap();
+        let listener = Arc::new(listener);
+        let accept = tokio::spawn({
+            let listener = listener.clone();
+            async move { listener.accept_session().await }
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = SocketAddr::from(([127, 0, 0, 2], port));
+        let syn = new_syn_packet(0x1122_3344, 0x0102_0304_0506_0708).into_bytes();
+        client.send_to(&syn, target).await.unwrap();
+
+        let mut sack = [0; 256];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut sack),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(len > 0);
+        assert_eq!(
+            source, target,
+            "SACK must leave from the destination address of the SYN"
+        );
+
+        let session = tokio::time::timeout(std::time::Duration::from_secs(2), accept)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        session.send(b"payload").await.unwrap();
+        let mut data = [0; 256];
+        let (len, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut data),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(len > 0);
+        assert_eq!(
+            source, target,
+            "session data must leave from the same destination address"
+        );
     }
 
     #[tokio::test]

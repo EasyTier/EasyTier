@@ -37,6 +37,9 @@ core_clap:
   ipv4:
     en: "ipv4 address of this vpn node, if empty, this node will only forward packets and no TUN device will be created"
     zh-CN: "此VPN节点的IPv4地址，如果为空，则此节点将仅转发数据包，不会创建TUN设备"
+  derp_map:
+    en: "Specify an HTTP(S) URL or a local JSON file path for the DERP map. EasyTier reads the map once at startup and adds all usable nodes as initial peers.\nEasyTier supports relay services compatible with the Tailscale DERP protocol. You can run your own DERP service or use one that allows third-party clients."
+    zh-CN: "指定 DERP map 的 HTTP(S) 地址或本地 JSON 文件路径。启动时读取一次，将所有可用节点添加为初始节点。\nEasyTier 支持兼容 Tailscale DERP 协议的中继服务。你可以自行部署 DERP 服务，或使用允许第三方客户端接入的服务。"
   ipv6:
     en: "ipv6 address of this vpn node, can be used together with ipv4 for dual-stack operation"
     zh-CN: "此VPN节点的IPv6地址，可与IPv4一起使用以进行双栈操作"

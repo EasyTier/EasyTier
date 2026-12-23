@@ -7,9 +7,27 @@ initial_nodes: Initial Nodes
 initial_nodes_help: |
   EasyTier does not distinguish between server and client roles.
   • Filling in Initial Nodes = plugging in the cable and joining an existing network.
-  • Leaving it empty = the node starts alone until others connect to it, or you connect it later yourself.
+  • Leaving it empty = the node starts alone and waits for other nodes to connect.
+  • Adding a derp:// initial node = discovering peers and relaying connections through DERP.
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
+derp_map:
+  add: Add DERP map
+  purpose: DERP helps peers discover each other and relays traffic when a direct connection fails.
+  services: EasyTier supports relay services compatible with the Tailscale DERP protocol. You can run your own DERP service or use one that allows third-party clients.
+  source: Enter a public HTTPS URL for the DERP map or paste its JSON content.
+  local_source: Enter an HTTP or HTTPS URL for the DERP map or paste its JSON content.
+  help: EasyTier adds usable nodes to the initial peer list on import. It does not refresh the map automatically. DERP requires Secure Mode and does not support temporary credentials.
+  confirm: Add nodes
+  success: "DERP nodes added: {added}. Duplicates skipped: {skipped}."
+  invalid_source: Use a public HTTPS URL without credentials or a fragment, or paste the map JSON.
+  invalid_local_source: Use an HTTP or HTTPS URL without credentials or a fragment, or paste the map JSON.
+  non_public_address: The server resolved the URL to a non-public IP address. Check the server’s DNS settings or paste the map JSON.
+  fetch_failed: Could not fetch the DERP map. Check that the URL returns the map directly.
+  timeout: The DERP map request timed out. Try again.
+  too_large: The DERP map exceeds the 1 MiB limit.
+  invalid_map: Invalid DERP map. Check the JSON and node details.
+  no_nodes: This map contains no usable DERP nodes.
 initial_node_placeholder: "Example: node.example.com"
 virtual_ipv4: Virtual IPv4
 virtual_ipv4_dhcp: DHCP
@@ -248,6 +266,15 @@ disable_udp_hole_punching_help: Disable udp hole punching
 enable_udp_broadcast_relay: UDP Broadcast Relay
 enable_udp_broadcast_relay_help: "Windows only: capture local UDP broadcast packets from physical interfaces and forward them to EasyTier peers. Helps games to find rooms in local network. Requires administrator privileges."
 
+enable_udp_fec: Enable UDP FEC
+enable_udp_fec_help: If both peers support forward error correction (FEC), enabling it on either peer protects UDP traffic in both directions.
+
+enable_udp_fec_kcp: Enable FEC for KCP Proxy Traffic
+enable_udp_fec_kcp_help: Include KCP proxy traffic in forward error correction when either peer enables UDP FEC.
+
+enable_udp_fec_quic: Enable FEC for QUIC Proxy Traffic
+enable_udp_fec_quic_help: Include QUIC proxy traffic in forward error correction when either peer enables UDP FEC.
+
 disable_upnp: Disable UPnP
 disable_upnp_help: Disable runtime UPnP/NAT-PMP port mapping for eligible listeners; automatic port mapping is enabled by default.
 
@@ -303,6 +330,9 @@ mapped_listeners_help: |
   e.g.: tcp://123.123.123.123:11223, can specify multiple.
 
 status:
+  overlay: Overlay
+  overlay_peers: Overlay peers
+  overlay_owner: Owner Peer ID
   version: Version
   local: Local
   server: Server
@@ -472,6 +502,7 @@ web:
   device_management:
     edit_network: Edit Network
     export_config: Export Config
+    config_exported: Config Exported
     delete_network: Delete Network
     network: Network
     select_network: Select Network
@@ -532,6 +563,7 @@ web:
     add_temporary_member: Add as temporary node
     add_temporary_hint: Temporary nodes join with a dedicated credential and never receive the network secret; they disconnect when it expires or is revoked
     add_temporary_needs_secure: Enable secure mode in the network settings before adding temporary nodes
+    add_temporary_derp_unsupported: Networks with a DERP initial node do not support temporary credentials, so temporary nodes cannot be added
     expires_at: expires
     locate_credential: Show credential
     no_candidate_devices: No devices available to add
@@ -563,6 +595,7 @@ web:
     proxy_cidr_invalid: Unrecognized address; enter an IPv4 address or CIDR like 192.168.1.0/24
     tab_credentials: Credentials
     credentials_hint: Credentials grant temporary devices short-lived access to this network; they expire automatically
+    credentials_derp_unsupported: Networks with a DERP initial node do not support credentials; revoke existing credentials before using DERP
     generate_credential: Generate Credential
     credential_id: Credential ID
     credential_secret: Credential Secret

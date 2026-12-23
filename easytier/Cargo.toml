@@ -3,7 +3,7 @@ name = "easytier"
 description = "A full meshed p2p VPN, connecting all your devices in one network with one command."
 homepage = "https://github.com/EasyTier/EasyTier"
 repository = "https://github.com/EasyTier/EasyTier"
-version = "2.7.1"
+version = "2.7.2"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["kkrainbow"]
@@ -161,6 +161,7 @@ smoltcp = { workspace = true, optional = true, features = [
     "socket-raw",
 ] }
 serde_json.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 
 clap = { workspace = true, features = [
     "string",
@@ -319,6 +320,7 @@ smoltcp = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 defguard_wireguard_rs = "0.12.0"
+nix = { version = "0.31.3", features = ["time"] }
 tokio-socks = "0.5.3"
 
 
@@ -377,6 +379,7 @@ ring-crypto = ["easytier-core/ring-crypto"]
 tun = ["dep:tun", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
 linux-netlink = ["dep:netlink-sys"]
 proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
+system-proxy = ["reqwest/system-proxy"]
 websocket = [
     "dep:tokio-websockets",
     "dep:forwarded-header-value",
@@ -435,7 +438,7 @@ upnp = [
 endpoint-discovery = [
     "dns-resolver",
     "dep:rustls",
-    "easytier-core/endpoint-discovery",
+    "easytier-core/derp",
 ]
 # Trust policy is opt-in, including when building with full features.
 system-certificates = ["endpoint-discovery", "easytier-core/system-certificates"]

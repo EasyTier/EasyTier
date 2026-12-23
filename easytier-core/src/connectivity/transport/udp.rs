@@ -52,33 +52,37 @@ pub async fn connect_udp<H>(
 where
     H: VirtualUdpSocketFactory,
 {
+    let candidates = udp_candidates(host, remote_addr, bind_addrs, default_bind, mode);
+    first_success(candidates.collect::<FuturesUnordered<_>>()).await
+}
+
+pub(crate) fn udp_candidates<H: VirtualUdpSocketFactory>(
+    host: Arc<H>,
+    remote_addr: SocketAddr,
+    mut bind_addrs: Vec<SocketAddr>,
+    default_bind: UdpBindOptions,
+    mode: UdpSessionMode,
+) -> impl Iterator<Item = impl Future<Output = anyhow::Result<ConnectedUdpSession>>> {
     let ip_version = if remote_addr.is_ipv4() {
         IpVersion::V4
     } else {
         IpVersion::V6
     };
     let default_bind = default_bind.with_ip_version(ip_version);
-    let futures = FuturesUnordered::new();
     if bind_addrs.is_empty() {
-        let local_addr = if remote_addr.is_ipv4() {
+        bind_addrs.push(if remote_addr.is_ipv4() {
             "0.0.0.0:0".parse().expect("static IPv4 bind address")
         } else {
             "[::]:0".parse().expect("static IPv6 bind address")
-        };
-        let bind = default_bind
-            .with_local_addr(Some(local_addr))
-            .with_only_v6(true);
-        futures.push(bind_and_connect(host.clone(), bind, remote_addr, mode));
-    } else {
-        for bind_addr in bind_addrs {
-            let bind = default_bind
-                .clone()
-                .with_local_addr(Some(bind_addr))
-                .with_only_v6(true);
-            futures.push(bind_and_connect(host.clone(), bind, remote_addr, mode));
-        }
+        });
     }
-    first_success(futures).await
+    bind_addrs.into_iter().map(move |addr| {
+        let bind = default_bind
+            .clone()
+            .with_local_addr(Some(addr))
+            .with_only_v6(true);
+        bind_and_connect(host.clone(), bind, remote_addr, mode)
+    })
 }
 
 async fn bind_and_connect<H>(

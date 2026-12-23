@@ -14,3 +14,10 @@ pub mod standalone;
 
 pub type Transport = MpscTunnel<Box<dyn Tunnel>>;
 pub type RpcTransactId = i64;
+
+fn create_rpc_tunnel_pair() -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
+    // Each peer RPC manager preallocates three duplex rings. Bound the idle
+    // cost per foreign network; writers await capacity when a ring fills.
+    const RPC_RING_CAPACITY: usize = 32;
+    crate::tunnel::ring::create_ring_tunnel_pair_with_capacity(RPC_RING_CAPACITY)
+}
