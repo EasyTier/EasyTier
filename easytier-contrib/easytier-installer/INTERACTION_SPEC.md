@@ -1,6 +1,6 @@
-# EasyTier 一键 Installer 交互规格（评审稿 v0.3）
+# EasyTier 一键 Installer 交互规格（v0.3）
 
-状态：**评审中，未实现**。本文档定稿前不改 installer 代码。评审通过后在实现 PR 中同步更新 README。
+状态：**v0.3 已确认**。实现及平台验证边界见 [README](README.md)。
 本版变更（相对 v0.2）：支持中英双语、全部菜单改为 Pro installer 同款方向键上下选择、初始节点默认留空、网络表单拆分为「4 项基本参数 + 默认跳过的高级选项」、新增 FreeBSD x86_64 支持、全平台默认服务名统一为 `easytier-core`、生成的 TOML 显式列出全部参数及默认值。
 
 ---

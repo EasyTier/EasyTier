@@ -1,0 +1,400 @@
+_version: 2
+back:
+  en: "Back"
+  zh-CN: "返回上级菜单"
+cancel:
+  en: "Cancel"
+  zh-CN: "取消"
+exit:
+  en: "Exit"
+  zh-CN: "退出"
+again:
+  en: "Another action"
+  zh-CN: "再执行其他操作"
+pick:
+  en: "Select an action (↑/↓ and Enter)"
+  zh-CN: "请选择操作（↑/↓ 移动，Enter 确认）"
+elevate:
+  en: "Administrator privileges required. Run as root or approve elevation."
+  zh-CN: "需要管理员权限，请以 root 身份运行或允许提权。"
+uac:
+  en: "Continuing in an administrator window…"
+  zh-CN: "正在管理员窗口继续…"
+bad_args:
+  en: "Invalid arguments. Check the options and network groups below."
+  zh-CN: "参数有误，请检查下列选项及网络分组。"
+error:
+  en: "Error"
+  zh-CN: "出错"
+retry:
+  en: "Retry"
+  zh-CN: "重试"
+menu:
+  en: "Return to main menu"
+  zh-CN: "返回主菜单"
+suggest:
+  en: "Check permissions and free space, then run easytier-installer status --install-dir"
+  zh-CN: "检查权限和可用空间，再运行 easytier-installer status --install-dir"
+help:
+  en: "EasyTier One-Click Installer. Run in a terminal for the interactive menu."
+  zh-CN: "EasyTier 一键安装器。在终端中直接运行即可进入交互菜单。"
+actions:
+  en: "Install, upgrade, remove or inspect an installation"
+  zh-CN: "安装、升级、卸载或查看安装状态"
+sources:
+  en: "Choose one package source"
+  zh-CN: "选择一种安装包来源"
+group:
+  en: "Repeat a network group for each network. Repeat --peer and --proxy-cidr as needed. Defaults to DHCP with no peers."
+  zh-CN: "每个网络重复一组参数，--peer 和 --proxy-cidr 可重复。默认 DHCP，初始节点为空。"
+opts:
+  en: "Directory, service, language and trusted GitHub proxy"
+  zh-CN: "安装目录、服务名、语言和可信 GitHub 代理"
+modes:
+  en: "Skip prompts, extract only, take ownership, merge changed defaults, purge configs or show diagnostics"
+  zh-CN: "跳过确认、仅解压、接管、合并默认值变更、清除配置或显示诊断"
+examples:
+  en: "Examples"
+  zh-CN: "常用命令"
+dir_error:
+  en: "Choose a dedicated absolute directory without links, shell characters or Unix whitespace."
+  zh-CN: "请选择独立的绝对路径，避免软链、特殊字符和 Unix 路径中的空白。"
+disk:
+  en: "At least 200 MiB of writable space is required."
+  zh-CN: "目录必须可写且至少有 200 MiB 可用空间。"
+locked:
+  en: "Another installer is running. Wait for it to finish."
+  zh-CN: "已有安装器正在运行，请等待它结束。"
+service_error:
+  en: "Service operation failed. Check the service log, ports and advanced listeners."
+  zh-CN: "服务操作失败，请检查服务日志、端口占用及高级选项中的监听器。"
+reboot:
+  en: "Some files will be removed when Windows restarts."
+  zh-CN: "部分文件已安排在下次重启时删除。"
+unsupported_init:
+  en: "No supported service manager. Use --no-service for files only."
+  zh-CN: "未找到支持的服务管理器，请用 --no-service 仅安装程序文件。"
+invalid_service:
+  en: "Invalid service name. Use letters, digits, underscores or hyphens."
+  zh-CN: "服务名无效，请使用英文字母、数字、下划线或连字符。"
+invalid_server:
+  en: "Invalid config server URL. Encode special characters."
+  zh-CN: "配置中心 URL 无效，请对特殊字符编码。"
+running:
+  en: "running"
+  zh-CN: "运行中"
+stopped:
+  en: "stopped"
+  zh-CN: "已停止"
+free:
+  en: "available"
+  zh-CN: "未占用"
+auto:
+  en: "start at boot"
+  zh-CN: "开机自启"
+yes:
+  en: "yes"
+  zh-CN: "是"
+no:
+  en: "no"
+  zh-CN: "否"
+service:
+  en: "Target service"
+  zh-CN: "目标服务"
+observe:
+  en: "Checking service health for 6 seconds…"
+  zh-CN: "正在观察服务是否稳定运行 6 秒…"
+check:
+  en: "Configuration rejected. The running service has not been changed. Check syntax and listener addresses."
+  zh-CN: "配置预检失败，运行中的服务未改动，请检查语法和监听器地址。"
+collision:
+  en: "Existing installation or service. Check ownership before downloading. Use --takeover or --service-name easytier-core-2 --install-dir"
+  zh-CN: "发现已有安装或服务，尚未下载。确认来源后可使用 --takeover，或另用 --service-name easytier-core-2 --install-dir"
+not_found:
+  en: "No installation found. Check --install-dir or use install."
+  zh-CN: "没有找到安装，请检查 --install-dir 或使用 install。"
+bad_record:
+  en: "Invalid installation record. Verify installer.toml and the installation directory."
+  zh-CN: "安装记录无效，请核对 installer.toml 和安装路径。"
+rollback:
+  en: "Restored the previous files and service."
+  zh-CN: "已恢复原有文件与服务。"
+rollback_error:
+  en: "Recovery incomplete. Backup retained at"
+  zh-CN: "未能完整恢复，请检查保留的备份"
+backup:
+  en: "Backup saved to"
+  zh-CN: "备份已保存到"
+preserve:
+  en: "Leaving unrelated files untouched"
+  zh-CN: "已保留其他文件"
+duplicate:
+  en: "Duplicate configuration filename. Rename the conflicting file first."
+  zh-CN: "发现同名配置文件，请先更名解决冲突。"
+changed:
+  en: "Configuration or service changed during confirmation. Reload and try again."
+  zh-CN: "确认期间配置或服务发生变化，请重新加载后再试。"
+old_script:
+  en: "Legacy install.sh detected. Enabled or running .conf networks will be migrated and the script service removed."
+  zh-CN: "发现旧版 install.sh，将迁移启用或运行中的 .conf 网络并注销旧脚本服务。"
+external:
+  en: "The service uses external configuration. Check its path before taking ownership."
+  zh-CN: "服务使用外部配置，请确认配置所在路径后再接管。"
+title:
+  en: "EasyTier One-Click Installer"
+  zh-CN: "EasyTier 一键安装器"
+inspect:
+  en: "Checking local environment…"
+  zh-CN: "正在检查当前环境…"
+directory:
+  en: "Install directory"
+  zh-CN: "安装目录"
+installed:
+  en: "Existing installation"
+  zh-CN: "已有安装"
+none:
+  en: "Not detected"
+  zh-CN: "未检测到"
+install:
+  en: "Install EasyTier as a system service"
+  zh-CN: "安装 EasyTier（注册为系统服务）"
+files:
+  en: "Download and extract binaries only"
+  zh-CN: "仅下载并解压程序文件（不注册系统服务）"
+language:
+  en: "Language / 语言"
+  zh-CN: "Language / 语言"
+proxy:
+  en: "Network / download proxy settings"
+  zh-CN: "网络 / 下载代理设置"
+trust:
+  en: "Both packages and checksums use this proxy. Only use a trusted prefix."
+  zh-CN: "安装包和校验清单都将从该代理下载，请确认信任此代理。"
+prefix:
+  en: "GitHub proxy prefix (empty for direct access)"
+  zh-CN: "GitHub 代理前缀（留空直连）"
+update:
+  en: "Upgrade or switch channels"
+  zh-CN: "升级 / 切换版本渠道"
+manage:
+  en: "Manage networks"
+  zh-CN: "管理网络配置"
+remove:
+  en: "Uninstall EasyTier"
+  zh-CN: "卸载 EasyTier"
+standalone:
+  en: "Install alongside in another directory with another service name"
+  zh-CN: "保留现有服务，另选目录和服务名并存安装"
+name:
+  en: "New service name"
+  zh-CN: "新服务名"
+conflict:
+  en: "This installation or service is not managed here. No changes made."
+  zh-CN: "该目录或服务不属于本次安装，尚未做任何改动。"
+take:
+  en: "Take ownership, back up configuration and upgrade"
+  zh-CN: "接管并升级（备份现有配置）"
+replace:
+  en: "Remove previous service and install afresh after backup"
+  zh-CN: "备份配置，卸载原服务再全新安装"
+take_confirm:
+  en: "Back up and replace the listed service and files?"
+  zh-CN: "确认备份并替换上述服务和程序文件吗？"
+gui:
+  en: "This service name may conflict with GUI or legacy installs. The GUI could lose control. Continue?"
+  zh-CN: "该名称可能与桌面版或旧脚本冲突，接管后 GUI 可能无法管理。仍要继续吗？"
+channel:
+  en: "Choose a package channel"
+  zh-CN: "请选择要安装的版本渠道"
+release:
+  en: "Release (latest stable)"
+  zh-CN: "正式版 Release（最新稳定版）"
+nightly:
+  en: "Nightly (rolling build, may be unstable)"
+  zh-CN: "Nightly 每日构建版（滚动构建，可能不稳定）"
+prerelease:
+  en: "Pre-release (recent test versions)"
+  zh-CN: "测试版 Pre-release（最近的测试版本）"
+tag:
+  en: "Enter version or tag"
+  zh-CN: "手动指定版本号或 tag"
+local:
+  en: "Local zip or custom URL"
+  zh-CN: "本地 zip 包或自定义下载地址"
+same:
+  en: "This Nightly build is already installed."
+  zh-CN: "当前 Nightly 与远端最近构建一致。"
+reinstall:
+  en: "Reinstall anyway"
+  zh-CN: "仍然重新安装"
+join:
+  en: "How should this device join networks?"
+  zh-CN: "这台设备要如何加入网络？"
+local_net:
+  en: "Configure local networks now"
+  zh-CN: "现在配置本地网络"
+remote:
+  en: "Manage via config server"
+  zh-CN: "交给配置中心管理"
+empty:
+  en: "Start without networks for now"
+  zh-CN: "暂时不配置任何网络"
+server:
+  en: "Config server URL"
+  zh-CN: "配置中心地址"
+remote_notice:
+  en: "Manage remote networks in the web console. Local names and IPs may conflict. Continue?"
+  zh-CN: "远端网络请前往 Web 控制台管理。与本地网络可能重名或 IP 冲突，仍要继续吗？"
+add_also:
+  en: "Also add local networks"
+  zh-CN: "同时添加本地网络"
+skip:
+  en: "Skip for now"
+  zh-CN: "暂不添加"
+added:
+  en: "Network added in memory"
+  zh-CN: "已添加网络，尚未写入磁盘"
+done:
+  en: "Continue with these networks"
+  zh-CN: "完成，按当前配置继续安装"
+more:
+  en: "Add another local network"
+  zh-CN: "继续添加另一个本地网络"
+keep:
+  en: "Keep all current networks and upgrade programs"
+  zh-CN: "保留现有全部网络配置，只升级程序文件"
+edit_now:
+  en: "Adjust networks as part of this upgrade"
+  zh-CN: "顺便调整网络配置，升级时一起执行"
+defaults:
+  en: "Explicit TOML settings"
+  zh-CN: "TOML 显式参数"
+pin:
+  en: "Keep all existing values"
+  zh-CN: "保留当前 TOML 中的所有参数值"
+adopt:
+  en: "Review changes to template defaults"
+  zh-CN: "检查新版模板默认参数变化"
+no_diff:
+  en: "No default values changed."
+  zh-CN: "没有默认参数变更。"
+confirm:
+  en: "Confirm these changes?"
+  zh-CN: "确认执行上述操作吗？"
+start_install:
+  en: "Start download and installation?"
+  zh-CN: "确认开始下载并安装吗？"
+complete:
+  en: "Done"
+  zh-CN: "操作完成"
+links:
+  en: "Create links under /usr/local/bin, preserving unrelated files."
+  zh-CN: "在 /usr/local/bin 创建命令软链，保留其他安装的文件。"
+archive:
+  en: "Remove programs and service, back up network configurations"
+  zh-CN: "卸载程序和服务，备份保留网络配置"
+purge:
+  en: "Permanently remove all local network configurations"
+  zh-CN: "完全清除，永久删除全部本地网络配置"
+sure:
+  en: "Permanently delete the listed configurations? This cannot be undone."
+  zh-CN: "确定永久删除所列网络配置吗？此操作无法撤销。"
+networks:
+  en: "Local networks"
+  zh-CN: "本地网络"
+enabled:
+  en: "enabled"
+  zh-CN: "已启用"
+disabled:
+  en: "disabled"
+  zh-CN: "已停用"
+new:
+  en: "Add network"
+  zh-CN: "新增网络"
+edit:
+  en: "Edit network"
+  zh-CN: "修改网络"
+disable:
+  en: "Disable network"
+  zh-CN: "停用网络"
+enable:
+  en: "Enable network"
+  zh-CN: "启用网络"
+delete:
+  en: "Delete network"
+  zh-CN: "删除网络"
+change_server:
+  en: "Configure or remove config server"
+  zh-CN: "配置 / 取消配置中心"
+live:
+  en: "Live node and peer status"
+  zh-CN: "查看实时组网状态"
+select_net:
+  en: "Select a network"
+  zh-CN: "请选择网络"
+nothing:
+  en: "No matching networks."
+  zh-CN: "没有符合条件的网络。"
+archive_net:
+  en: "Archive in backup/"
+  zh-CN: "移到 backup/ 归档"
+remove_server:
+  en: "Remove config server"
+  zh-CN: "移除配置中心"
+change:
+  en: "Add or change"
+  zh-CN: "添加或更换"
+interrupt:
+  en: "Restarting the service briefly disconnects all local networks (typically 1–3 seconds)."
+  zh-CN: "重启服务会使其他本地网络短暂重连（通常 1～3 秒）。"
+restart:
+  en: "Restart now"
+  zh-CN: "立即重启生效"
+defer:
+  en: "Save without restarting"
+  zh-CN: "先保存到磁盘，暂不重启服务"
+pending:
+  en: "%{n} pending changes. Restart the service now?"
+  zh-CN: "有 %{n} 项网络变更尚未生效，是否现在重启服务？"
+idle:
+  en: "No networks remain. Stop the service instead of running idle?"
+  zh-CN: "已无网络，是否停止服务？默认空载运行。"
+fix:
+  en: "Open network management before retrying"
+  zh-CN: "进入网络管理修改后再升级"
+chinese:
+  en: "简体中文"
+  zh-CN: "简体中文"
+english:
+  en: "English"
+  zh-CN: "English"
+overlap:
+  en: "FreeBSD cannot share this TCP listener. Change the port or choose no inbound connections in advanced settings."
+  zh-CN: "FreeBSD 无法共享此 TCP 监听地址，请在高级选项中修改端口或选择不监听入站连接。"
+choose_install:
+  en: "Select an installation or the default target"
+  zh-CN: "请选择要操作的安装或默认目标"
+desktop:
+  en: "Desktop (GUI), kept separately"
+  zh-CN: "桌面版（GUI），独立保留"
+other:
+  en: "Other EasyTier services"
+  zh-CN: "其他 EasyTier 服务"
+diagnostic:
+  en: "Diagnostic log"
+  zh-CN: "诊断日志"
+io_error:
+  en: "Cannot access a required file or command. Check permissions and disk space."
+  zh-CN: "文件或命令不可用，请检查访问权限和可用空间。"
+confirm_managed:
+  en: "These files and registered service will be affected. Other services are preserved."
+  zh-CN: "本次只处理列出的文件和服务，其他服务保持不变。"
+status_wait:
+  en: "Waiting for another process to release the service"
+  zh-CN: "正在等待服务释放"
+duplicate_id:
+  en: "Enabled networks must have different instance IDs."
+  zh-CN: "启用的网络必须使用不同的实例 ID。"
+unsupported_import:
+  en: "Cannot safely migrate these service arguments. Export the network settings to TOML or install alongside the existing service."
+  zh-CN: "无法无损迁移现有启动参数，请先将网络配置导出为 TOML，或选择并存安装。"
