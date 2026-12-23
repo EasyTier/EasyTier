@@ -56,6 +56,7 @@ cfg_select! {
 
     windows => {
         pub mod npcap;
+        pub mod wfp;
 
         pub fn create_tun(
             interface_name: &str,

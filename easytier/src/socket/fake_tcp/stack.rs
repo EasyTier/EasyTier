@@ -57,6 +57,8 @@ use tracing::{error, info, trace, warn};
 
 const TIMEOUT: time::Duration = time::Duration::from_secs(1);
 const MPMC_BUFFER_LEN: usize = 512;
+/// Stays well inside the window that stateful middleboxes track.
+const MAX_UNACKED_LEN: u32 = 64 * 1024;
 const TCP_OPTION_END: u8 = 0;
 const TCP_OPTION_NOP: u8 = 1;
 const TCP_OPTION_SACK: u8 = 5;
@@ -171,6 +173,7 @@ pub struct Socket {
     seq: AtomicU32,
     ack: AtomicU32,
     last_ack: AtomicU32,
+    sends_acks: bool,
     state: AtomicCell<State>,
 }
 
@@ -207,6 +210,7 @@ impl Socket {
                 seq: AtomicU32::new(0),
                 ack: AtomicU32::new(ack.unwrap_or(0)),
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
+                sends_acks: false,
                 state: AtomicCell::new(state),
             },
             incoming_tx,
@@ -244,6 +248,48 @@ impl Socket {
                 self.tun.try_send(&buf).ok().and(Some(()))
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// Acknowledges received data from this stack.
+    ///
+    /// Normally the kernel does that, because it receives the same segments.
+    /// This has to be called when they are hidden from it.
+    #[cfg(any(windows, test))]
+    pub fn take_over_acks(&mut self) {
+        self.sends_acks = true;
+
+        // Until it gets an ACK from us, the accepting side does not know the
+        // sequence number its kernel started with.
+        if self.ack.load(Ordering::Relaxed) != 0 {
+            self.send_ack();
+        }
+    }
+
+    fn send_ack(&self) {
+        let ack = self.build_tcp_packet(TCP_FLAG_ACK, None);
+        if let Err(error) = self.tun.try_send(&ack) {
+            trace!(?error, "failed to send ACK");
+        }
+    }
+
+    fn update_ack(&self, new_ack: u32) {
+        if !self.sends_acks {
+            self.ack.store(new_ack, Ordering::Relaxed);
+            return;
+        }
+
+        // Segments can arrive out of order, and the peer's kernel still sends
+        // its own ones from the start of the connection. Zero means that
+        // nothing has been received yet.
+        let ack = self.ack.load(Ordering::Relaxed);
+        if ack != 0 && new_ack.wrapping_sub(ack) as i32 <= 0 {
+            return;
+        }
+        self.ack.store(new_ack, Ordering::Relaxed);
+
+        if new_ack.wrapping_sub(self.last_ack.load(Ordering::Relaxed)) >= MAX_UNACKED_LEN {
+            self.send_ack();
         }
     }
 
@@ -321,7 +367,7 @@ impl Socket {
 
                     let new_ack =
                         (tcp_packet.seq_number().0 as u32).wrapping_add(payload.len() as u32);
-                    self.ack.store(new_ack, Ordering::Relaxed);
+                    self.update_ack(new_ack);
 
                     for (kind, option_payload) in TcpOptionIter::new(tcp_packet.options()) {
                         if kind == TCP_OPTION_SACK {
@@ -833,6 +879,34 @@ mod tests {
             accepted.tun.take_sent(),
             [(9_000, 5_005, 5), (9_005, 5_005, 4)]
         );
+    }
+
+    #[tokio::test]
+    async fn stack_acknowledges_data_the_kernel_does_not_see() {
+        let mut accepted = Accepted::new();
+        accepted.socket.take_over_acks();
+        assert_eq!(accepted.tun.take_sent(), []);
+
+        // The first segment tells where the peer started.
+        accepted.push(3_000_000_000, 9_000, b"hello");
+        accepted.recv().await;
+        assert_eq!(accepted.tun.take_sent(), [(9_000, 3_000_000_005, 0)]);
+
+        let payload = [1; 1024];
+        let mut seq = 3_000_000_005;
+        for _ in 0..MAX_UNACKED_LEN / 1024 {
+            assert_eq!(accepted.tun.take_sent(), []);
+            accepted.push(seq, 9_000, &payload);
+            accepted.recv().await;
+            seq += 1024;
+        }
+        assert_eq!(accepted.tun.take_sent(), [(9_000, seq, 0)]);
+
+        // A late segment does not move the acknowledgment back.
+        accepted.push(seq - 4096, 9_000, &payload);
+        accepted.recv().await;
+        accepted.socket.try_send(b"reply").unwrap();
+        assert_eq!(accepted.tun.take_sent(), [(9_000, seq, 5)]);
     }
 
     #[tokio::test]

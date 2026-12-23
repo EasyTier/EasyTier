@@ -45,6 +45,42 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
     None
 }
 
+/// Keeps the kernel's side of the connection quiet while the value lives.
+///
+/// The kernel sends no data itself, so every ACK for tunnel data looks invalid
+/// to it, and it answers with an ACK of its own. Windows does not limit these
+/// answers. Two Windows hosts would exchange tens of thousands per second, even
+/// while the tunnel is idle.
+#[cfg(windows)]
+async fn silence_kernel(socket: &mut stack::Socket) -> Option<netfilter::wfp::InboundBlock> {
+    let (SocketAddr::V4(local_addr), SocketAddr::V4(remote_addr)) =
+        (socket.local_addr(), socket.remote_addr())
+    else {
+        return None;
+    };
+
+    let block = tokio::task::spawn_blocking(move || {
+        netfilter::wfp::InboundBlock::new(local_addr, remote_addr)
+    })
+    .await
+    .map_err(io::Error::other)
+    .flatten();
+    match block {
+        Ok(block) => {
+            socket.take_over_acks();
+            Some(block)
+        }
+        Err(error) => {
+            tracing::warn!(?error, "failed to hide FakeTCP segments from the kernel");
+            None
+        }
+    }
+}
+
+/// Linux and macOS limit how often the kernel answers unexpected ACKs.
+#[cfg(not(windows))]
+async fn silence_kernel(_socket: &mut stack::Socket) {}
+
 struct IpToIfNameCache {
     ip_to_ifname: DashMap<IpAddr, (String, Option<MacAddr>)>,
 }
@@ -364,7 +400,7 @@ impl FakeTcpSocketListener {
         // TODO: segments that arrive before the tuple is registered below are
         // lost. A fast peer sends its first one right after the handshake, so
         // its connection attempt then times out and has to be repeated.
-        let (res, stack, socket) = loop {
+        let (res, stack, mut socket) = loop {
             let res = self.do_accept().await?;
             let stack = match self.get_stack(&res).await {
                 Ok(stack) => stack,
@@ -404,10 +440,12 @@ impl FakeTcpSocketListener {
         );
 
         let transport_label = faketcp_transport_label(stack.driver_type());
+        let kernel_guard = silence_kernel(&mut socket).await;
         Ok(FakeTcpSocket::new(
             socket,
             transport_label,
-            (build_os_socket_reader_task(res.socket), stack),
+            // The kernel has to see the peer again when its socket closes.
+            (kernel_guard, build_os_socket_reader_task(res.socket), stack),
         ))
     }
 
@@ -490,7 +528,7 @@ async fn connect_socket_with_cache(
     let stack = stack::Stack::new(tun, mac);
     let transport_label = faketcp_transport_label(stack.driver_type());
 
-    let socket = stack
+    let mut socket = stack
         .try_alloc_established_socket(local_addr, remote_addr, stack::State::SynSent)
         .ok_or(TunnelError::InternalError(
             "FakeTCP stack closed while allocating socket".into(),
@@ -510,10 +548,11 @@ async fn connect_socket_with_cache(
 
     tracing::info!(local_addr = ?socket.local_addr(), "FakeTCP socket connected");
 
+    let kernel_guard = silence_kernel(&mut socket).await;
     Ok(FakeTcpSocket::new(
         socket,
         transport_label,
-        (build_os_socket_reader_task(os_stream), stack),
+        (kernel_guard, build_os_socket_reader_task(os_stream), stack),
     ))
 }
 
