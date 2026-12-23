@@ -209,6 +209,11 @@ impl TcpConnectOptions {
 pub trait VirtualTcpSocketFactory: Send + Sync + 'static {
     type Socket: VirtualTcpSocket;
 
+    /// Whether this host can currently open sockets for `purpose`.
+    fn supports_tcp_purpose(&self, _purpose: TcpSocketPurpose) -> bool {
+        true
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket>;
 }
 

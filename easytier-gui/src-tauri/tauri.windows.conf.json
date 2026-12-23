@@ -2,9 +2,7 @@
     "bundle": {
         "externalBin": [],
         "resources": [
-            "./wintun.dll",
-            "./Packet.dll",
-            "./*.sys"
+            "./wintun.dll"
         ],
         "windows": {
             "nsis": {

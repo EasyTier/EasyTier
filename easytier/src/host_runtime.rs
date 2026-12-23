@@ -57,9 +57,22 @@ pub(crate) fn native_host_runtime() -> Arc<NativeHostRuntime> {
 impl VirtualTcpSocketFactory for NativeHostRuntime {
     type Socket = RuntimeTcpSocket;
 
+    fn supports_tcp_purpose(&self, purpose: TcpSocketPurpose) -> bool {
+        #[cfg(feature = "faketcp")]
+        let faketcp = || crate::socket::fake_tcp::unavailable_reason().is_none();
+        #[cfg(not(feature = "faketcp"))]
+        let faketcp = || false;
+
+        purpose != TcpSocketPurpose::FakeTcp || faketcp()
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         #[cfg(feature = "faketcp")]
         if options.purpose == TcpSocketPurpose::FakeTcp {
+            if let Some(reason) = crate::socket::fake_tcp::unavailable_reason() {
+                anyhow::bail!(reason);
+            }
+
             let remote_addr = options.remote_addr;
             let socket_mark = options.bind.context.socket_mark;
             let net_ns = NetNS::from_socket_context(&options.bind.context);

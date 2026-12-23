@@ -31,6 +31,20 @@ use tokio_util::task::AbortOnDropHandle;
 
 use dashmap::DashMap;
 
+/// Explains why FakeTCP does not work on this host, or returns `None` if it
+/// does.
+pub(crate) fn unavailable_reason() -> Option<&'static str> {
+    #[cfg(windows)]
+    if !netfilter::npcap::is_available() {
+        return Some(
+            "FakeTCP on Windows needs the Npcap driver. \
+             Install it from https://npcap.com/#download and restart EasyTier.",
+        );
+    }
+
+    None
+}
+
 struct IpToIfNameCache {
     ip_to_ifname: DashMap<IpAddr, (String, Option<MacAddr>)>,
 }
@@ -352,7 +366,21 @@ impl FakeTcpSocketListener {
         // its connection attempt then times out and has to be repeated.
         let (res, stack, socket) = loop {
             let res = self.do_accept().await?;
-            let stack = self.get_stack(&res).await?;
+            let stack = match self.get_stack(&res).await {
+                Ok(stack) => stack,
+                // Not every interface can be captured, for example loopback
+                // on Windows. That must not take the listener down.
+                Err(error) => {
+                    tracing::warn!(
+                        target: "CORE::INSTANCE::CONNECTION",
+                        %error,
+                        interface_name = res.interface_name,
+                        remote_addr = %res.remote_addr,
+                        "cannot capture FakeTCP segments, dropping the accepted connection"
+                    );
+                    continue;
+                }
+            };
             let socket = stack.try_alloc_established_socket(
                 res.local_addr,
                 res.remote_addr,
@@ -505,6 +533,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "loopback traffic does not pass an Npcap adapter")]
     async fn faketcp_socket_pingpong() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             #[cfg(target_family = "unix")]

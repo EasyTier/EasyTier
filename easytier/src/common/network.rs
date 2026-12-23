@@ -349,7 +349,7 @@ fn get_or_refresh_interfaces(
     Some(ifaces)
 }
 
-#[cfg(feature = "faketcp")]
+#[cfg(all(feature = "faketcp", not(windows)))]
 fn convert_pnet_interface(iface: pnet_datalink::NetworkInterface) -> NetworkInterface {
     let internal = iface.is_loopback();
     let addr = iface
@@ -387,7 +387,7 @@ async fn collect_interfaces_in_current_namespace(filter: bool) -> Vec<NetworkInt
         Ok(ifaces) => ifaces,
         Err(error) => {
             tracing::warn!(?error, "failed to enumerate network interfaces");
-            #[cfg(feature = "faketcp")]
+            #[cfg(all(feature = "faketcp", not(windows)))]
             {
                 match std::panic::catch_unwind(pnet_datalink::interfaces) {
                     Ok(ifaces) => ifaces.into_iter().map(convert_pnet_interface).collect(),
@@ -399,7 +399,7 @@ async fn collect_interfaces_in_current_namespace(filter: bool) -> Vec<NetworkInt
                     }
                 }
             }
-            #[cfg(not(feature = "faketcp"))]
+            #[cfg(not(all(feature = "faketcp", not(windows))))]
             return Vec::new();
         }
     };

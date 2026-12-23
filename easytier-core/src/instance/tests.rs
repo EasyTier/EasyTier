@@ -113,6 +113,50 @@ fn core_plans_transport_and_external_listener_capabilities() {
 }
 
 #[test]
+fn unavailable_listener_reports_what_the_host_needs() {
+    struct UnavailableFactory;
+
+    impl ExternalListenerFactory<()> for UnavailableFactory {
+        fn supports_scheme(&self, _scheme: &str) -> bool {
+            false
+        }
+
+        fn unavailable_reason(&self, scheme: &str) -> Option<String> {
+            (scheme == "faketcp").then(|| "install the driver".to_owned())
+        }
+
+        fn create(
+            &self,
+            _request: ExternalListenerRequest,
+        ) -> Box<dyn SocketListener<Accepted = ()>> {
+            unreachable!()
+        }
+    }
+
+    let config = ListenerRuntimeConfig::new(
+        vec![
+            "tcp://127.0.0.1:11010".parse().unwrap(),
+            "faketcp://127.0.0.1:11013".parse().unwrap(),
+        ],
+        false,
+        SocketContext::default(),
+    );
+
+    let plan = prepare_listener_plan::<(), ()>(
+        Some(&config),
+        uuid::Uuid::new_v4(),
+        Some(&TestServerProtocol),
+        Some(&UnavailableFactory),
+    )
+    .unwrap();
+
+    assert_eq!(plan.transports.len(), 2);
+    assert!(plan.external.is_empty());
+    assert_eq!(plan.failures.len(), 1);
+    assert_eq!(plan.failures[0].message, "install the driver");
+}
+
+#[test]
 fn unsupported_protocol_listener_becomes_a_plan_failure() {
     let config = ListenerRuntimeConfig::new(
         vec!["wg://127.0.0.1:11011".parse().unwrap()],

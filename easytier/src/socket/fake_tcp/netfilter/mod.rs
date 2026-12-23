@@ -1,3 +1,4 @@
+#[cfg(not(windows))]
 pub mod pnet;
 
 use std::{io, net::SocketAddr, sync::Arc};
@@ -53,28 +54,16 @@ cfg_select! {
         }
     }
 
-    all(windows, any(target_arch = "x86_64", target_arch = "x86")) => {
-        pub mod windivert;
+    windows => {
+        pub mod npcap;
 
         pub fn create_tun(
             interface_name: &str,
             src_addr: Option<SocketAddr>,
             dst_addr: SocketAddr,
         ) -> io::Result<Arc<dyn super::stack::Tun>> {
-            match windivert::WinDivertTun::new(src_addr, dst_addr) {
-                Ok(tun) => Ok(Arc::new(tun)),
-                Err(e) => {
-                    tracing::warn!(
-                        ?e,
-                        ?dst_addr,
-                        "WinDivertTun init failed, falling back to PnetTun"
-                    );
-                    Ok(Arc::new(pnet::PnetTun::new(
-                        interface_name,
-                        pnet::create_packet_filter(src_addr, dst_addr),
-                    )?))
-                }
-            }
+            let tun = npcap::NpcapTun::new(interface_name, src_addr, dst_addr)?;
+            Ok(Arc::new(tun))
         }
     }
 
