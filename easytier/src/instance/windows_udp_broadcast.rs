@@ -15,16 +15,16 @@ pub(crate) use runtime::start;
 ///
 /// Both carry the same interface index, so only the content tells that they
 /// belong together. Their checksums can differ, because one of them may be
-/// captured before checksum offload. Every send gets a new IPv4
-/// identification, which keeps an application's own retries of the same payload
-/// distinct. Comparing payloads alone would discard them.
+/// captured before checksum offload. The IPv4 identification usually
+/// distinguishes retries, but a sender can reuse it. Each original therefore
+/// matches only one copy.
 #[derive(Default)]
 struct LoopbackCopyFilter {
     recent: VecDeque<(Instant, Vec<u8>)>,
 }
 
 impl LoopbackCopyFilter {
-    /// Far shorter than it takes one sender to wrap the 16-bit identification.
+    /// Expire unmatched originals when their copies never arrive.
     const WINDOW: Duration = Duration::from_secs(1);
     /// A copy directly follows its original, so a burst needs no more history.
     const MAX_RECENT: usize = 256;
@@ -40,7 +40,8 @@ impl LoopbackCopyFilter {
             self.recent.pop_front();
         }
 
-        if self.recent.iter().rev().any(|(_, seen)| *seen == packet) {
+        if let Some(index) = self.recent.iter().rposition(|(_, seen)| *seen == packet) {
+            self.recent.remove(index);
             return true;
         }
 
@@ -83,7 +84,7 @@ mod tests {
         let mut filter = LoopbackCopyFilter::default();
         let now = Instant::now();
 
-        for identification in 1..=3 {
+        for identification in [1, 2, 2, 3] {
             let probe = packet(identification, b"probe");
             assert!(!filter.is_copy(&probe, now));
             assert!(filter.is_copy(&probe, now));

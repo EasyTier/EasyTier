@@ -15,6 +15,13 @@ use {
     network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig},
     std::{sync::Arc, time::Duration},
     tokio_util::task::AbortOnDropHandle,
+    windows::{
+        Win32::{
+            Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND},
+            System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+        },
+        core::HSTRING,
+    },
 };
 
 use super::capture::BroadcastCapture;
@@ -87,9 +94,29 @@ fn log_captured_udp_packet(packet: &[u8]) {
     }
 }
 
+fn is_easytier_adapter(name: &str) -> anyhow::Result<bool> {
+    // arch::windows::tun_name reserves the adapter name for its lifetime,
+    // including custom names and adapters owned by another process.
+    let identity = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.to_lowercase().as_bytes());
+    let object_name = HSTRING::from(format!("Global\\EasyTier.TunName.{identity}"));
+    // Only observe the reservation. Creating it could block a concurrent start.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &object_name) } {
+        Ok(handle) => {
+            unsafe { CloseHandle(handle)? };
+            Ok(true)
+        }
+        Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn collect_physical_interfaces(virtual_ipv4: Ipv4Inet) -> anyhow::Result<Vec<PhysicalInterface>> {
     let mut ret = Vec::new();
     for iface in NetworkInterface::show().context("failed to list Windows network interfaces")? {
+        if is_easytier_adapter(&iface.name)? {
+            continue;
+        }
+
         for addr in iface.addr {
             let Addr::V4(v4) = addr else {
                 continue;
