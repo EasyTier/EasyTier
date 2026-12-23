@@ -79,19 +79,27 @@ fn header_contains_token(headers: &HeaderMap, name: header::HeaderName, expected
         .any(|token| token.trim().eq_ignore_ascii_case(expected))
 }
 
+fn join_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut joined = String::new();
+    for value in headers.get_all(name) {
+        let value = value.to_str().ok()?;
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(value);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
 fn extract_forwarded_ip(headers: &HeaderMap, peer_ip: IpAddr) -> Option<IpAddr> {
     if !trusted_proxy_contains(peer_ip) {
         return None;
     }
-    headers
-        .get("Forwarded")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| ForwardedHeaderValue::from_forwarded(value).ok())
+    join_header_values(headers, "Forwarded")
+        .and_then(|value| ForwardedHeaderValue::from_forwarded(&value).ok())
         .or_else(|| {
-            headers
-                .get("X-Forwarded-For")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| ForwardedHeaderValue::from_x_forwarded_for(value).ok())
+            join_header_values(headers, "X-Forwarded-For")
+                .and_then(|value| ForwardedHeaderValue::from_x_forwarded_for(&value).ok())
         })
         .and_then(|forwarded| forwarded.remotest_forwarded_for_ip())
 }
@@ -703,6 +711,14 @@ pub mod tests {
     #[case::forwarded_preferred(
         "Forwarded: for=\"[2409:8a21:0:1::e87b]\"\r\nX-Forwarded-For: 203.0.113.5",
         "2409:8a21:0:1::e87b"
+    )]
+    #[case::forwarded_unknown_then_ip_single_line(
+        "Forwarded: for=unknown, for=203.0.113.5",
+        "203.0.113.5"
+    )]
+    #[case::forwarded_unknown_then_ip_multi_line(
+        "Forwarded: for=unknown\r\nForwarded: for=203.0.113.5",
+        "203.0.113.5"
     )]
     #[case::invalid_forwarded_falls_back(
         "Forwarded: for=invalid\r\nX-Forwarded-For: 2409:8a21:0:1::e87b",

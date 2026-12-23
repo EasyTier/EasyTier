@@ -2769,6 +2769,7 @@ dependencies = [
  "hickory-resolver",
  "hickory-server",
  "hkdf 0.12.4",
+ "http",
  "http-body-util",
  "humansize",
  "humantime-serde",

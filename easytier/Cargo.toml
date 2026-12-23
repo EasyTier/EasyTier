@@ -303,6 +303,7 @@ criterion = "0.8.2"
 easytier-core = { workspace = true, features = [
     "test-utils",
 ] }
+http = "1"
 serial_test = "4.0.1"
 rstest = "0.27.0"
 maplit = "1.0.2"
