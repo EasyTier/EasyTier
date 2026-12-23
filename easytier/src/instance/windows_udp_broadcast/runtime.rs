@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use cidr::Ipv4Inet;
 use easytier_core::gateway::udp_broadcast::PhysicalInterface;
 use easytier_core::gateway::udp_broadcast::{
@@ -15,23 +13,13 @@ use {
         instance::CorePacketPlane,
     },
     network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig},
-    socket2::{Domain, Protocol, SockAddr, Socket, Type},
-    std::{
-        io,
-        net::{SocketAddrV4, UdpSocket as StdUdpSocket},
-        sync::Arc,
-    },
+    std::{sync::Arc, time::Duration},
     tokio_util::task::AbortOnDropHandle,
 };
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-#[path = "capture_raw.rs"]
-mod capture;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[path = "capture_windivert.rs"]
-mod capture;
+use super::capture::BroadcastCapture;
 
-use capture::{CaptureSocket, open_capture_socket};
+const INTERFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 fn log_ignored_udp_packet(packet: &[u8], rejection: UdpBroadcastPacketRejection) {
     let reason = rejection.reason();
@@ -130,50 +118,6 @@ fn collect_physical_interfaces(virtual_ipv4: Ipv4Inet) -> anyhow::Result<Vec<Phy
     Ok(ret)
 }
 
-fn open_raw_udp_socket() -> io::Result<Socket> {
-    let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::UDP))?;
-    // Match ubihazard/broadcast: use one raw UDP listener on loopback, then
-    // inspect the IPv4 header to identify the real physical source interface.
-    socket.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
-}
-
-fn socket2_into_udp_socket(socket: Socket) -> StdUdpSocket {
-    use std::os::windows::io::{FromRawSocket, IntoRawSocket};
-
-    // The raw socket handle came from socket2 and is transferred exactly once.
-    unsafe { StdUdpSocket::from_raw_socket(socket.into_raw_socket()) }
-}
-
-struct RawUdpCaptureSocket {
-    socket: tokio::net::UdpSocket,
-    buf: Vec<u8>,
-}
-
-impl RawUdpCaptureSocket {
-    const MAX_PACKET_LEN: usize = 65_535;
-
-    fn open() -> anyhow::Result<Self> {
-        let socket = open_raw_udp_socket().with_context(|| {
-            "failed to open Windows raw UDP broadcast listener; administrator privileges are required"
-        })?;
-        let socket = socket2_into_udp_socket(socket);
-        let socket = tokio::net::UdpSocket::from_std(socket)
-            .context("failed to register Windows raw UDP broadcast listener with Tokio")?;
-
-        Ok(Self {
-            socket,
-            buf: vec![0; Self::MAX_PACKET_LEN],
-        })
-    }
-
-    async fn recv(&mut self) -> io::Result<&[u8]> {
-        let len = self.socket.recv(&mut self.buf).await?;
-        Ok(&self.buf[..len])
-    }
-}
-
 fn issue_start_result_event(
     global_ctx: &ArcGlobalCtx,
     capture_backend: Option<&str>,
@@ -251,71 +195,65 @@ async fn forward_normalized_packet(
     }
 }
 
-async fn capture_loop(
+async fn relay_packet(
+    packet_plane: &CorePacketPlane,
+    packet: &[u8],
+    config: &BroadcastRelayConfig,
+    stats: &UdpBroadcastRelayStats,
+) {
+    stats.record_captured();
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        log_captured_udp_packet(packet);
+    }
+
+    match normalize_udp_broadcast_packet(packet, config) {
+        Ok(normalized) => {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                log_normalized_udp_packet(packet, config, &normalized);
+            }
+            forward_normalized_packet(packet_plane, normalized, stats).await;
+        }
+        Err(rejection) => {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                log_ignored_udp_packet(packet, rejection);
+            }
+            stats.record_ignored();
+        }
+    }
+}
+
+async fn refresh_interfaces(capture: &mut BroadcastCapture) {
+    let virtual_ipv4 = *capture.config().virtual_ipv4();
+    let interfaces =
+        tokio::task::spawn_blocking(move || collect_physical_interfaces(virtual_ipv4)).await;
+
+    match interfaces {
+        Ok(Ok(interfaces)) => {
+            capture.update(BroadcastRelayConfig::new(virtual_ipv4, interfaces));
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(?err, "failed to refresh UDP broadcast relay interfaces");
+        }
+        Err(err) => {
+            tracing::debug!(?err, "UDP broadcast relay interface refresh task failed");
+        }
+    }
+}
+
+async fn relay_loop(
     packet_plane: Arc<CorePacketPlane>,
-    config: BroadcastRelayConfig,
-    mut socket: CaptureSocket,
+    mut capture: BroadcastCapture,
     stats: UdpBroadcastRelayStats,
 ) {
-    let mut capture_backend = socket.backend_name();
+    let mut refresh = tokio::time::interval(INTERFACE_REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let normalized = match socket.recv().await {
-            Ok(packet) => {
-                stats.record_captured();
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    log_captured_udp_packet(packet);
-                }
-                let normalized = match normalize_udp_broadcast_packet(packet, &config) {
-                    Ok(normalized) => {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            log_normalized_udp_packet(packet, &config, &normalized);
-                        }
-                        Some(normalized)
-                    }
-                    Err(rejection) => {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            log_ignored_udp_packet(packet, rejection);
-                        }
-                        None
-                    }
-                };
-                if normalized.is_none() {
-                    stats.record_ignored();
-                }
-                normalized
+        tokio::select! {
+            packet = capture.recv() => {
+                relay_packet(&packet_plane, &packet, &capture.config(), &stats).await;
             }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    capture_backend,
-                    "Windows UDP broadcast capture receive failed"
-                );
-                match socket.fallback_to_raw() {
-                    Ok(true) => {
-                        let old_backend = capture_backend;
-                        capture_backend = socket.backend_name();
-                        tracing::warn!(
-                            old_backend,
-                            new_backend = capture_backend,
-                            "Windows UDP broadcast capture backend fell back"
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(fallback_err) => {
-                        tracing::error!(
-                            ?fallback_err,
-                            "Windows UDP broadcast raw socket fallback failed; stopping relay"
-                        );
-                        break;
-                    }
-                }
-                continue;
-            }
-        };
-
-        if let Some(normalized) = normalized {
-            forward_normalized_packet(&packet_plane, normalized, &stats).await;
+            _ = refresh.tick() => refresh_interfaces(&mut capture).await,
         }
     }
 }
@@ -339,24 +277,25 @@ pub(crate) fn start(
         anyhow::bail!(msg);
     }
 
-    let socket = match open_capture_socket(&config) {
-        Ok(socket) => socket,
+    tracing::debug!(
+        virtual_ipv4 = %config.virtual_ipv4(),
+        physical_interfaces = ?config.physical_interfaces(),
+        capture_backend = BroadcastCapture::BACKEND_NAME,
+        "starting Windows UDP broadcast relay"
+    );
+
+    let capture = match BroadcastCapture::open(config).with_context(
+        || "failed to capture Windows UDP broadcasts; administrator privileges are required",
+    ) {
+        Ok(capture) => capture,
         Err(err) => {
             issue_start_result_event(&global_ctx, None, Some(format!("{err:#}")));
             return Err(err);
         }
     };
-    let capture_backend = socket.backend_name();
-    issue_start_result_event(&global_ctx, Some(capture_backend), None);
-
-    tracing::debug!(
-        virtual_ipv4 = %config.virtual_ipv4(),
-        physical_interfaces = ?config.physical_interfaces(),
-        capture_backend,
-        "starting Windows UDP broadcast relay"
-    );
+    issue_start_result_event(&global_ctx, Some(BroadcastCapture::BACKEND_NAME), None);
 
     let stats = packet_plane.udp_broadcast_relay_stats();
-    let task = tokio::spawn(capture_loop(packet_plane, config, socket, stats));
+    let task = tokio::spawn(relay_loop(packet_plane, capture, stats));
     Ok(AbortOnDropHandle::new(task))
 }
