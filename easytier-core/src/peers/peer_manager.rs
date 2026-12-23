@@ -397,12 +397,11 @@ pub(crate) async fn add_new_peer_conn(
 
     // For credential nodes, network_secret_digest is either None or all-zeros
     // (all-zeros when received over the wire via handshake).
-    // In this case, only compare network_name.
     let my_digest_empty = network_secret_digest_is_empty(local_identity);
     let peer_digest_empty = network_secret_digest_is_empty(&peer_identity);
 
-    let identity_ok = if my_digest_empty || peer_digest_empty {
-        // Credential node: only check network_name
+    let identity_ok = if local_secure_mode && (my_digest_empty || peer_digest_empty) {
+        // Secure mode compares credential peers by network name.
         local_identity.network_name == peer_identity.network_name
     } else {
         local_identity == &peer_identity
@@ -4652,6 +4651,114 @@ mod tests {
             .network_identity
             .network_secret_digest = None;
         assert!(build_portable_for_test(credential_without_secure_mode).is_err());
+    }
+
+    /// Connects `core` to a plaintext peer that uses `identity`, with `core`
+    /// answering or dialing, and returns the admission result of `core`.
+    async fn connect_plaintext_peer(
+        core: &PeerManagerCore,
+        identity: NetworkIdentity,
+        core_dials: bool,
+    ) -> Result<(), Error> {
+        let (core_tunnel, peer_tunnel) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let mut peer = PeerConn::new(
+            4242,
+            Arc::new(crate::peers::test_support::NoopPeerContext::new(identity)),
+            peer_tunnel,
+            Arc::new(PeerSessionStore::new()),
+        );
+        if core_dials {
+            let (ret, peer_ret) = tokio::join!(
+                core.add_client_tunnel(core_tunnel),
+                peer.do_handshake_as_server_ext(|_, _| Ok(()))
+            );
+            peer_ret.unwrap();
+            ret.map(|_| ())
+        } else {
+            let (ret, peer_ret) = tokio::join!(
+                core.add_tunnel_as_server(core_tunnel),
+                peer.do_handshake_as_client()
+            );
+            peer_ret.unwrap();
+            ret
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_peer_requires_matching_network_identity() {
+        for private_mode in [false, true] {
+            for core_dials in [false, true] {
+                let mut config =
+                    PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
+                config.snapshot.flags.private_mode = private_mode;
+                let core = build_portable_config_for_test(config).unwrap();
+                let case = format!("private_mode={private_mode}, core_dials={core_dials}");
+
+                for identity in [
+                    NetworkIdentity::new_credential("portable-net".to_owned()),
+                    NetworkIdentity::new("portable-net".to_owned(), "wrong".to_owned()),
+                ] {
+                    let ret = connect_plaintext_peer(&core, identity, core_dials).await;
+                    let Err(Error::SecretKeyError(message)) = ret else {
+                        panic!("unexpected identity check result ({case}): {ret:?}");
+                    };
+                    assert_eq!(message, "network identity not match", "{case}");
+                    assert!(core.peers.list_peers().is_empty(), "{case}");
+                }
+
+                connect_plaintext_peer(
+                    &core,
+                    NetworkIdentity::new("portable-net".to_owned(), "secret".to_owned()),
+                    core_dials,
+                )
+                .await
+                .unwrap();
+                core.clear_resources().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_credential_peer_is_admitted_without_a_secret_digest() {
+        let mut admin_runtime = portable_runtime_config("portable-net");
+        let admin_key = StaticSecret::from([9; 32]);
+        admin_runtime.secure_mode = Some(crate::proto::common::SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(admin_key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(PublicKey::from(&admin_key).as_bytes())),
+        });
+        let admin = build_portable_for_test(admin_runtime).unwrap();
+        let generated = admin.credential_manager().generate_credential(
+            Vec::new(),
+            false,
+            Vec::new(),
+            Duration::from_secs(3600),
+        );
+        let private_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let credential_key = StaticSecret::from(private_bytes);
+
+        for (key, trusted) in [(credential_key, true), (StaticSecret::from([7; 32]), false)] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.network_identity = NetworkIdentity::new_credential("portable-net".to_owned());
+            runtime.secure_mode = Some(crate::proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(key.as_bytes())),
+                local_public_key: Some(BASE64_STANDARD.encode(PublicKey::from(&key).as_bytes())),
+            });
+            let client = build_portable_for_test(runtime).unwrap();
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (_, admitted) = tokio::join!(
+                client.add_client_tunnel(left),
+                admin.add_tunnel_as_server(right)
+            );
+            assert_eq!(admitted.is_ok(), trusted, "{admitted:?}");
+            client.clear_resources().await;
+        }
+        admin.clear_resources().await;
     }
 
     #[tokio::test]
