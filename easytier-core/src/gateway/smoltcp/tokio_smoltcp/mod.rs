@@ -31,7 +31,7 @@ mod reactor;
 mod socket;
 mod socket_allocator;
 #[cfg(test)]
-pub(super) mod test_utils;
+pub(crate) mod test_utils;
 
 /// A config for a `Net`.
 ///
