@@ -21,8 +21,9 @@ use url::Url;
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
     connectivity::{
+        dial::{ClientDial, IpTransport},
         protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
-        transport::{self, ConnectedByteStream, ConnectedTransport, UdpSessionMode},
+        transport::{ConnectedByteStream, ConnectedTransport, UdpSessionMode},
     },
     events::{CoreEvent, CoreEventSink},
     foundation::time,
@@ -216,8 +217,11 @@ where
         }
 
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
+        let tunnel = if transport == ManualTransport::ByteStream {
+            let stream = self.host.connect_byte_stream(&endpoint.url).await?;
+            self.protocol
+                .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+                .await?
         } else {
             let remote_addr = resolve_url_addrs(
                 &endpoint.url,
@@ -229,21 +233,16 @@ where
             .choose(&mut rand::thread_rng())
             .copied()
             .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
+            ClientDial::new(self.host.clone(), self.protocol.as_ref())
+                .connect(
+                    self.options.ip_transport(transport)?,
+                    remote_addr,
+                    Vec::new(),
+                    endpoint.url,
+                )
+                .await?
         };
 
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -323,6 +322,16 @@ impl ManualConnectorOptions {
             protocol
                 .connect_timeout(url.scheme())
                 .unwrap_or(self.connect_timeout)
+        }
+    }
+
+    fn ip_transport(&self, transport: ManualTransport) -> anyhow::Result<IpTransport<'_>> {
+        match transport {
+            ManualTransport::Tcp(purpose) => Ok(IpTransport::Tcp(purpose, &self.tcp_bind)),
+            ManualTransport::Udp(mode) => Ok(IpTransport::Udp(mode, &self.udp_bind)),
+            ManualTransport::ByteStream => {
+                anyhow::bail!("external byte streams do not use an IP transport address")
+            }
         }
     }
 
@@ -906,7 +915,7 @@ where
         url: requested_url.clone(),
     });
 
-    let mut interface_connect_pending = false;
+    let mut dial = ClientDial::new(data.host.clone(), data.protocol.as_ref());
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
         if endpoint.url.scheme() == "ring" {
             return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
@@ -921,30 +930,24 @@ where
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
-        let connected = match resolved {
-            Some((remote_addr, bind_addrs)) => {
-                interface_connect_pending = !bind_addrs.is_empty();
-                let result = connect_resolved(
-                    data.host.clone(),
-                    transport,
+        if let Some((remote_addr, bind_addrs)) = resolved {
+            return dial
+                .connect(
+                    data.options.ip_transport(transport)?,
                     remote_addr,
                     bind_addrs,
-                    data.options.tcp_bind.clone(),
-                    data.options.udp_bind.clone(),
+                    endpoint.url,
                 )
                 .await;
-                interface_connect_pending = false;
-                result?
-            }
-            None => {
-                ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
-            }
-        };
-        data.protocol.upgrade_client(connected, endpoint.url).await
+        }
+        let stream = data.host.connect_byte_stream(&endpoint.url).await?;
+        data.protocol
+            .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+            .await
     })
     .await
     .map_err(|error| {
-        if interface_connect_pending {
+        if dial.interface_connect_pending {
             anyhow::anyhow!("{error}; if the peer is otherwise reachable, try --bind-device false")
         } else {
             error
@@ -966,34 +969,6 @@ where
         .await?;
     tracing::info!(peer_id, %conn_id, %requested_url, "manual reconnect succeeded");
     Ok(())
-}
-
-pub(crate) async fn connect_resolved<H>(
-    host: Arc<H>,
-    transport: ManualTransport,
-    remote_addr: SocketAddr,
-    bind_addrs: Vec<SocketAddr>,
-    tcp_bind: TcpBindOptions,
-    udp_bind: UdpBindOptions,
-) -> anyhow::Result<ConnectedTransport<<H as VirtualTcpSocketFactory>::Socket>>
-where
-    H: ManualConnectorHost,
-{
-    match transport {
-        ManualTransport::Tcp(purpose) => {
-            transport::connect_tcp(host, remote_addr, bind_addrs, tcp_bind, purpose)
-                .await
-                .map(ConnectedTransport::Tcp)
-        }
-        ManualTransport::Udp(mode) => {
-            transport::connect_udp(host, remote_addr, bind_addrs, udp_bind, mode)
-                .await
-                .map(ConnectedTransport::Udp)
-        }
-        ManualTransport::ByteStream => {
-            anyhow::bail!("external byte streams do not use an IP transport address")
-        }
-    }
 }
 
 pub(crate) async fn resolve_remote_addr<H>(
