@@ -46,6 +46,8 @@ pub(crate) fn new_runtime_udp_session_listener(
 pub struct RuntimeUdpSocket {
     socket: Arc<UdpSocket>,
     context: SocketContext,
+    #[cfg(unix)]
+    receive_buffer: parking_lot::Mutex<bytes::BytesMut>,
 }
 
 impl RuntimeUdpSocket {
@@ -58,7 +60,12 @@ impl RuntimeUdpSocket {
         if let Err(err) = udp_src::enable_recv_pktinfo(&socket) {
             tracing::debug!(?err, "enable udp pktinfo failed");
         }
-        Self { socket, context }
+        Self {
+            socket,
+            context,
+            #[cfg(unix)]
+            receive_buffer: Default::default(),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -117,8 +124,12 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
 
     #[cfg(unix)]
     async fn recv_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_DATAGRAM_SIZE).await?;
+        let (payload, remote_addr, dst_ip) = udp_src::recv_datagram_with_dst_ip(
+            &self.socket,
+            &self.receive_buffer,
+            MAX_UDP_DATAGRAM_SIZE,
+        )
+        .await?;
         Ok(UdpSocketDatagram {
             payload,
             remote_addr,
@@ -128,8 +139,12 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
 
     #[cfg(unix)]
     async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_SESSION_DATAGRAM_SIZE).await?;
+        let (payload, remote_addr, dst_ip) = udp_src::recv_datagram_with_dst_ip(
+            &self.socket,
+            &self.receive_buffer,
+            MAX_UDP_SESSION_DATAGRAM_SIZE,
+        )
+        .await?;
         Ok(UdpSocketDatagram {
             payload,
             remote_addr,
@@ -337,6 +352,9 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = socket.local_addr().unwrap();
 
+        // Keep a prefix alive across the truncated read and a refill.
+        client.send_to(b"first", server_addr).await.unwrap();
+        let first = runtime_socket.recv_session_datagram().await.unwrap();
         client
             .send_to(&vec![0xAA; MAX_UDP_SESSION_DATAGRAM_SIZE + 1], server_addr)
             .await
@@ -354,6 +372,14 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        assert_eq!(datagram.payload, b"after-oversized".as_slice());
+        let full = vec![0x55; MAX_UDP_SESSION_DATAGRAM_SIZE];
+        for _ in 0..2 {
+            client.send_to(&full, server_addr).await.unwrap();
+            let received = runtime_socket.recv_session_datagram().await.unwrap();
+            assert_eq!(received.payload, full);
+        }
+        assert_eq!(first.payload, b"first".as_slice());
         assert_eq!(datagram.payload, b"after-oversized".as_slice());
     }
 
