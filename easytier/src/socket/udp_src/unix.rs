@@ -70,32 +70,44 @@ pub(crate) async fn recv_from_with_dst_ip(
 
 pub(crate) async fn recv_datagram_with_dst_ip(
     socket: &UdpSocket,
+    buffer: &parking_lot::Mutex<BytesMut>,
     capacity: usize,
 ) -> io::Result<(BytesMut, SocketAddr, Option<IpAddr>)> {
-    let mut payload = BytesMut::with_capacity(capacity);
-    let (len, remote_addr, dst_ip) = socket
+    use easytier_core::{socket::udp::MAX_UDP_SESSION_DATAGRAM_SIZE, tunnel::framed::reserve_buf};
+
+    socket
         .async_io(tokio::io::Interest::READABLE, || {
             loop {
+                // Only borrow the unused tail around the nonblocking syscall.
+                // Previously returned packets own disjoint prefixes.
+                let mut payload = buffer.lock();
+                reserve_buf(
+                    &mut payload,
+                    capacity,
+                    capacity.max(MAX_UDP_SESSION_DATAGRAM_SIZE * 2),
+                );
+                // The syscall must see the protocol limit even if more space
+                // remains in the allocation, so MSG_TRUNC still rejects oversize frames.
+                let spare = &mut payload.spare_capacity_mut()[..capacity];
                 let ret = unsafe {
-                    recv_from_with_dst_ip_raw(socket, payload.as_mut_ptr(), payload.capacity())
+                    recv_from_with_dst_ip_raw(socket, spare.as_mut_ptr().cast(), spare.len())
                 };
                 match ret {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Ok((_len, _remote_addr, _dst_ip, true)) => {
+                        drop(payload);
                         tracing::debug!(capacity, "dropping oversized udp session datagram");
                     }
                     Ok((len, remote_addr, dst_ip, false)) => {
-                        break Ok((len, remote_addr, dst_ip));
+                        // recvmsg initialized exactly len bytes in the empty tail.
+                        unsafe { payload.set_len(len) };
+                        break Ok((payload.split(), remote_addr, dst_ip));
                     }
                     Err(err) => break Err(err),
                 }
             }
         })
-        .await?;
-    unsafe {
-        payload.set_len(len);
-    }
-    Ok((payload, remote_addr, dst_ip))
+        .await
 }
 
 #[cfg(not(any(unix, windows)))]
