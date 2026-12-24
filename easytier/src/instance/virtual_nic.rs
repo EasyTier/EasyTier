@@ -243,6 +243,16 @@ impl AsyncWrite for TunAsyncWrite {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_tun_sink(writer: impl AsyncWrite + Send + 'static) -> impl ZCPacketSink {
+    FramedWriter::new_with_converter(writer, TunZCPacketToBytes::new(false)).with_flat_map(
+        |packet: ZCPacket| {
+            // An empty frame at the front would block subsequent non-vectored writes.
+            futures::stream::iter((!packet.payload().is_empty()).then_some(Ok(packet)))
+        },
+    )
+}
+
 // Linux TUN reads and writes are independent packet operations on a
 // nonblocking descriptor. Keep a separate readiness waiter per direction.
 #[cfg(target_os = "linux")]
@@ -277,8 +287,7 @@ fn linux_tun(dev: tun::platform::Device) -> io::Result<impl Tunnel> {
 
     dev.set_nonblock()?;
     let fd = Arc::new(AsyncFd::new(dev)?);
-    let writer =
-        FramedWriter::new_with_converter(Writer(fd.clone()), TunZCPacketToBytes::new(false));
+    let writer = linux_tun_sink(Writer(fd.clone()));
     let mut buffer = BytesMut::new();
     let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
     let reader = futures::stream::poll_fn(move |cx| {
@@ -1830,6 +1839,28 @@ mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
     use super::{NicCtx, VirtualNic};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_tun_skips_empty_payload_before_valid_packet() {
+        use super::{ZCPacket, linux_tun_sink};
+        use futures::{SinkExt, channel::mpsc};
+        use tokio_util::io::{CopyToBytes, SinkWriter};
+
+        let (tx, mut rx) = mpsc::unbounded();
+        let writes = tx.sink_map_err(std::io::Error::other);
+        let mut sink = linux_tun_sink(SinkWriter::new(CopyToBytes::new(writes)));
+        // ICMP echo request from 192.0.2.1 to 192.0.2.2.
+        let ip = [
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0xf6, 0xdd, 192, 0, 2, 1, 192, 0, 2, 2, 8, 0, 0xf7,
+            0xff, 0, 0, 0, 0,
+        ];
+
+        sink.send(ZCPacket::new_with_payload(&[])).await.unwrap();
+        sink.send(ZCPacket::new_with_payload(&ip)).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().as_ref(), ip);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {
