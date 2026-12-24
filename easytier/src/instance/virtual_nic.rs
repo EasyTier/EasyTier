@@ -243,6 +243,69 @@ impl AsyncWrite for TunAsyncWrite {
     }
 }
 
+// Linux TUN reads and writes are independent packet operations on a
+// nonblocking descriptor. Keep a separate readiness waiter per direction.
+#[cfg(target_os = "linux")]
+fn linux_tun(dev: tun::platform::Device) -> io::Result<impl Tunnel> {
+    use tokio::io::unix::AsyncFd;
+
+    struct Writer(Arc<AsyncFd<tun::platform::Device>>);
+
+    impl AsyncWrite for Writer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            loop {
+                let mut ready = ready!(self.0.poll_write_ready(cx))?;
+                if let Ok(result) = ready.try_io(|fd| fd.get_ref().send(buf)) {
+                    return Poll::Ready(result);
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            // A successful TUN write hands the whole datagram to the kernel.
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    dev.set_nonblock()?;
+    let fd = Arc::new(AsyncFd::new(dev)?);
+    let writer =
+        FramedWriter::new_with_converter(Writer(fd.clone()), TunZCPacketToBytes::new(false));
+    let mut buffer = BytesMut::new();
+    let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+    let reader = futures::stream::poll_fn(move |cx| {
+        const READ_SIZE: usize = 2500;
+        let size = offset + READ_SIZE + TAIL_RESERVED_SIZE;
+        loop {
+            let mut ready = ready!(fd.poll_read_ready(cx))?;
+            reserve_buf(&mut buffer, size, 4096);
+            buffer.resize(size, 0);
+            let Ok(result) =
+                ready.try_io(|fd| fd.get_ref().recv(&mut buffer[offset..offset + READ_SIZE]))
+            else {
+                continue;
+            };
+            let n = result?;
+            if n == 0 {
+                return Poll::Ready(None);
+            }
+            let mut packet = buffer.split_to(offset + n + TAIL_RESERVED_SIZE);
+            packet.truncate(offset + n);
+            buffer.clear();
+            return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(packet, ZCPacketType::NIC))));
+        }
+    });
+    Ok(TunnelWrapper::new(reader, writer, None))
+}
+
 pub struct VirtualNicConfig {
     dev_name: String,
     mtu: u32,
@@ -688,6 +751,9 @@ impl VirtualNic {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let ft = linux_tun(dev)?;
+        #[cfg(not(target_os = "linux"))]
         let dev = AsyncDevice::new(dev)?;
 
         {
@@ -708,16 +774,19 @@ impl VirtualNic {
                 .await;
         }
 
-        let has_packet_info = cfg!(all(target_os = "macos", not(feature = "macos-ne")));
-        let (a, b) = BiLock::new(dev);
-        let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
-            None,
-        );
+        #[cfg(not(target_os = "linux"))]
+        let ft = {
+            let has_packet_info = cfg!(all(target_os = "macos", not(feature = "macos-ne")));
+            let (a, b) = BiLock::new(dev);
+            TunnelWrapper::new(
+                TunStream::new(a, has_packet_info),
+                FramedWriter::new_with_converter(
+                    TunAsyncWrite { l: b },
+                    TunZCPacketToBytes::new(has_packet_info),
+                ),
+                None,
+            )
+        };
 
         self.ifname = Some(ifname.to_owned());
 
