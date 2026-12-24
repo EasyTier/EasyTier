@@ -163,7 +163,11 @@ impl MpscTunnelSender {
     }
 
     pub(crate) fn should_yield_after_send(&self) -> bool {
-        self.sender.max_capacity() - self.sender.capacity() == ORDINARY_QUEUE_CAPACITY
+        // Start the handoff while half the base allowance remains. A
+        // producer doing additional asynchronous route lookups can exhaust
+        // its cooperative budget before it reaches the full allowance.
+        let queued = self.sender.max_capacity() - self.sender.capacity();
+        queued == ORDINARY_QUEUE_CAPACITY / 2 || queued == ORDINARY_QUEUE_CAPACITY
     }
 }
 

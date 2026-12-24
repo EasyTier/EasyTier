@@ -1813,9 +1813,19 @@ impl PeerConn {
         } else {
             let result = self.sink.try_send(msg);
             if result.is_ok() && self.sink.should_yield_after_send() {
-                // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
-                tokio::task::yield_now().await;
+                // The producer still has work. Yield once to the writer,
+                // but keep the producer runnable on another worker instead
+                // of deferring its wake until the next I/O driver poll.
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        return std::task::Poll::Ready(());
+                    }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                })
+                .await;
             }
             result
         };
@@ -2205,6 +2215,44 @@ mod tests {
                     if message.contains("invalid network secret digest length")),
                 "digest_len={digest_len}, ret={ret:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_producer_requeues_itself_without_waiting_for_io() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct Producer(AtomicBool);
+        impl Wake for Producer {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (local, _remote) = create_ring_tunnel_pair();
+        let conn = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            local,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let producer = Arc::new(Producer(AtomicBool::new(false)));
+        let waker = Waker::from(producer.clone());
+        let mut cx = Context::from_waker(&waker);
+        for i in 1..=32 {
+            let mut packet = ZCPacket::new_with_payload(b"ready");
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            let mut send = std::pin::pin!(conn.send_msg(packet));
+            if i == 16 || i == 32 {
+                producer.0.store(false, Ordering::Relaxed);
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                assert!(producer.0.load(Ordering::Relaxed));
+            }
+            assert!(matches!(
+                send.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Ok(()))
+            ));
         }
     }
 
