@@ -3082,13 +3082,14 @@ impl PeerPacketRouter {
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
             let (ret, ingress) = envelope.into_parts();
             let disable_relay_data = self.context.disable_relay_data();
-            let destination_is_attached = ret
-                .peer_manager_header()
-                .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
+            // Foreign envelopes can relay data even when addressed to us.
             let drop_foreign_relay_data = disable_relay_data
-                && is_relay_data_zc_packet(&ret)
                 && !ingress.is_attached()
-                && !destination_is_attached;
+                && ret.peer_manager_header().is_some_and(|header| {
+                    header.packet_type == PacketType::ForeignNetworkPacket as u8
+                        && is_relay_data_zc_packet(&ret)
+                        && !self.peers.has_direct_attached_peer(header.to_peer_id.get())
+                });
             let Err(ret) = try_handle_foreign_network_packet(
                 ret,
                 self.my_peer_id,
@@ -3114,15 +3115,12 @@ impl PeerPacketRouter {
         ingress: PeerPacketIngress,
     ) {
         let buf_len = ret.batch_buf_len();
-        let destination_is_attached = ret
-            .peer_manager_header()
-            .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
         let drop_relay_data = should_drop_relay_data(
             disable_relay_data,
             &ret,
             self.my_peer_id,
             ingress,
-            destination_is_attached,
+            |peer_id| self.peers.has_direct_attached_peer(peer_id),
         );
         let Some(hdr) = ret.mut_peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
@@ -3358,16 +3356,16 @@ fn should_drop_relay_data(
     packet: &ZCPacket,
     my_peer_id: PeerId,
     ingress: PeerPacketIngress,
-    destination_is_attached: bool,
+    destination_is_attached: impl FnOnce(PeerId) -> bool,
 ) -> bool {
-    if !disable_relay_data || !is_relay_data_zc_packet(packet) {
-        return false;
-    }
-
-    let is_forwarded = packet
-        .peer_manager_header()
-        .is_some_and(|header| header.to_peer_id.get() != my_peer_id);
-    is_forwarded && !ingress.is_attached() && !destination_is_attached
+    disable_relay_data
+        && !ingress.is_attached()
+        && packet.peer_manager_header().is_some_and(|header| {
+            let destination = header.to_peer_id.get();
+            destination != my_peer_id
+                && is_relay_data_zc_packet(packet)
+                && !destination_is_attached(destination)
+        })
 }
 
 pub(crate) async fn try_handle_foreign_network_packet(
@@ -5064,7 +5062,25 @@ mod tests {
                 &packet,
                 1,
                 network_ingress,
-                false,
+                |_| false,
+            ));
+        }
+    }
+
+    #[test]
+    fn relay_policy_skips_unneeded_destination_lookups() {
+        let ingress = PeerPacketIngress::Peer {
+            peer_id: 2,
+            conn_id: PeerConnId::new_v4(),
+            origin: PeerConnectionOrigin::Listener,
+        };
+        for (disabled, to) in [(false, 3), (true, 1)] {
+            assert!(!should_drop_relay_data(
+                disabled,
+                &data_packet(2, to),
+                1,
+                ingress,
+                |_| panic!("relay allowed or local delivery"),
             ));
         }
     }
@@ -5088,14 +5104,14 @@ mod tests {
             &packet,
             1,
             attached_ingress,
-            false,
+            |_| panic!("attached ingress needs no destination lookup"),
         ));
         assert!(!should_drop_relay_data(
             true,
             &packet,
             1,
             network_ingress,
-            true,
+            |_| true,
         ));
     }
 
