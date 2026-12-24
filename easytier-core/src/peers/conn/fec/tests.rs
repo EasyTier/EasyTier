@@ -564,6 +564,32 @@ async fn blocked_flush_maintains_receive_cache_without_repeating_start_send() {
 }
 
 #[tokio::test]
+async fn disabled_writer_interrupts_a_blocked_flush_when_reader_closes() {
+    let gate = Arc::new(WriteGate::default());
+    let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
+    fec.set_remote_features(&[]);
+    let mut io = PeerConnFecIo::new(
+        Box::new(ControlledTunnel {
+            gate: gate.clone(),
+            fail: false,
+        }),
+        EmptyFilter,
+        fec.clone(),
+    );
+    let sender = io.get_sink();
+    sender.send(source(1, 32)).await.unwrap();
+    wait_until(|| gate.started.load(Ordering::SeqCst) == 1).await;
+
+    // An unexpected framed datagram may wake the writer but cannot
+    // re-enable FEC or cause a partially accepted packet to be resent.
+    fec.receive(wire::wrap_source(0, &source(9, 32)), Instant::now());
+    tokio::task::yield_now().await;
+    drop(io.get_stream());
+    wait_until(|| matches!(sender.try_send(source(2, 32)), Err(TunnelError::Shutdown))).await;
+    assert_eq!(gate.started.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     let gate = Arc::new(WriteGate::default());
     let (mut io, fec) = active_io(Box::new(ControlledTunnel {
