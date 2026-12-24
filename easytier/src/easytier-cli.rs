@@ -1373,6 +1373,8 @@ struct PeerCenterDirectPeerData {
     hostname: String,
     ipv4: String,
     latency_ms: i32,
+    route_cost: Option<i32>,
+    quality_sequence: Option<u64>,
 }
 
 impl<'a> CommandHandler<'a> {
@@ -1967,6 +1969,8 @@ impl<'a> CommandHandler<'a> {
                             .map(|x| x.ipv4.clone())
                             .unwrap_or_default(),
                         latency_ms: v.latency_ms,
+                        route_cost: v.route_cost,
+                        quality_sequence: v.quality_sequence,
                     })
                     .collect(),
             })
