@@ -4760,6 +4760,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_client_reconnects_after_the_learned_peer_key_expires() {
+        use crate::peers::context::{TrustedKeyMetadata, TrustedKeySource};
+
+        let network = "portable-net";
+        let admin_key = StaticSecret::from([9; 32]);
+        let admin_public = PublicKey::from(&admin_key);
+        let mut admin_runtime = portable_runtime_config(network);
+        admin_runtime.secure_mode = Some(crate::proto::common::SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(admin_key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(admin_public.as_bytes())),
+        });
+        let admin = build_portable_for_test(admin_runtime).unwrap();
+        let mut client_runtime = portable_runtime_config(network);
+        client_runtime.network_identity = NetworkIdentity::new_credential(network.to_owned());
+        client_runtime.secure_mode = Some(credential_secure_mode());
+        let client = build_portable_for_test(client_runtime).unwrap();
+        let client_public = PublicKey::from(&StaticSecret::from([7; 32]));
+        for (node, public, source) in [
+            (&admin, client_public, TrustedKeySource::OspfCredential),
+            (&client, admin_public, TrustedKeySource::OspfNode),
+        ] {
+            node.context.update_trusted_keys(
+                std::collections::HashMap::from([(
+                    public.as_bytes().to_vec(),
+                    TrustedKeyMetadata {
+                        source,
+                        expiry_unix: None,
+                    },
+                )]),
+                network,
+            );
+        }
+
+        let connect = || async {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (sent, received) = tokio::join!(
+                client.add_client_tunnel(left),
+                admin.add_tunnel_as_server(right)
+            );
+            received.unwrap();
+            sent.unwrap()
+        };
+        let key = crate::peers::conn::peer_session::SessionKey::new(
+            network.to_owned(),
+            admin.my_peer_id(),
+        );
+        let (id, _) = connect().await;
+        assert_eq!(
+            client.peers.get_peer_identity_type(id),
+            Some(PeerIdentityType::Admin)
+        );
+        let shared = client.peer_session_store.get(&key).unwrap();
+        client.peers.close_peer(id).await.unwrap();
+
+        // The route entry that carried the admin key expires while offline.
+        client.context.remove_trusted_keys(network);
+        connect().await;
+        assert_eq!(
+            client.peers.get_peer_identity_type(id),
+            Some(PeerIdentityType::SharedNode)
+        );
+        let current = client.peer_session_store.get(&key).unwrap();
+        assert!(Arc::ptr_eq(&current, &shared));
+        client.clear_resources().await;
+        admin.clear_resources().await;
+    }
+
+    #[tokio::test]
     async fn last_foreign_peer_can_reconnect_without_a_hint() {
         let portable = |name: &str| {
             let mut runtime = portable_runtime_config(name);
