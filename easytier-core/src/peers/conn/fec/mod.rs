@@ -207,10 +207,6 @@ impl PeerConnFec {
         self.state.lock().stats
     }
 
-    fn active(&self) -> bool {
-        self.state.lock().phase == Phase::Active
-    }
-
     fn should_encode(&self, packet: &ZCPacket) -> bool {
         let Some(header) = packet.peer_manager_header() else {
             return false;

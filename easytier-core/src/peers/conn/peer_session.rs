@@ -229,6 +229,18 @@ impl PeerSessionStore {
         Ok(())
     }
 
+    // The caller holds the sessions entry for this key and must remove it.
+    fn retire(&self, key: &SessionKey, entry: &PeerSessionEntry) {
+        entry.session.invalidate();
+        self.retired.insert(
+            key.clone(),
+            (
+                self.next_revision(),
+                crate::foundation::time::Instant::now(),
+            ),
+        );
+    }
+
     pub fn evict_unused_sessions(&self) {
         self.evict_unused_sessions_idle(SESSION_IDLE_TIMEOUT);
     }
@@ -243,14 +255,7 @@ impl PeerSessionStore {
                     && (Arc::strong_count(&entry.session) > 1
                         || now.saturating_duration_since(entry.last_used_at.load()) < idle);
             if !keep {
-                entry.session.invalidate();
-                self.retired.insert(
-                    key.clone(),
-                    (
-                        self.next_revision(),
-                        crate::foundation::time::Instant::now(),
-                    ),
-                );
+                self.retire(key, entry);
             }
             keep
         });
@@ -460,21 +465,42 @@ impl PeerSessionStore {
         send(current.and_then(|entry| entry.admin_auth))
     }
 
+    /// Admits a connection to an unverified peer without publishing its session.
+    ///
+    /// A shared session may already exist, for example when the trust that
+    /// verified the peer expired while it was offline. Only a peer that proved
+    /// the key bound to that session is admitted. It joins the shared session if
+    /// both sides still use its root. Otherwise the peer has abandoned that
+    /// root, so the shared session is retired and its slot is left empty.
     pub(crate) fn connection_only(
         &self,
         mut pending: PendingSession,
         pubkey: [u8; 32],
     ) -> anyhow::Result<Arc<PeerSession>> {
         let slot = self.sessions.entry(pending.key.clone());
+        let current = match &slot {
+            Entry::Occupied(entry) => Some(entry.get()),
+            Entry::Vacant(_) => None,
+        };
         ensure!(
-            pending.attempt.replacing.is_some() && matches!(slot, Entry::Vacant(_)),
+            current.is_none_or(|entry| entry.session.check_binding(&pubkey).is_ok()),
             "unverified connection cannot replace a shared session"
         );
-        self.check_attempt(&pending.attempt, &pending.key, None, pending.protected)?;
+        self.check_attempt(&pending.attempt, &pending.key, current, pending.protected)?;
+        ensure!(
+            pending.attempt.replacing.is_some() || !self.replacing.contains(&pending.key),
+            "session replacement in progress"
+        );
         ensure!(pending.session.is_valid(), "invalidated session");
         pending
             .session
             .check_or_set_peer_static_pubkey(Some(pubkey))?;
+        if let Some(entry) = current
+            && Arc::ptr_eq(&entry.session, &pending.session)
+        {
+            entry.touch();
+            return Ok(pending.session);
+        }
 
         let previous = self.connection_session(&pending, &pubkey)?;
         if let Some((active, protected)) = &previous {
@@ -495,6 +521,10 @@ impl PeerSessionStore {
             && !Arc::ptr_eq(&previous, &session)
         {
             previous.invalidate();
+        }
+        if let Entry::Occupied(entry) = slot {
+            self.retire(&pending.key, entry.get());
+            entry.remove();
         }
         Ok(session)
     }
@@ -907,6 +937,81 @@ mod tests {
         drop(reconnect);
         store.evict_unused_sessions();
         assert!(store.connection_sessions.is_empty());
+    }
+
+    #[test]
+    fn unverified_reconnect_joins_the_shared_session_of_the_same_key() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let first = candidate(&store, &key, public).unwrap();
+        let shared = store.commit(first, public, || Ok(Some([1; 32]))).unwrap();
+        for (action, root) in [
+            (PeerSessionAction::Sync, Some(shared.root_key())),
+            (PeerSessionAction::Join, None),
+        ] {
+            let reconnect = |remote| {
+                let mut pending = store.prepare_initiator(
+                    store.begin()?,
+                    key.clone(),
+                    action,
+                    shared.session_generation(),
+                    root,
+                    1,
+                    "aes-gcm".into(),
+                    "aes-gcm".into(),
+                    public,
+                    true,
+                )?;
+                store.reserve(&mut pending)?;
+                store.connection_only(pending, remote)
+            };
+            let error = reconnect([8; 32]).unwrap_err().to_string();
+            assert!(error.contains("cannot replace a shared session"));
+            assert!(shared.is_valid());
+
+            assert!(Arc::ptr_eq(&reconnect(public).unwrap(), &shared));
+            assert!(Arc::ptr_eq(&store.get(&key).unwrap(), &shared));
+            assert_eq!(store.sessions.get(&key).unwrap().admin_auth, Some([1; 32]));
+        }
+        assert!(store.connection_sessions.is_empty());
+    }
+
+    #[test]
+    fn unverified_reconnect_retires_a_shared_session_abandoned_by_the_same_key() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let first = candidate(&store, &key, public).unwrap();
+        let shared = store.commit(first, public, || Ok(None)).unwrap();
+        let late = store.begin().unwrap();
+        let reconnect = |remote, protected| {
+            let mut pending = store.prepare_initiator(
+                store.begin()?,
+                key.clone(),
+                PeerSessionAction::Create,
+                1,
+                Some([2; 32]),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                public,
+                protected,
+            )?;
+            store.reserve(&mut pending)?;
+            store.connection_only(pending, remote)
+        };
+        assert!(reconnect([8; 32], true).is_err());
+        assert!(reconnect(public, false).is_err());
+        assert!(shared.is_valid());
+        assert!(Arc::ptr_eq(&store.get(&key).unwrap(), &shared));
+
+        let active = reconnect(public, true).unwrap();
+        assert!(active.is_valid());
+        assert!(!shared.is_valid());
+        assert!(store.get(&key).is_none());
+        let error = store.check_attempt(&late, &key, None, true).unwrap_err();
+        assert_eq!(error.to_string(), "stale session attempt");
     }
 
     #[test]
