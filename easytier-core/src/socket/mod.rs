@@ -77,6 +77,8 @@ pub struct SocketContext {
     pub ip_version: IpVersion,
     pub socket_mark: Option<u32>,
     pub netns: Option<NetNamespace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_bind_device: Option<String>,
 }
 
 impl SocketContext {
@@ -98,6 +100,11 @@ impl SocketContext {
         self.netns = netns;
         self
     }
+
+    pub fn with_udp_bind_device(mut self, device: Option<String>) -> Self {
+        self.udp_bind_device = device;
+        self
+    }
 }
 
 impl Default for SocketContext {
@@ -106,6 +113,7 @@ impl Default for SocketContext {
             ip_version: IpVersion::Both,
             socket_mark: None,
             netns: None,
+            udp_bind_device: None,
         }
     }
 }

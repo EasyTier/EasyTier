@@ -28,6 +28,16 @@ use crate::{
 
 use super::udp_src;
 
+pub(crate) const UDP_DEVICE_BINDING_SUPPORTED: bool = cfg!(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_env = "ohos"
+));
+
 #[cfg(any(feature = "wireguard", test))]
 pub(crate) type RuntimeUdpSessionSocketListener = UdpSessionSocketListener<NativeHostRuntime>;
 
@@ -151,6 +161,21 @@ impl RuntimeUdpSocketFactory {
             return BindDev::from(bind_device.as_str());
         }
 
+        if options.need_protect
+            && !options
+                .local_addr
+                .is_some_and(|addr| addr.ip().is_loopback())
+            && matches!(
+                options.purpose,
+                UdpSocketPurpose::StunProbe
+                    | UdpSocketPurpose::HolePunchControl
+                    | UdpSocketPurpose::HolePunchCandidate
+            )
+            && let Some(device) = &options.context.udp_bind_device
+        {
+            return BindDev::from(device.as_str());
+        }
+
         if matches!(
             options.purpose,
             UdpSocketPurpose::DirectConnect
@@ -167,6 +192,10 @@ impl RuntimeUdpSocketFactory {
 /// Creates a host-owned UDP socket, including any required protection, before
 /// it can be used by DNS, a route probe, or a virtual socket adapter.
 pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Result<UdpSocket> {
+    anyhow::ensure!(
+        options.context.udp_bind_device.is_none() || UDP_DEVICE_BINDING_SUPPORTED,
+        "UDP device binding is unsupported by this platform"
+    );
     let factory = RuntimeUdpSocketFactory::new();
     let bind_addr = options
         .local_addr
@@ -628,7 +657,7 @@ mod tests {
         );
         listener.listen().await.unwrap();
 
-        let receiver = UdpSocket::bind("[::]:0").await.unwrap();
+        let receiver = UdpSocket::bind("[::1]:0").await.unwrap();
         let runtime = native_host_runtime();
         send_v6_hole_punch_control_packet(
             runtime.as_ref(),
@@ -678,6 +707,75 @@ mod tests {
             factory.bind_device_for(&UdpBindOptions::hole_punch_control()),
             BindDev::Disabled
         ));
+    }
+
+    #[test]
+    fn configured_discovery_and_punch_sockets_share_the_physical_device() {
+        let factory = RuntimeUdpSocketFactory::new();
+        for options in [
+            UdpBindOptions::stun_probe(),
+            UdpBindOptions::hole_punch_control(),
+            UdpBindOptions::hole_punch_candidate(),
+        ] {
+            let options = options.with_context(
+                SocketContext::default().with_udp_bind_device(Some("device0".to_owned())),
+            );
+            assert!(
+                matches!(factory.bind_device_for(&options), BindDev::Custom(device) if device == "device0")
+            );
+        }
+    }
+
+    #[test]
+    fn configured_underlay_device_keeps_local_and_proxy_sockets_separate() {
+        let factory = RuntimeUdpSocketFactory::new();
+        let context = SocketContext::default().with_udp_bind_device(Some("device0".to_owned()));
+        for options in [
+            UdpBindOptions::hole_punch_control().with_need_protect(false),
+            UdpBindOptions::hole_punch_control()
+                .with_local_addr(Some("127.0.0.1:0".parse().unwrap())),
+            UdpBindOptions::proxy_nat(),
+            UdpBindOptions::socks5(),
+        ] {
+            assert!(matches!(
+                factory.bind_device_for(&options.with_context(context.clone())),
+                BindDev::Disabled
+            ));
+        }
+        assert!(
+            matches!(factory.bind_device_for(&UdpBindOptions::stun_probe().with_context(context).with_bind_device(Some("loop0".to_owned()))), BindDev::Custom(device) if device == "loop0")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn configured_udp_device_reaches_the_native_socket_option() {
+        use std::os::fd::AsRawFd;
+        for options in [
+            UdpBindOptions::stun_probe(),
+            UdpBindOptions::hole_punch_control(),
+            UdpBindOptions::hole_punch_candidate(),
+        ] {
+            let socket = create_udp_socket(&options.with_context(
+                SocketContext::default().with_udp_bind_device(Some("lo0".to_owned())),
+            ))
+            .await
+            .unwrap();
+            let mut index = 0_u32;
+            let mut length = std::mem::size_of_val(&index) as nix::libc::socklen_t;
+            let rc = unsafe {
+                nix::libc::getsockopt(
+                    socket.as_raw_fd(),
+                    nix::libc::IPPROTO_IP,
+                    nix::libc::IP_BOUND_IF,
+                    (&mut index as *mut u32).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(index, unsafe { nix::libc::if_nametoindex(c"lo0".as_ptr()) });
+            assert_ne!(index, 0);
+        }
     }
 
     #[test]
