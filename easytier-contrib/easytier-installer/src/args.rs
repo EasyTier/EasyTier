@@ -178,4 +178,23 @@ mod tests {
         assert!(parse("install --network a --network b --network-secret bb").is_err());
         assert!(parse("update --version nightly --channel release").is_err());
     }
+
+    #[test]
+    fn only_menu_mode_enters_the_fullscreen_ui() {
+        for (line, action) in [
+            ("", Action::Menu),
+            ("--lang zh-CN", Action::Menu),
+            ("-y", Action::Install),
+            ("install --yes --no-service", Action::Install),
+            ("update --channel nightly", Action::Update),
+            ("status --lang en", Action::Status),
+            ("uninstall --purge -y", Action::Uninstall),
+        ] {
+            let args = line
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(Args::parse(&args).unwrap().action == action, "{line}");
+        }
+    }
 }

@@ -8,16 +8,21 @@ license-file = "../../LICENSE"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 fs2 = "0.4"
 colored = "3"
 console = "0.16"
-dialoguer = { version = "0.12", default-features = false, features = ["password"] }
+dialoguer = { version = "0.12", default-features = false }
 indicatif = "0.18"
 ipnet = "2"
 rust-i18n.workspace = true
 serde_json.workspace = true
 toml_edit = "0.25"
-url.workspace = true
+url = { workspace = true, features = ["serde"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+crossterm = "0.29"
+unicode-width = "0.2"
+unicode-segmentation = "1"
 uuid = { workspace = true, features = ["v4"] }
 reqwest = { workspace = true, features = [
     "blocking",
@@ -45,6 +50,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Threading",

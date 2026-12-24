@@ -41,16 +41,20 @@ pub enum Source {
     Url(String),
 }
 
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct Package {
+    pub asset: String,
+    pub built: String,
     pub channel: String,
     pub version: String,
     pub sha256: Option<String>,
     location: Location,
 }
 
+#[derive(Clone, serde::Serialize, Deserialize)]
 enum Location {
     Local(PathBuf),
-    Remote(Client, Url),
+    Remote(Url),
 }
 
 pub fn platform(os: &str, arch: &str) -> Result<String> {
@@ -135,10 +139,13 @@ struct Asset {
     updated_at: String,
 }
 
-fn select_prerelease(mut releases: Vec<Release>, interactive: bool) -> Result<Release> {
+fn filter_pre(mut releases: Vec<Release>) -> Result<Vec<Release>> {
     releases.retain(|r| !r.draft && r.prerelease && r.tag_name != "nightly");
     releases.truncate(10);
     ensure!(!releases.is_empty(), "{}", t!("pkg_none"));
+    Ok(releases)
+}
+fn select_prerelease(mut releases: Vec<Release>, interactive: bool) -> Result<Release> {
     if !interactive {
         return Ok(releases.remove(0));
     }
@@ -260,24 +267,79 @@ fn http_url(input: &str) -> Result<Url> {
         .context(t!("pkg_url").into_owned())
 }
 
-pub fn resolve(source: &Source, platform: &str, proxy: &str, interactive: bool) -> Result<Package> {
-    if let Source::File(path) = source {
-        ensure!(path.is_file(), "{}", t!("pkg_file", path = path.display()));
-        return Ok(Package {
-            channel: "file".into(),
-            version: path.display().to_string(),
-            sha256: None,
-            location: Location::Local(path.clone()),
-        });
-    }
-
+fn client() -> Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = Client::builder()
+    Client::builder()
         .user_agent(concat!("easytier-installer/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .build()
-        .context(t!("pkg_http").into_owned())?;
+        .context(t!("pkg_http").into_owned())
+}
+
+fn list(client: &Client, api: &str) -> Result<Vec<Release>> {
+    filter_pre(
+        client
+            .get(format!("{api}?per_page=20"))
+            .send()
+            .and_then(|r| r.error_for_status()?.json())
+            .context(t!("pkg_http").into_owned())?,
+    )
+}
+
+pub fn prereleases(proxy: &str) -> Result<Vec<(String, String)>> {
+    Ok(list(&client()?, &format!("{}{API}", prefix(proxy)?))?
+        .into_iter()
+        .map(|r| (r.tag_name, r.published_at))
+        .collect())
+}
+
+fn prefix(proxy: &str) -> Result<String> {
+    if proxy.is_empty() {
+        return Ok(String::new());
+    }
+    http_url(proxy)?;
+    Ok(format!("{}/", proxy.trim_end_matches('/')))
+}
+
+pub fn resolve(source: &Source, platform: &str, proxy: &str, interactive: bool) -> Result<Package> {
+    let pkg = lookup(source, platform, proxy, Some(interactive))?;
+    if pkg.sha256.is_none() {
+        ensure!(interactive, "{}", t!("pkg_nohash"));
+        if matches!(source, Source::Url(_)) {
+            ensure!(ui::confirm(&t!("pkg_continue"), false)?, ui::Back);
+        } else if ui::select(&t!("pkg_nohash"), &[&t!("pkg_skip"), &t!("pkg_switch")], 1)? != 0 {
+            bail!(ui::Back);
+        }
+    }
+    if !pkg.built.is_empty() {
+        ui::info(&t!("pkg_built", date = &pkg.built));
+    }
+    Ok(pkg)
+}
+
+// None requests metadata only. No download or interactive callbacks on the UI thread.
+pub fn lookup(
+    source: &Source,
+    platform: &str,
+    proxy: &str,
+    script: Option<bool>,
+) -> Result<Package> {
+    if let Source::File(path) = source {
+        ensure!(path.is_file(), "{}", t!("pkg_file", path = path.display()));
+        let path = path.canonicalize()?;
+        let mut hash = Sha256::new();
+        io::copy(&mut File::open(&path)?, &mut hash)?;
+        return Ok(Package {
+            channel: "file".into(),
+            version: path.display().to_string(),
+            asset: path.display().to_string(),
+            built: String::new(),
+            sha256: Some(format!("{:x}", hash.finalize())),
+            location: Location::Local(path),
+        });
+    }
+    let client = client()?;
     if let Source::Url(input) = source {
         let url = http_url(input)?;
         let name = url.path().rsplit('/').next().unwrap_or_default();
@@ -291,26 +353,18 @@ pub fn resolve(source: &Source, platform: &str, proxy: &str, interactive: bool) 
                     .map(|(_, hash)| valid_hash(hash))
             })
             .transpose()?;
-        if sha256.is_none() {
-            ensure!(interactive, "{}", t!("pkg_nohash"));
-            if !ui::confirm(&t!("pkg_continue"), false)? {
-                bail!(ui::Back);
-            }
-        }
+        ensure!(sums.is_none() || sha256.is_some(), "{}", t!("pkg_manifest"));
         return Ok(Package {
+            asset: crate::service::masked(Some(input)),
+            built: String::new(),
             channel: "url".into(),
-            version: display_url(&url),
+            version: crate::service::masked(Some(input)),
             sha256,
-            location: Location::Remote(client, url),
+            location: Location::Remote(url),
         });
     }
 
-    let prefix = if proxy.is_empty() {
-        String::new()
-    } else {
-        http_url(proxy)?;
-        format!("{}/", proxy.trim_end_matches('/'))
-    };
+    let prefix = prefix(proxy)?;
     let releases = format!("{prefix}{RELEASES}");
     let api = format!("{prefix}{API}");
     let get_release = |tag: &str| -> reqwest::Result<Release> {
@@ -336,12 +390,7 @@ pub fn resolve(source: &Source, platform: &str, proxy: &str, interactive: bool) 
             ("nightly", "nightly".to_owned(), release)
         }
         Source::Prerelease => {
-            let list = client
-                .get(format!("{api}?per_page=20"))
-                .send()
-                .and_then(|r| r.error_for_status()?.json())
-                .context(t!("pkg_http").into_owned())?;
-            let release = select_prerelease(list, interactive)?;
+            let release = select_prerelease(list(&client, &api)?, script == Some(true))?;
             (
                 "prerelease",
                 normalize_tag(&release.tag_name)?,
@@ -358,28 +407,26 @@ pub fn resolve(source: &Source, platform: &str, proxy: &str, interactive: bool) 
     )
     .context(t!("pkg_http").into_owned())?;
     if sums.is_none() {
-        ensure!(interactive, "{}", t!("pkg_nohash"));
+        ensure!(script != Some(false), "{}", t!("pkg_nohash"));
         if release.is_none() {
             release = Some(get_release(&tag).context(t!("pkg_http").into_owned())?);
-        }
-        if ui::select(&t!("pkg_nohash"), &[&t!("pkg_skip"), &t!("pkg_switch")], 1)? != 0 {
-            bail!(ui::Back);
         }
     }
     let (name, version, sha256) = find_asset(sums.as_deref(), release.as_ref(), platform)?;
     check_version(&version)?;
-    if let Some(asset) = release
+    let built = release
         .as_ref()
         .and_then(|r| r.assets.iter().find(|a| a.name == name))
-    {
-        ui::info(&t!("pkg_built", date = &asset.updated_at));
-    }
+        .map(|a| a.updated_at.clone())
+        .unwrap_or_default();
     let url = http_url(&download_url(&releases, &tag, name))?;
     Ok(Package {
+        asset: name.into(),
+        built,
         channel: channel.into(),
         version: version.to_string(),
         sha256,
-        location: Location::Remote(client, url),
+        location: Location::Remote(url),
     })
 }
 
@@ -397,6 +444,7 @@ impl Package {
     /// Return the verified core version, actual archive hash and staged names.
     pub fn extract(&self, dir: &Path) -> Result<(String, String, Vec<String>)> {
         let mut archive = tempfile::tempfile_in(dir).context(t!("pkg_stage").into_owned())?;
+        crate::jobs::step("fetch_zip");
         match &self.location {
             Location::Local(path) => {
                 let mut input = File::open(path).context(t!("pkg_stage").into_owned())?;
@@ -404,15 +452,16 @@ impl Package {
                 ui::info(&t!("pkg_source", source = path.display(), size = size));
                 io::copy(&mut input, &mut archive).context(t!("pkg_stage").into_owned())?;
             }
-            Location::Remote(client, url) => {
+            Location::Remote(url) => {
+                let client = client()?;
                 let source = display_url(url);
-                if source == self.version {
+                if self.channel == "url" {
                     ui::info(&t!("pkg_custom", url = source));
                 } else {
                     ui::info(&t!("pkg_download", url = source, version = &self.version));
                 }
                 for retry in 0..=5 {
-                    match download(client, url, &mut archive) {
+                    match download(&client, url, &mut archive, retry) {
                         Ok(()) => break,
                         Err(error)
                             if retry == 5
@@ -430,6 +479,7 @@ impl Package {
         }
 
         archive.rewind()?;
+        crate::jobs::step("hash_zip");
         let mut hasher = Sha256::new();
         io::copy(&mut archive, &mut hasher)?;
         let hash = format!("{:x}", hasher.finalize());
@@ -442,13 +492,33 @@ impl Package {
         }
 
         archive.rewind()?;
+        crate::jobs::step("extract_zip");
         let files = unpack(archive, dir).context(t!("pkg_unpack").into_owned())?;
         let output = Command::new(dir.join(CORE))
             .arg("--version")
             .output()
             .context(t!("pkg_version").into_owned())?;
         ensure!(output.status.success(), "{}", t!("pkg_version"));
-        let version = core_version(&String::from_utf8_lossy(&output.stdout))?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut version = core_version(&output)?;
+        if matches!(
+            self.channel.as_str(),
+            "release" | "tag" | "prerelease" | "nightly"
+        ) {
+            // Keep prerelease identifiers, but allow the revision/date suffix
+            // appended by EasyTier builds to the core version.
+            ensure!(
+                output.split_whitespace().any(|word| {
+                    let word = word.strip_prefix('v').unwrap_or(word);
+                    word.strip_prefix(&self.version).is_some_and(|suffix| {
+                        suffix.is_empty() || suffix.starts_with(['-', '+', '~'])
+                    })
+                }),
+                "{}",
+                t!("pkg_version")
+            );
+            version = Version::parse(&self.version)?;
+        }
         ui::info(&t!("pkg_ready", version = &version, hash = &hash));
         Ok((version.to_string(), hash, files))
     }
@@ -467,7 +537,7 @@ fn core_version(output: &str) -> Result<Version> {
     Ok(version)
 }
 
-fn download(client: &Client, url: &Url, archive: &mut File) -> Result<()> {
+fn download(client: &Client, url: &Url, archive: &mut File, retry: u64) -> Result<()> {
     let mut done = archive.seek(SeekFrom::End(0))?;
     let mut request = client.get(url.clone()).timeout(Duration::from_secs(600));
     if done > 0 {
@@ -484,7 +554,16 @@ fn download(client: &Client, url: &Url, archive: &mut File) -> Result<()> {
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix(&format!("bytes {done}-")))
             .and_then(|h| h.split_once('/'))
-            .and_then(|(_, total)| total.parse::<u64>().ok())
+            .and_then(|(end, total)| {
+                let end = end.parse::<u64>().ok()?;
+                let total = total.parse::<u64>().ok()?;
+                (done <= end
+                    && end < total
+                    && response
+                        .content_length()
+                        .is_none_or(|n| n == end - done + 1))
+                .then_some(total)
+            })
             .context(t!("pkg_range").into_owned())?;
         Some(range)
     } else {
@@ -522,6 +601,7 @@ fn download(client: &Client, url: &Url, archive: &mut File) -> Result<()> {
         }
         archive.write_all(&buffer[..count])?;
         done += count as u64;
+        crate::jobs::progress(done, total.unwrap_or_default(), retry);
         if let Some(bar) = &progress {
             bar.set_position(done);
         } else if done / INTERVAL >= next {
@@ -654,5 +734,37 @@ mod tests {
             Version::new(2, 7, 2)
         );
         assert!(core_version("easytier-core 2.6.4").is_err());
+    }
+
+    #[test]
+    fn local_archive_is_bound_to_the_reviewed_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.zip");
+        std::fs::write(&path, b"reviewed").unwrap();
+        let pkg = lookup(&Source::File(path.clone()), "linux-x86_64", "", None).unwrap();
+        assert!(matches!(pkg.location,Location::Local(ref p) if p.is_absolute()));
+        std::fs::write(path, b"changed").unwrap();
+        let err = pkg.extract(dir.path()).unwrap_err();
+        assert!(err.to_string().contains(pkg.sha256.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn preview_list_excludes_drafts_and_nightly_and_limits_results() {
+        let releases = (0..16)
+            .map(|i| Release {
+                tag_name: if i == 2 {
+                    "nightly".into()
+                } else {
+                    format!("v2.7.{i}")
+                },
+                draft: i == 0,
+                prerelease: i != 1,
+                published_at: String::new(),
+                assets: vec![],
+            })
+            .collect();
+        let choices = filter_pre(releases).unwrap();
+        assert_eq!(choices.len(), 10);
+        assert_eq!(choices[0].tag_name, "v2.7.3");
     }
 }

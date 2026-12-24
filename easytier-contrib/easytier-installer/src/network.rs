@@ -1,18 +1,18 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::LazyLock};
 
 use anyhow::{Result, bail, ensure};
-use dialoguer::Password;
 use ipnet::{IpNet, Ipv4Net};
 use rust_i18n::t;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value, value};
 use url::Url;
 use uuid::Uuid;
 
-use crate::ui::{confirm, dialoguer_theme, info, input, select, warn};
+use crate::ui::{confirm, info, warn};
 
 const TEMPLATE: &str = include_str!("default.toml");
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Form {
     pub name: String,
     pub secret: String,
@@ -31,6 +31,45 @@ pub struct Network {
     // EasyTier accepts u64 byte limits, but toml_edit uses i64. Preserve the
     // exact unquoted tokens at parser-reported spans, never inside user strings.
     unsigned: Vec<(String, String)>,
+}
+
+// Send only the authoritative source, never parser internals or unsigned
+// placeholders, across the executor boundary.
+impl Serialize for Network {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&self.file, self.enabled, &self.text).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Network {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (file, enabled, text) = Deserialize::deserialize(deserializer)?;
+        Self::parse(file, enabled, text).map_err(serde::de::Error::custom)
+    }
+}
+
+static DEFAULTS: LazyLock<Network> = LazyLock::new(|| {
+    Network::parse("default.toml".into(), true, TEMPLATE.into()).expect("invalid built-in template")
+});
+
+pub struct DefaultChange {
+    pub key: String,
+    pub before: String,
+    pub after: String,
+}
+
+pub fn display_endpoint(input: &str) -> String {
+    Url::parse(input)
+        .ok()
+        .filter(Url::has_host)
+        .map(|url| {
+            format!(
+                "{}://{}",
+                url.scheme(),
+                &url[url::Position::BeforeHost..url::Position::AfterPort]
+            )
+        })
+        .unwrap_or_else(|| "***".into())
 }
 
 impl Network {
@@ -78,28 +117,38 @@ impl Network {
         }
     }
 
-    pub fn new(form: Form) -> Result<Self> {
+    pub fn new(mut form: Form) -> Result<Self> {
+        for peer in &form.peers {
+            if peer.parse::<SocketAddr>().is_ok() {
+                info(&t!("net_auto_tcp", address = peer));
+            }
+        }
+        if form.routes.iter().any(|route| route.contains(':')) {
+            warn(&t!("net_route_v6"));
+        }
         validate_name(&form.name)?;
         if let Some(ip) = &form.ipv4 {
             validate_ip(ip)?;
         }
-        let id = Uuid::new_v4();
-        let mut net = Self::parse(format!("{id}.toml"), true, TEMPLATE.into())?;
-        net.doc["instance_id"] = value(id.to_string());
-        net.basic(
-            form.name,
-            Some(form.secret),
-            form.ipv4,
-            Some(endpoints(form.peers, true)?),
-        );
+        form.peers = endpoints(form.peers, true)?;
         if let Some(listeners) = form.listeners {
-            net.doc["listeners"] =
-                value(endpoints(listeners, false)?.into_iter().collect::<Array>());
+            form.listeners = Some(endpoints(listeners, false)?);
         }
         validate_routes(&form.routes)?;
-        set_entries(&mut net.doc, "proxy_network", "cidr", form.routes);
-        net.render();
-        Ok(net)
+        Ok(Self::create(form))
+    }
+
+    pub fn default_listeners() -> Vec<String> {
+        DEFAULTS.listeners().map(str::to_owned).collect()
+    }
+
+    pub fn create(form: Form) -> Self {
+        let id = Uuid::new_v4();
+        let mut net = DEFAULTS.clone();
+        net.file = format!("{id}.toml");
+        net.doc["instance_id"] = value(id.to_string());
+        net.edit(form);
+        net
     }
 
     pub fn legacy(text: &str) -> Result<Self> {
@@ -154,16 +203,10 @@ impl Network {
         } else {
             format!("{}***", secret.chars().take(2).collect::<String>())
         };
-        let mut peers = entries(&self.doc, "peer", "uri");
-        for peer in &mut peers {
-            if let Ok(url) = Url::parse(peer) {
-                *peer = format!(
-                    "{}://{}",
-                    url.scheme(),
-                    &url[url::Position::BeforeHost..url::Position::AfterPort]
-                );
-            }
-        }
+        let peers = entries(&self.doc, "peer", "uri")
+            .iter()
+            .map(|s| display_endpoint(s))
+            .collect();
         let list = |items: Vec<String>| {
             if items.is_empty() {
                 t!("net_unset").into_owned()
@@ -203,74 +246,112 @@ impl Network {
         .into_owned()
     }
 
-    fn basic(
-        &mut self,
-        name: String,
-        secret: Option<String>,
-        ipv4: Option<String>,
-        peers: Option<Vec<String>>,
-    ) {
-        let doc = &mut self.doc;
-        put(&mut doc["instance_name"], name.clone());
-        let identity = doc
-            .entry("network_identity")
-            .or_insert(Item::Table(Table::new()));
-        put(&mut identity["network_name"], name);
-        if let Some(secret) = secret {
-            put(&mut identity["network_secret"], secret);
-        }
-        if let Some(ip) = ipv4 {
-            put(&mut doc["dhcp"], false);
-            put(&mut doc["ipv4"], ip);
-        } else {
-            // A string-valued DHCP setting carries a custom subnet.
-            if !doc.get("dhcp").is_some_and(Item::is_str) {
-                put(&mut doc["dhcp"], true);
-            }
-            doc.remove("ipv4");
-        }
-        if let Some(peers) = peers {
-            set_entries(doc, "peer", "uri", peers);
+    pub fn settings(&self) -> Form {
+        let dynamic = self
+            .doc
+            .get("dhcp")
+            .is_some_and(|dhcp| dhcp.as_bool() == Some(true) || dhcp.is_str());
+        Form {
+            name: self.name(),
+            secret: self.identity("network_secret").unwrap_or_default().into(),
+            ipv4: if dynamic {
+                None
+            } else {
+                self.doc
+                    .get("ipv4")
+                    .and_then(Item::as_str)
+                    .map(str::to_owned)
+            },
+            peers: entries(&self.doc, "peer", "uri"),
+            listeners: self
+                .doc
+                .get("listeners")
+                .map(|_| self.listeners().map(str::to_owned).collect()),
+            routes: entries(&self.doc, "proxy_network", "cidr"),
         }
     }
 
-    pub fn edit(&mut self, others: &[String]) -> Result<()> {
-        info(&self.summary());
-        match select(
-            &t!("net_edit"),
-            &[&t!("net_basic"), &t!("net_advanced"), &t!("net_done")],
-            0,
-        )? {
-            0 => {
-                let ip = self
-                    .doc
-                    .get("ipv4")
-                    .and_then(Item::as_str)
-                    .unwrap_or_default();
-                let ipv4 = ask_ip(ip)?;
-                let name = ask_name(&self.name(), others)?;
-                let secret = ask_secret(true)?;
-                let peers = ask_endpoints(true, true)?;
-                self.basic(name, secret, ipv4, peers);
-            }
-            1 => return advanced(self, true),
-            _ => return Ok(()),
+    pub fn details(&self) -> Vec<String> {
+        let form = self.settings();
+        let mut rows = vec![
+            format!("{}  {}", self.instance_id().unwrap_or("-"), self.file),
+            format!(
+                "IPv4  {}    {} {}    {} {}    {} {}",
+                form.ipv4.as_deref().unwrap_or("DHCP"),
+                t!("form_peers"),
+                form.peers.len(),
+                t!("form_listen"),
+                self.listeners().count(),
+                t!("form_routes"),
+                form.routes.len()
+            ),
+        ];
+        for (label, values) in [
+            ("form_peers", form.peers),
+            ("form_listen", form.listeners.unwrap_or_default()),
+        ] {
+            rows.extend(
+                values
+                    .iter()
+                    .map(|url| format!("{}  {}", t!(label), display_endpoint(url))),
+            );
         }
+        rows.extend(
+            form.routes
+                .iter()
+                .map(|cidr| format!("{}  {}", t!("form_routes"), cidr)),
+        );
+        rows
+    }
+
+    // Apply only fields changed through the editor. In particular, absent
+    // keys, a custom DHCP subnet and a separate instance_name must survive.
+    pub fn edit(&mut self, form: Form) {
+        let before = self.settings();
+        let doc = &mut self.doc;
+        if form.name != before.name {
+            put(&mut doc["instance_name"], form.name.clone());
+        }
+        if form.name != before.name || form.secret != before.secret {
+            let identity = doc
+                .entry("network_identity")
+                .or_insert(Item::Table(Table::new()));
+            if form.name != before.name {
+                put(&mut identity["network_name"], form.name);
+            }
+            if form.secret != before.secret {
+                put(&mut identity["network_secret"], form.secret);
+            }
+        }
+        if form.ipv4 != before.ipv4 {
+            put(&mut doc["dhcp"], form.ipv4.is_none());
+            if let Some(ip) = form.ipv4 {
+                put(&mut doc["ipv4"], ip);
+            } else {
+                doc.remove("ipv4");
+            }
+        }
+        if form.listeners != before.listeners
+            && let Some(listeners) = form.listeners
+        {
+            put(
+                &mut doc["listeners"],
+                listeners.into_iter().collect::<Array>(),
+            );
+        }
+        set_entries(doc, "peer", "uri", form.peers);
+        set_entries(doc, "proxy_network", "cidr", form.routes);
         self.render();
-        Ok(())
     }
 
     // Only an explicit, unchanged installer default is eligible for adoption.
-    // Handwritten files and fields with missing baseline comments are skipped.
-    pub fn adopt_defaults(&mut self, interactive: bool) -> Result<bool> {
-        let template = Self::parse("default.toml".into(), true, TEMPLATE.into())?;
-        let name = self.name();
-        let Some(flags) = self.doc.get_mut("flags").and_then(Item::as_table_like_mut) else {
-            return Ok(false);
+    pub fn default_changes(&self) -> Vec<DefaultChange> {
+        let Some(flags) = self.doc.get("flags").and_then(Item::as_table_like) else {
+            return vec![];
         };
-        let mut changed = false;
-        for (key, new) in template.doc["flags"].as_table().unwrap() {
-            let Some(old) = flags.get_mut(key).and_then(Item::as_value_mut) else {
+        let mut changes = vec![];
+        for (key, new) in DEFAULTS.doc["flags"].as_table().unwrap() {
+            let Some(old) = flags.get(key).and_then(Item::as_value) else {
                 continue;
             };
             let current = old.clone().decorated("", "").to_string();
@@ -282,32 +363,52 @@ impl Network {
             let Some(baseline) = original_default(old) else {
                 continue;
             };
-            let next = new.as_value().unwrap();
-            let Some(target) = original_default(next) else {
+            let Some(target) = original_default(new.as_value().unwrap()) else {
                 continue;
             };
-            if current != baseline || current == target {
-                continue;
+            if current == baseline && current != target {
+                changes.push(DefaultChange {
+                    key: key.into(),
+                    before: current.into(),
+                    after: target.into(),
+                });
             }
+        }
+        changes
+    }
+
+    pub fn apply_default(&mut self, key: &str) {
+        let old = &mut self.doc["flags"][key];
+        let mut new = DEFAULTS.doc["flags"][key].clone();
+        if let Some(prefix) = old.as_value().and_then(|v| v.decor().prefix()) {
+            new.as_value_mut()
+                .unwrap()
+                .decor_mut()
+                .set_prefix(prefix.clone());
+        }
+        *old = new;
+        self.unsigned.extend(DEFAULTS.unsigned.iter().cloned());
+        self.render();
+    }
+
+    pub fn adopt_defaults(&mut self, interactive: bool) -> Result<bool> {
+        let mut changed = false;
+        for change in self.default_changes() {
             if !interactive
                 || confirm(
                     &t!(
                         "net_adopt",
-                        name = name,
-                        key = key,
-                        old = current,
-                        new = target
+                        name = self.name(),
+                        key = change.key,
+                        old = change.before,
+                        new = change.after
                     ),
                     false,
                 )?
             {
-                *old = next.clone();
+                self.apply_default(&change.key);
                 changed = true;
             }
-        }
-        if changed {
-            self.unsigned.extend(template.unsigned);
-            self.render();
         }
         Ok(changed)
     }
@@ -369,7 +470,7 @@ fn set_entries(doc: &mut DocumentMut, key: &str, field: &str, items: Vec<String>
     }
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.trim().is_empty() && !name.chars().any(char::is_control),
         "{}",
@@ -378,29 +479,25 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_ip(ip: &str) -> Result<()> {
+pub fn validate_ip(ip: &str) -> Result<()> {
     ensure!(ip.parse::<Ipv4Net>().is_ok(), "{}", t!("net_bad_ipv4"));
     Ok(())
 }
 
-fn validate_routes(routes: &[String]) -> Result<()> {
+pub fn validate_routes(routes: &[String]) -> Result<()> {
     for route in routes {
         let Ok(net) = route.parse::<IpNet>() else {
             bail!("{}", t!("net_bad_route", cidr = route))
         };
         ensure!(net == net.trunc(), "{}", t!("net_bad_route", cidr = route));
-        if matches!(net, IpNet::V6(_)) {
-            warn(&t!("net_route_v6"));
-        }
     }
     Ok(())
 }
 
-fn endpoints(mut items: Vec<String>, peers: bool) -> Result<Vec<String>> {
+pub fn endpoints(mut items: Vec<String>, peers: bool) -> Result<Vec<String>> {
     let mut errors = Vec::new();
     for (i, item) in items.iter_mut().enumerate() {
         if peers && item.parse::<SocketAddr>().is_ok() {
-            info(&t!("net_auto_tcp", address = item));
             item.insert_str(0, "tcp://");
         }
         if !item.chars().any(char::is_whitespace)
@@ -419,155 +516,6 @@ fn endpoints(mut items: Vec<String>, peers: bool) -> Result<Vec<String>> {
     }
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     Ok(items)
-}
-
-fn ask_ip(current: &str) -> Result<Option<String>> {
-    if select(
-        &t!("net_mode"),
-        &[&t!("net_dhcp"), &t!("net_static")],
-        usize::from(!current.is_empty()),
-    )? == 0
-    {
-        return Ok(None);
-    }
-    loop {
-        let ip = input(&t!("net_ipv4"), current)?;
-        if let Err(e) = validate_ip(&ip) {
-            warn(&e.to_string());
-        } else {
-            return Ok(Some(ip));
-        }
-    }
-}
-
-fn ask_name(current: &str, others: &[String]) -> Result<String> {
-    loop {
-        let name = input(&t!("net_name"), current)?;
-        if let Err(e) = validate_name(&name) {
-            warn(&e.to_string());
-        } else if !others.contains(&name) || confirm(&t!("net_duplicate"), false)? {
-            return Ok(name);
-        }
-    }
-}
-
-fn ask_secret(edit: bool) -> Result<Option<String>> {
-    loop {
-        let secret = Password::with_theme(&dialoguer_theme())
-            .with_prompt(if edit {
-                t!("net_secret_edit")
-            } else {
-                t!("net_secret")
-            })
-            .allow_empty_password(true)
-            .with_confirmation(t!("net_confirm"), t!("net_mismatch"))
-            .interact()?;
-        if edit && secret.is_empty() {
-            return Ok(None);
-        }
-        if !secret.is_empty() || confirm(&t!("net_empty_secret"), false)? {
-            return Ok(Some(secret));
-        }
-    }
-}
-
-fn ask_endpoints(peers: bool, edit: bool) -> Result<Option<Vec<String>>> {
-    let prompt = if !peers {
-        t!("net_listener_urls")
-    } else if edit {
-        t!("net_peer_edit")
-    } else {
-        t!("net_peer")
-    };
-    loop {
-        let text = input(&prompt, "")?;
-        if edit && text.trim().is_empty() {
-            return Ok(None);
-        }
-        if edit && text.trim() == "-" {
-            return Ok(Some(Vec::new()));
-        }
-        if !peers && text.trim().is_empty() {
-            continue;
-        }
-        match endpoints(text.split_whitespace().map(str::to_owned).collect(), peers) {
-            Ok(values) => return Ok(Some(values)),
-            Err(e) => warn(&e.to_string()),
-        }
-    }
-}
-
-fn advanced(net: &mut Network, edit: bool) -> Result<()> {
-    let items = [
-        t!("net_default"),
-        t!("net_custom"),
-        t!("net_none"),
-        t!("net_keep"),
-    ];
-    let options: Vec<&str> = items
-        .iter()
-        .take(if edit { 4 } else { 3 })
-        .map(|s| s.as_ref())
-        .collect();
-    let listeners = match select(&t!("net_listen"), &options, if edit { 3 } else { 0 })? {
-        0 if edit => Some(
-            Network::parse("default.toml".into(), true, TEMPLATE.into())?.doc["listeners"].clone(),
-        ),
-        1 => Some(value(
-            ask_endpoints(false, false)?
-                .unwrap_or_default()
-                .into_iter()
-                .collect::<Array>(),
-        )),
-        2 => Some(value(Array::new())),
-        _ => None,
-    };
-    let prompt = if edit {
-        t!("net_route_edit")
-    } else {
-        t!("net_route")
-    };
-    loop {
-        let text = input(&prompt, "")?;
-        if edit && text.trim().is_empty() {
-            break;
-        }
-        let routes = if edit && text.trim() == "-" {
-            Vec::new()
-        } else {
-            text.split_whitespace().map(str::to_owned).collect()
-        };
-        if let Err(e) = validate_routes(&routes) {
-            warn(&e.to_string());
-            continue;
-        }
-        set_entries(&mut net.doc, "proxy_network", "cidr", routes);
-        break;
-    }
-    if let Some(listeners) = listeners {
-        net.doc["listeners"] = listeners;
-    }
-    net.render();
-    Ok(())
-}
-
-pub fn add(others: &[String]) -> Result<Network> {
-    let mut net = Network::new(Form {
-        ipv4: ask_ip("")?,
-        name: ask_name("", others)?,
-        secret: ask_secret(false)?.unwrap_or_default(),
-        peers: ask_endpoints(true, false)?.unwrap_or_default(),
-        ..Form::default()
-    })?;
-    if select(
-        &t!("net_advanced"),
-        &[&t!("net_skip"), &t!("net_advanced")],
-        0,
-    )? == 1
-    {
-        advanced(&mut net, false)?;
-    }
-    Ok(net)
 }
 
 #[cfg(test)]
@@ -614,8 +562,12 @@ mod tests {
         );
         let mut edited = Network::parse("custom.toml".into(), false, source)?;
         let original = edited.doc.clone();
-        edited.basic("new".into(), Some("a\"b".into()), None, None);
-        edited.render();
+        edited.edit(Form {
+            name: "new".into(),
+            secret: "a\"b".into(),
+            ipv4: None,
+            ..edited.settings()
+        });
         let parsed = Network::parse(edited.file, edited.enabled, edited.text)?;
         assert_eq!(parsed.file, "custom.toml");
         assert!(!parsed.enabled);
@@ -638,6 +590,29 @@ mod tests {
         for key in ["listeners", "proxy_network"] {
             assert_eq!(parsed.doc[key].to_string(), original[key].to_string());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn executor_round_trip_preserves_the_handwritten_source() -> Result<()> {
+        let n = Network::parse(
+            "lab.toml".into(),
+            false,
+            "network_identity = { network_name = 'office', network_secret = 'one' }
+[flags]
+instance_recv_bps_limit = 18_446_744_073_709_551_615 # limit
+"
+            .into(),
+        )?;
+        let mut copy: Network = serde_json::from_slice(&serde_json::to_vec(&n)?)?;
+        assert_eq!(copy.text, n.text);
+        assert_eq!(copy.file, n.file);
+        assert!(!copy.enabled);
+        copy.edit(Form {
+            secret: "two".into(),
+            ..copy.settings()
+        });
+        assert_eq!(copy.text, n.text.replace("'one'", "\"two\""));
         Ok(())
     }
 

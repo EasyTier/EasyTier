@@ -1,0 +1,115 @@
+_version: 2
+form_ip:
+  en: "IPv4 mode"
+  zh-CN: "IPv4 方式"
+form_static:
+  en: "Static CIDR"
+  zh-CN: "静态 CIDR"
+form_name:
+  en: "Network name"
+  zh-CN: "网络名"
+form_secret:
+  en: "Network secret"
+  zh-CN: "网络密码"
+form_keep:
+  en: "Keep current"
+  zh-CN: "保留原值"
+form_set:
+  en: "Replace"
+  zh-CN: "替换"
+form_clear:
+  en: "Clear"
+  zh-CN: "清空"
+form_confirmed:
+  en: "Confirmed, hidden"
+  zh-CN: "已确认，输入不显示"
+form_hidden:
+  en: "Hidden"
+  zh-CN: "输入不显示"
+form_required:
+  en: "Enter and confirm the network secret."
+  zh-CN: "请填写并确认网络密码。"
+form_peers:
+  en: "Initial peers"
+  zh-CN: "初始节点"
+form_peer_hint:
+  en: "Optional. Separate with spaces. Blank connects to no peers."
+  zh-CN: "可留空，多个地址用空格分隔。留空不主动连接节点。"
+form_advanced:
+  en: "Advanced"
+  zh-CN: "高级选项"
+form_listen:
+  en: "Listeners"
+  zh-CN: "监听器"
+form_default:
+  en: "Defaults"
+  zh-CN: "默认"
+form_none:
+  en: "Client only"
+  zh-CN: "不监听"
+form_custom:
+  en: "Custom"
+  zh-CN: "自定义"
+form_routes:
+  en: "Subnets"
+  zh-CN: "子网路由"
+form_stage:
+  en: "Stage changes"
+  zh-CN: "暂存"
+form_stage_hint:
+  en: "Review all staged changes before writing to disk."
+  zh-CN: "暂存后可继续添加网络，统一应用时才写入配置。"
+form_values:
+  en: "Enter one or more values separated by spaces."
+  zh-CN: "请填写至少一项，多项用空格分隔。"
+form_move:
+  en: "Left/right to switch, Enter to accept."
+  zh-CN: "左右切换，回车接受。"
+form_freebsd:
+  en: "FreeBSD: use separate TCP ports or client only."
+  zh-CN: "FreeBSD 多网请分开 TCP 端口，或选择不监听。"
+form_tcp:
+  en: "Added tcp:// to bare socket addresses."
+  zh-CN: "已为裸 IP 和端口补全 tcp:// 前缀。"
+draft_secret_changed:
+  en: "Network secret changed"
+  zh-CN: "网络密码已更改"
+draft_secret_set:
+  en: "Network secret set"
+  zh-CN: "已设网络密码"
+draft_secret_empty:
+  en: "Empty network secret"
+  zh-CN: "网络密码为空"
+draft_added:
+  en: "Add"
+  zh-CN: "新增"
+draft_modified:
+  en: "Edit"
+  zh-CN: "修改"
+draft_enabled:
+  en: "Enable"
+  zh-CN: "启用"
+draft_disabled:
+  en: "Disable"
+  zh-CN: "停用"
+draft_archive:
+  en: "Delete and archive"
+  zh-CN: "删除并归档"
+draft_purge:
+  en: "Delete permanently"
+  zh-CN: "彻底删除"
+draft_unchanged:
+  en: "File contents unchanged"
+  zh-CN: "文件内容不变"
+draft_server:
+  en: "Config server"
+  zh-CN: "配置中心"
+draft_stop:
+  en: "Stop service"
+  zh-CN: "停止服务"
+draft_program:
+  en: "Program"
+  zh-CN: "程序"
+draft_unverified:
+  en: "Unverified source. Only proceed if you trust it."
+  zh-CN: "来源未验证。请确认可信后再继续。"

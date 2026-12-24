@@ -7,14 +7,25 @@ cargo build --release -p easytier-installer
 ./target/release/easytier-installer
 ```
 
-Run in a terminal. The installer requests administrator rights before
-showing the menu. Use ↑/↓ and Enter to select an item, and y/n or Enter
-to confirm. Choose **Language / 语言** to save the interface language.
-`--lang zh-CN` or `--lang en` overrides that preference for one invocation.
+Run in a terminal of at least 60×18. The installer requests administrator
+rights before opening the full-screen interface. A 100×28 terminal shows
+the action sidebar. Smaller screens move actions above the network list.
+
+| Key | Action |
+| --- | --- |
+| Arrows, Tab, Shift+Tab | Select a row, option or panel |
+| Enter, Esc | Open or accept, cancel or go back |
+| n, a | Add a network, review pending changes |
+| r, ? | Refresh live status, open help |
+| q, Ctrl+C | Request exit or leave a running task |
+
+Choose **Language / 语言** to save the interface language. `--lang zh-CN`
+or `--lang en` overrides that preference for one invocation. Set `NO_COLOR`
+to disable color.
 
 ## Install and manage networks
 
-1. Choose **Install EasyTier as a system service** and confirm the directory.
+1. Choose **Install service** and confirm the directory.
    The default is `/opt/easytier` on Unix and `%ProgramFiles%\EasyTier` on
    Windows. The service name is `easytier-core`. Existing GUI services use
    separate names and remain untouched during a normal installation.
@@ -29,9 +40,33 @@ to confirm. Choose **Language / 语言** to save the interface language.
    you change listeners and advertise subnets. Add more networks before
    confirming, or start with an empty service or a config server.
 4. Run the installer again to manage networks. A single service loads
-   `config/*.toml`. Disabled networks live in `config-disabled/`. Save changes
-   together to avoid repeated restarts. Restarting briefly interrupts all
-   networks, including a remote shell using this tunnel.
+   `config/*.toml`. Disabled networks live in `config-disabled/`.
+   Press Enter on a row to edit, disable or remove it. Use **Advanced**
+   to choose distinct TCP ports or client-only mode if listeners overlap.
+5. Press **a** to review the final differences. Tab to **Apply changes**,
+   then move off **Cancel** to confirm. All draft changes stay in memory
+   until confirmation. Installing a new version and editing several networks
+   in one batch needs only one restart. This briefly interrupts every network.
+   Keep a separate route to the host if you might disable your SSH tunnel.
+
+## Disconnects and recovery
+
+Once **Running locally** appears, the executor owns the task. Leaving the
+screen or losing SSH does not cancel it. Reopen the installer to follow the
+task or choose **Run history** to inspect its result. Use PgUp/PgDn to read
+the event log and End to follow new events. The normal terminal retains
+a short summary after exit.
+
+The installer validates the entire configuration before stopping a running
+service and observes startup for six seconds. Service health and peer
+connectivity are separate. If switching fails, the installer attempts to
+restore the previous binaries, files and service. Inspect the retained
+recovery directory if rollback fails. Power loss or killing the executor
+can leave an unknown result. Check the host before retrying.
+
+History is separate from the installation. See [section 11](INTERACTION_SPEC.md)
+for platform paths and retention. Avoid concurrent manual edits during
+maintenance. Discard and reload the draft if the files changed externally.
 
 Each generated filename matches its instance UUID. Network secrets stay in
 private configuration files. Keep the inline default comments if you want
@@ -51,6 +86,7 @@ easytier-installer update --channel nightly -y
 easytier-installer uninstall -y
 ```
 
+Explicit subcommands run synchronously outside the full-screen UI.
 Each `--network` starts a new group. Shell arguments can be visible to other
 processes. Prefer the interactive password prompt on shared machines.
 Without a terminal, bare invocation prints help and exits with code 2.
@@ -78,3 +114,14 @@ Earlier exports outside the installation directory remain intact.
 
 See the [interaction specification](INTERACTION_SPEC.md) for the Chinese
 workflow, configuration example and acceptance matrix.
+
+## Terminal regression test
+
+On a disposable Linux systemd host, install Python 3.11+, pexpect and pyte.
+Run the following as root with a trusted zip. The test uses a random service
+name and directory, sends SIGHUP to the UI during the health check, verifies
+the accepted task after reconnecting and uninstalls the test service.
+
+```sh
+python3 tests/pty_smoke.py /path/to/easytier-installer /path/to/easytier.zip
+```

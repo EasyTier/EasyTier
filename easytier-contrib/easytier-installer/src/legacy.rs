@@ -14,7 +14,7 @@ use std::{
 const TEMPLATE: &str = "/etc/systemd/system/easytier@.service";
 const OPENRC: &str = "/etc/init.d/easytier";
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Legacy {
     script: String,
     pub configs: Vec<String>,
@@ -36,11 +36,11 @@ impl Legacy {
         }
         let mut instances = vec![];
         if path == OPENRC {
-            instances.push((
-                "default".to_owned(),
-                Path::new("/etc/runlevels/default/easytier").exists(),
-                run(Command::new("rc-service").args(["easytier", "status"])).is_ok(),
-            ));
+            let enabled = Path::new("/etc/runlevels/default/easytier").exists();
+            let running = run(Command::new("rc-service").args(["easytier", "status"])).is_ok();
+            if enabled || running {
+                instances.push(("default".to_owned(), enabled, running));
+            }
         } else {
             for entry in fs::read_dir(&config)? {
                 let p = entry?.path();

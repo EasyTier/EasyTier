@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use rust_i18n::t;
+use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -22,7 +23,6 @@ pub const INSTALLER: &str = if cfg!(windows) {
     "easytier-installer"
 };
 pub const RECORD: &str = "installer.toml";
-pub const LOCK: &str = ".installer.lock";
 
 pub fn default_dir() -> PathBuf {
     if cfg!(windows) {
@@ -80,7 +80,6 @@ pub fn check_dir(dir: &Path) -> Result<u64> {
         dir.join("config"),
         dir.join("config-disabled"),
         dir.join(RECORD),
-        dir.join(LOCK),
         dir.join("backup"),
     ] {
         ensure!(
@@ -99,12 +98,22 @@ pub fn check_dir(dir: &Path) -> Result<u64> {
 pub fn lock(dir: &Path) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
     ensure!(trusted(dir), t!("dir_error"));
-    exclusive(&dir.join(LOCK))
+    // Keep the lock inode outside the tree removed during uninstall. A new
+    // installer must contend with openers of the old lock even after rmdir.
+    let canonical = dir.canonicalize()?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    let hash = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    exclusive(&lock_root()?.join(format!("directory-{hash:x}.lck")))
 }
 
 // Different installation roots may still own the same system-wide service.
 // Never unlink a shared lock file while an opener can hold its inode.
-pub fn service_lock(name: &str) -> Result<fs::File> {
+#[cfg(target_os = "macos")]
+use crate::jobs::lock_root;
+
+#[cfg(not(target_os = "macos"))]
+fn lock_root() -> Result<PathBuf> {
     let root = if cfg!(windows) {
         PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
             .join("EasyTierInstaller")
@@ -113,6 +122,11 @@ pub fn service_lock(name: &str) -> Result<fs::File> {
     };
     fs::create_dir_all(&root)?;
     ensure!(trusted(&root), t!("dir_error"));
+    Ok(root)
+}
+
+pub fn service_lock(name: &str) -> Result<fs::File> {
+    let root = lock_root()?;
     let key = if cfg!(windows) {
         name.to_ascii_lowercase()
     } else if cfg!(target_os = "freebsd") {
@@ -136,6 +150,9 @@ fn exclusive(path: &Path) -> Result<fs::File> {
 }
 
 pub fn run(cmd: &mut Command) -> Result<String> {
+    if crate::live::sampling() {
+        return crate::live::output(cmd).context(t!("service_error"));
+    }
     let out = cmd.output().context(t!("service_error"))?;
     ensure!(
         out.status.success(),
@@ -199,6 +216,7 @@ pub fn remove(path: &Path, _root: &Path) -> Result<Option<PathBuf>> {
             {
                 return Err(io::Error::last_os_error().into());
             }
+            crate::jobs::note("job_reboot", &parked);
             crate::ui::warn(&t!("reboot"));
             Ok(Some(parked))
         }

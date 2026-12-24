@@ -71,7 +71,7 @@ pub fn output(program: &str, args: &[&str]) -> String {
     run(Command::new(program).args(args)).unwrap_or_default()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Service {
     pub name: String,
     pub registered: bool,
@@ -83,7 +83,9 @@ pub struct Service {
 }
 
 #[cfg(windows)]
-fn windows_state(name: &str) -> Result<u32> {
+pub fn windows_state(
+    name: &str,
+) -> Result<windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS> {
     use std::ptr::null;
     use windows_sys::Win32::System::Services::*;
     let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
@@ -95,11 +97,17 @@ fn windows_state(name: &str) -> Result<u32> {
         let service = OpenServiceW(manager, wide.as_ptr(), SERVICE_QUERY_STATUS);
         CloseServiceHandle(manager);
         ensure!(!service.is_null(), t!("service_error"));
-        let mut status = SERVICE_STATUS::default();
-        let ok = QueryServiceStatus(service, &mut status);
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            size_of_val(&status) as u32,
+            &mut 0,
+        );
         CloseServiceHandle(service);
         ensure!(ok != 0, t!("service_error"));
-        Ok(status.dwCurrentState)
+        Ok(status)
     }
 }
 
@@ -152,8 +160,9 @@ fn windows_probe(name: &str) -> Result<Service> {
     } else {
         String::new()
     };
-    let running =
-        registered && windows_state(name)? == windows_sys::Win32::System::Services::SERVICE_RUNNING;
+    let running = registered
+        && windows_state(name)?.dwCurrentState
+            == windows_sys::Win32::System::Services::SERVICE_RUNNING;
     Ok(Service {
         name: name.into(),
         registered,
@@ -301,6 +310,16 @@ impl Service {
         parse_import(args, matches!(init(), "OpenRC" | "rc.d"))
     }
 
+    // A service may still run our binary after its configuration source
+    // was changed by hand. Do not edit or sample that directory as ours.
+    pub fn manages(&self, dir: &Path) -> bool {
+        self.belongs(dir)
+            && self
+                .argument("--config-dir")
+                .is_some_and(|path| Path::new(&path) == dir.join("config"))
+            && self.argument("--config-file").is_none()
+            && self.argument("-c").is_none()
+    }
     pub fn belongs(&self, dir: &Path) -> bool {
         let path = dir.join(CORE);
         let executable = path.to_string_lossy();
@@ -381,8 +400,8 @@ impl Service {
         }
         for _ in 0..60 {
             #[cfg(windows)]
-            let stopped =
-                windows_state(&self.name)? == windows_sys::Win32::System::Services::SERVICE_STOPPED;
+            let stopped = windows_state(&self.name)?.dwCurrentState
+                == windows_sys::Win32::System::Services::SERVICE_STOPPED;
             #[cfg(unix)]
             let stopped = !Self::probe(&self.name)?.running;
             if stopped {
@@ -493,9 +512,11 @@ impl Service {
             }
         }
         ui::info(&t!("observe"));
-        for _ in 0..12 {
+        crate::jobs::step("job_observe");
+        for sample in 1..=12 {
             sleep(Duration::from_millis(500));
             ensure!(Self::probe(&self.name)?.running, t!("service_error"));
+            crate::jobs::progress(sample, 12, 0);
         }
         Ok(())
     }
@@ -611,7 +632,8 @@ fn parse_import(command: &str, args_only: bool) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub fn discover() -> Vec<(String, PathBuf)> {
+pub fn discover(print: bool) -> (Vec<(String, PathBuf)>, Vec<String>) {
+    let mut other = vec![];
     let services = match init() {
         "systemd" => ["list-unit-files", "list-units"]
             .map(|op| {
@@ -643,13 +665,17 @@ pub fn discover() -> Vec<(String, PathBuf)> {
             continue;
         }
         if name.contains('@') {
-            println!("  {name}");
+            other.push(name.to_owned());
+            if print {
+                println!("  {name}");
+            }
             continue;
         }
         if let Ok(svc) = Service::probe(name)
             && svc.registered
         {
-            if name != DEFAULT {
+            other.push(name.to_owned());
+            if print && name != DEFAULT {
                 if name == "easytier-gui"
                     || svc.definition.to_ascii_lowercase().contains("easytier-gui")
                 {
@@ -661,7 +687,7 @@ pub fn discover() -> Vec<(String, PathBuf)> {
             if let Some(path) = svc.argument("--config-dir").map(PathBuf::from)
                 && let Some(dir) = path.parent()
                 && dir.is_absolute()
-                && svc.belongs(dir)
+                && svc.manages(dir)
             {
                 choices.push((name.to_owned(), dir.to_owned()));
             }
@@ -675,6 +701,10 @@ pub fn discover() -> Vec<(String, PathBuf)> {
         r"C:\Program Files\EasyTier\easytier-gui.exe",
     ] {
         if Path::new(path).exists() {
+            other.push(path.to_owned());
+            if !print {
+                continue;
+            }
             if path.ends_with(".app") || path.ends_with("gui.exe") {
                 println!("  {} · {path}", t!("desktop"));
             } else {
@@ -682,7 +712,7 @@ pub fn discover() -> Vec<(String, PathBuf)> {
             }
         }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
+    if print && let Some(paths) = std::env::var_os("PATH") {
         for exe in [CORE, CLI] {
             if let Some(path) = std::env::split_paths(&paths)
                 .map(|p| p.join(exe))
@@ -696,7 +726,7 @@ pub fn discover() -> Vec<(String, PathBuf)> {
             }
         }
     }
-    choices
+    (choices, other)
 }
 
 // Another installation (including the GUI) may own the default RPC port.

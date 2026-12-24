@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use colored::Colorize;
 use console::style;
-use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
+use dialoguer::{Confirm, Select, theme::ColorfulTheme};
 use rust_i18n::t;
 use std::{env, fs, io::Write, path::PathBuf};
 
@@ -95,30 +95,32 @@ pub fn confirm(prompt: &str, default: bool) -> Result<bool> {
         .interact()?)
 }
 
-pub fn input(prompt: &str, default: &str) -> Result<String> {
-    let theme = dialoguer_theme();
-    let input = Input::with_theme(&theme)
-        .with_prompt(prompt)
-        .allow_empty(true);
-    Ok(if default.is_empty() {
-        input
-    } else {
-        input.default(default.to_owned())
-    }
-    .interact_text()?)
-}
+pub static FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // An SSH terminal can disappear while we replace the service. A failed
 // status write must never abort a transaction or interrupt rollback.
 pub fn info(msg: &str) {
+    if FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = writeln!(std::io::stdout(), "{} {msg}", "→".cyan());
 }
 pub fn warn(msg: &str) {
+    if FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = writeln!(std::io::stderr(), "{} {msg}", "!".yellow());
 }
 pub fn success(msg: &str) {
+    if FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = writeln!(std::io::stdout(), "{} {msg}", "✓".green());
 }
 pub fn error(msg: &str) {
+    if FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = writeln!(std::io::stderr(), "{} {}: {msg}", "✗".red(), t!("error"));
 }
 
@@ -152,17 +154,7 @@ pub fn init(args: &[String]) {
     let saved = fs::read_to_string(preference()).ok();
     rust_i18n::set_locale(language(explicit, saved.as_deref(), &locale));
 }
-pub fn switch() -> Result<()> {
-    let lang = if select(
-        &t!("language"),
-        &[&t!("chinese"), &t!("english")],
-        usize::from(&*rust_i18n::locale() == "en"),
-    )? == 0
-    {
-        "zh-CN"
-    } else {
-        "en"
-    };
+pub fn switch(lang: &str) -> Result<()> {
     let path = preference();
     // Help and argument errors are rendered before sudo or UAC.
     let dir = path.parent().unwrap();

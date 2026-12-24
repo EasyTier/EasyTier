@@ -1,15 +1,17 @@
 //! Stage and validate on the destination filesystem, then switch files and service together.
 use crate::{
+    jobs,
     legacy::Legacy,
     network::Network,
     package::Package,
-    platform::{self, CLI, CORE, INSTALLER, IgnoreInterrupts, LOCK, RECORD},
+    platform::{self, CLI, CORE, INSTALLER, IgnoreInterrupts, RECORD},
     service::{self, Service},
     ui,
 };
 use anyhow::{Context, Result, ensure};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -17,7 +19,7 @@ use std::{
     process::Command,
 };
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Record {
     pub dir: PathBuf,
     pub service: Option<String>,
@@ -84,11 +86,30 @@ fn path(net: &Network) -> PathBuf {
     .join(&net.file)
 }
 
+// A move between config directories must never replace a different
+// network. Ask the destination filesystem so case folding and Unicode
+// normalization match the volume that will receive the rename.
+fn check_destinations(dir: &Path, old: &[Network], proposed: &[Network]) -> Result<()> {
+    let baseline = old.iter().map(path).collect::<BTreeSet<_>>();
+    for target in proposed.iter().map(path) {
+        if !baseline.contains(&target) {
+            let destination = dir.join(target);
+            ensure!(
+                !destination.is_symlink() && !destination.try_exists()?,
+                t!("duplicate")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn check(core: &Path, dir: &Path, nets: &[Network]) -> Result<()> {
     let mut files = BTreeSet::new();
     let mut listeners = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for net in nets {
+    jobs::step("job_check");
+    for (index, net) in nets.iter().enumerate() {
+        jobs::checking(&net.file, index as u64, nets.len() as u64);
         ensure!(files.insert(&net.file), t!("duplicate"));
         if net.enabled
             && let Some(id) = net.instance_id()
@@ -118,11 +139,12 @@ pub fn check(core: &Path, dir: &Path, nets: &[Network]) -> Result<()> {
             .output()
             .context(t!("check"))?;
         ensure!(result.status.success(), "{} {}", t!("check"), net.file);
+        jobs::progress(index as u64 + 1, nets.len() as u64, 0);
     }
     Ok(())
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Plan {
     pub nets: Vec<Network>,
     pub server: Option<String>,
@@ -130,6 +152,7 @@ pub struct Plan {
     pub stop: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Installation {
     pub dir: PathBuf,
     pub record: Option<Record>,
@@ -138,7 +161,8 @@ pub struct Installation {
     pub legacy: Option<Legacy>,
     pub old: Plan,
     pub takeover: bool,
-    imported: BTreeMap<PathBuf, String>,
+    pub imported: Option<BTreeMap<PathBuf, String>>,
+    manifest: Manifest,
     pub replace: bool,
 }
 
@@ -166,7 +190,9 @@ impl Installation {
                     }
                 })
         };
+        let manifest = Manifest::capture(dir, record.as_ref(), files_only)?;
         Ok(Self {
+            manifest,
             dir: dir.into(),
             record,
             service: svc,
@@ -178,26 +204,19 @@ impl Installation {
                 ..Default::default()
             },
             takeover: false,
-            imported: BTreeMap::new(),
+            imported: None,
             replace: false,
         })
     }
     pub fn conflict(&self) -> bool {
         let external = self.record.is_none()
-            && ([CORE, CLI, INSTALLER]
-                .iter()
-                .any(|f| self.dir.join(f).exists())
+            && (!self.manifest.files.is_empty()
                 || !self.old.nets.is_empty()
-                || self.legacy.is_some()
-                || fs::read_dir(self.dir.join("config"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|e| e.path().extension().is_some_and(|s| s == "conf")));
+                || self.legacy.is_some());
         external
             || !self.files_only
                 && self.service.registered
-                && (self.record.is_none() || !self.service.belongs(&self.dir))
+                && (self.record.is_none() || !self.service.manages(&self.dir))
     }
     fn import_sources(&self) -> Result<BTreeMap<PathBuf, String>> {
         let mut files = self.service.import_files()?;
@@ -245,22 +264,29 @@ impl Installation {
                     plan.nets.push(Network::legacy(text)?);
                 }
             }
-            self.imported = self.import_sources()?;
-            for (path, text) in &self.imported {
+            let sources = self.import_sources()?;
+            for (path, text) in &sources {
                 ui::info(&format!("{} {}", t!("external"), path.display()));
                 plan.nets.push(Network::legacy(text)?);
             }
+            self.imported = Some(sources);
         }
         Ok(plan)
     }
+    pub fn removals(&self) -> Vec<PathBuf> {
+        self.manifest.files.keys().cloned().collect()
+    }
+
     pub fn verify(&self) -> Result<()> {
         let current = Service::probe(&self.service.name)?;
         let nets = load(&self.dir)?;
         ensure!(
-            current.registered == self.service.registered
-                && current.definition == self.service.definition
-                && current.running == self.service.running
-                && current.auto == self.service.auto
+            current == self.service
+                && read_record(&self.dir)? == self.record
+                && self.manifest
+                    == Manifest::capture(&self.dir, self.record.as_ref(), self.files_only)?
+                && (self.imported.is_none()
+                    || self.imported.as_ref() == Some(&self.import_sources()?))
                 && Legacy::detect(&self.dir)? == self.legacy
                 && nets.len() == self.old.nets.len()
                 && nets
@@ -279,6 +305,14 @@ impl Installation {
             .prefix(".easytier-installer-")
             .tempdir_in(dir)?;
         platform::private(stage.path())?;
+        if package.is_none() {
+            ensure!(
+                [CORE, CLI]
+                    .iter()
+                    .all(|name| platform::trusted(&dir.join(name))),
+                t!("dir_error")
+            );
+        }
         let mut record = self.record.clone().unwrap_or_default();
         let core = if let Some(pkg) = package {
             let (version, sha256, mut files) = pkg.extract(stage.path())?;
@@ -302,13 +336,11 @@ impl Installation {
             if let Some(server) = &plan.server {
                 service::validate_server(server)?;
             }
+            check_destinations(dir, &self.old.nets, &plan.nets)?;
             check(&core, stage.path(), &plan.nets)?;
             record.networks = plan.nets.iter().map(|n| n.file.clone()).collect();
         }
         self.verify()?;
-        if self.takeover && !self.files_only && !self.replace {
-            ensure!(self.imported == self.import_sources()?, t!("changed"));
-        }
         let backup = stage.path().join("previous");
         fs::create_dir(&backup)?;
         platform::private(&backup)?;
@@ -333,6 +365,7 @@ impl Installation {
             for folder in ["config", "config-disabled"] {
                 copy_configs(&dir.join(folder), &saved.join(folder))?;
             }
+            jobs::note("job_backup", &saved);
             ui::info(&format!("{} {}", t!("backup"), saved.display()));
         }
         if self.takeover {
@@ -355,6 +388,7 @@ impl Installation {
         let mut touched = false;
         let mut legacy = false;
         let mut registered = false;
+        jobs::step("job_replace");
         let result = (|| -> Result<()> {
             if !self.files_only
                 && self.takeover
@@ -400,13 +434,16 @@ impl Installation {
                 }
             }
             if register {
+                jobs::step("job_register");
                 registered = true;
                 self.service.install(dir, plan.server.as_deref())?;
             }
             if manage && !plan.stop {
+                jobs::step("job_start");
                 touched = true;
                 self.service.start(dir)?;
             }
+            jobs::step("job_save");
             let staged = stage.path().join(RECORD);
             platform::write(&staged, &toml::to_string(&record)?)?;
             journal.swap(Path::new(RECORD), Some(&staged))?;
@@ -419,16 +456,19 @@ impl Installation {
                         platform::write(&archive.join(name), &net.text)?;
                     }
                 }
+                jobs::note("job_backup", &archive);
                 ui::info(&format!("{} {}", t!("backup"), archive.display()));
             }
             if let Some(relative) = snapshot {
                 let saved = dir.join(relative);
                 fs::rename(&backup, &saved)?;
+                jobs::note("job_backup", &saved);
                 ui::info(&format!("{} {}", t!("backup"), saved.display()));
             }
             Ok(())
         })();
         if let Err(error) = result {
+            jobs::restore();
             let mut ok = true;
             if registered && !(cfg!(windows) && self.service.registered) {
                 if Service::probe(&self.service.name).is_ok_and(|s| s.belongs(dir)) {
@@ -455,6 +495,8 @@ impl Installation {
             if legacy {
                 ok &= self.legacy.as_ref().unwrap().restore(&backup).is_ok();
             }
+            ok &= self.verify().is_ok();
+            jobs::restored(ok, stage.path());
             if ok {
                 ui::warn(&t!("rollback"));
             } else {
@@ -466,6 +508,7 @@ impl Installation {
             }
             return Err(error);
         }
+        jobs::committed();
         if package.is_some() {
             links(dir, true);
         }
@@ -561,6 +604,7 @@ fn links(dir: &Path, create: bool) {
                     .and_then(|()| std::os::unix::fs::symlink(&target, &link))
                     .is_err()
                 {
+                    jobs::note("job_preserve", &link);
                     ui::warn(&format!("{} {}", t!("preserve"), link.display()));
                 }
             } else if !create && ours {
@@ -592,38 +636,23 @@ fn collect_configs(dir: &Path, folder: &Path, configs: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
-pub fn home_backup() -> Result<PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .context(t!("dir_error"))?;
-    let path = PathBuf::from(home).join(format!("easytier-config-backup-{}", stamp()));
-    fs::create_dir(&path)?;
-    platform::private(&path)?;
-    Ok(path)
+// Freeze the complete set of managed paths before review. In particular,
+// inactive .conf files and backup contents are not part of Plan::nets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Manifest {
+    files: BTreeMap<PathBuf, [u8; 32]>,
+    configs: Vec<PathBuf>,
+    empty_folders: Vec<PathBuf>,
 }
 
-impl Installation {
-    pub fn uninstall(&self, purge: bool) -> Result<()> {
-        self.verify()?;
-        let _guard = IgnoreInterrupts::new();
-        let dir = &self.dir;
-        let service = !self.files_only && self.service.registered;
-        let stage = tempfile::Builder::new()
-            .prefix(".easytier-installer-")
-            .tempdir_in(dir)?;
-        platform::private(stage.path())?;
-        let mut journal = Journal {
-            dir,
-            backup: stage.path(),
-            entries: vec![],
-        };
-        let mut files = self
-            .record
-            .as_ref()
+impl Manifest {
+    fn capture(dir: &Path, record: Option<&Record>, files_only: bool) -> Result<Self> {
+        let files = record
             .map(|r| r.files.clone())
-            .unwrap_or_else(|| vec![CORE.into(), CLI.into()]);
+            .unwrap_or_else(|| vec![CORE.into(), CLI.into(), INSTALLER.into()]);
         let mut configs = vec![];
         let mut empty_folders = vec![];
-        if purge && let Some(record) = &self.record {
+        if let Some(record) = record {
             for relative in &record.backups {
                 let Some(name) = relative.to_str() else {
                     continue;
@@ -665,17 +694,77 @@ impl Installation {
                 empty_folders.push(relative.clone());
             }
         }
-        if !self.files_only {
+        if !files_only {
             for folder in ["config", "config-disabled"] {
                 collect_configs(dir, Path::new(folder), &mut configs)?;
             }
-            if !purge {
-                let saved = home_backup()?;
-                for folder in ["config", "config-disabled"] {
-                    copy_configs(&dir.join(folder), &saved.join(folder))?;
-                }
-                ui::info(&format!("{} {}", t!("backup"), saved.display()));
+        }
+        configs.sort();
+        let mut hashes = BTreeMap::new();
+        for path in configs
+            .iter()
+            .cloned()
+            .chain(files.iter().map(PathBuf::from))
+            .chain([PathBuf::from(RECORD)])
+        {
+            let target = dir.join(&path);
+            ensure!(!target.is_symlink(), t!("dir_error"));
+            if target.try_exists()? {
+                ensure!(target.is_file(), t!("dir_error"));
+                let mut digest = Sha256::new();
+                std::io::copy(&mut fs::File::open(target)?, &mut digest)?;
+                hashes.insert(path, digest.finalize().into());
             }
+        }
+        Ok(Self {
+            files: hashes,
+            configs,
+            empty_folders,
+        })
+    }
+}
+
+pub fn home_backup() -> Result<PathBuf> {
+    let path = jobs::home()
+        .context(t!("dir_error"))?
+        .join(format!("easytier-config-backup-{}", stamp()));
+    fs::create_dir(&path)?;
+    platform::private(&path)?;
+    Ok(path)
+}
+
+impl Installation {
+    pub fn uninstall(&self, purge: bool) -> Result<()> {
+        self.verify()?;
+        let _guard = IgnoreInterrupts::new();
+        let dir = &self.dir;
+        let service = !self.files_only && self.service.registered;
+        let stage = tempfile::Builder::new()
+            .prefix(".easytier-installer-")
+            .tempdir_in(dir)?;
+        platform::private(stage.path())?;
+        let mut journal = Journal {
+            dir,
+            backup: stage.path(),
+            entries: vec![],
+        };
+        let mut files = self
+            .record
+            .as_ref()
+            .map(|r| r.files.clone())
+            .unwrap_or_else(|| vec![CORE.into(), CLI.into(), INSTALLER.into()]);
+        let configs = self
+            .manifest
+            .configs
+            .iter()
+            .filter(|p| purge || p.starts_with("config") || p.starts_with("config-disabled"));
+        if !self.files_only && !purge {
+            let saved = home_backup()?;
+            for folder in ["config", "config-disabled"] {
+                copy_configs(&dir.join(folder), &saved.join(folder))?;
+            }
+            jobs::note("job_backup", &saved);
+            ui::info(&format!("{} {}", t!("backup"), saved.display()));
         }
         if service {
             ensure!(
@@ -686,6 +775,8 @@ impl Installation {
             );
             self.service.snapshot(stage.path())?;
         }
+        self.verify()?;
+        jobs::step("job_uninstall");
         let result = (|| -> Result<()> {
             if service {
                 self.service.stop(dir)?;
@@ -696,7 +787,7 @@ impl Installation {
             {
                 old.suspend(stage.path())?;
             }
-            for p in &configs {
+            for p in configs {
                 journal.swap(p, None)?;
             }
             files.push(RECORD.into());
@@ -712,6 +803,7 @@ impl Installation {
             Ok(())
         })();
         if let Err(e) = result {
+            jobs::restore();
             let mut ok = journal.undo();
             if service {
                 match Service::probe(&self.service.name) {
@@ -729,6 +821,8 @@ impl Installation {
             {
                 ok &= old.restore(stage.path()).is_ok();
             }
+            ok &= self.verify().is_ok();
+            jobs::restored(ok, stage.path());
             if !ok {
                 ui::warn(&format!(
                     "{} {}",
@@ -738,6 +832,7 @@ impl Installation {
             }
             return Err(e);
         }
+        jobs::committed();
         #[cfg(windows)]
         if service {
             service::clear_work_dir(&self.service.name, dir)?;
@@ -750,10 +845,12 @@ impl Installation {
             }
         }
         stage.close()?;
-        for folder in empty_folders {
-            let _ = fs::remove_dir(dir.join(folder));
+        if purge {
+            for folder in &self.manifest.empty_folders {
+                let _ = fs::remove_dir(dir.join(folder));
+            }
+            let _ = fs::remove_dir(dir.join("backup"));
         }
-        let _ = fs::remove_dir(dir.join("backup"));
         if !self.files_only {
             for folder in ["config", "config-disabled"] {
                 let _ = fs::remove_dir(dir.join(folder));
@@ -761,7 +858,8 @@ impl Installation {
         }
         for item in fs::read_dir(dir)? {
             let item = item?;
-            if item.file_name() != LOCK && !parked.contains(&item.path()) {
+            if !parked.contains(&item.path()) {
+                jobs::note("job_preserve", &item.path());
                 ui::warn(&format!("{} {}", t!("preserve"), item.path().display()));
             }
         }
@@ -772,6 +870,63 @@ impl Installation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabling_a_network_never_replaces_an_occupied_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        fs::create_dir(dir.join("config"))?;
+        let mut moved = Network::parse(
+            "HOME.toml".into(),
+            false,
+            include_str!("default.toml").into(),
+        )?;
+        let old = [moved.clone()];
+        moved.enabled = true;
+        let plan = [moved];
+        check_destinations(dir, &old, &plan)?;
+        let target = dir.join("config/HOME.toml");
+        fs::write(dir.join("config/home.toml"), "keep")?;
+        if !target.exists() {
+            // Case-sensitive filesystem.
+            fs::write(&target, "keep")?;
+        }
+        assert!(check_destinations(dir, &old, &plan).is_err());
+        assert_eq!(fs::read_to_string(target)?, "keep");
+        check_destinations(dir, &plan, &plan)?;
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_manifest_includes_inactive_configs_backups_and_exact_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let record = Record {
+            backups: vec!["backup/config-removed-42".into()],
+            ..Default::default()
+        };
+        fs::create_dir(dir.join("config")).unwrap();
+        fs::create_dir_all(dir.join(&record.backups[0])).unwrap();
+        fs::write(dir.join(RECORD), "# original").unwrap();
+        let capture = || Manifest::capture(dir, Some(&record), false).unwrap();
+        let original = capture();
+        fs::write(dir.join("config/notes.txt"), "unrelated").unwrap();
+        assert!(original == capture());
+        fs::write(dir.join(RECORD), "# changed").unwrap();
+        assert!(original != capture());
+
+        for name in [
+            "config/inactive.conf",
+            "backup/config-removed-42/extra.toml",
+        ] {
+            let before = capture();
+            fs::write(dir.join(name), "dhcp = true").unwrap();
+            let added = capture();
+            assert!(before != added);
+            fs::write(dir.join(name), "dhcp = false").unwrap();
+            assert!(added != capture());
+        }
+    }
 
     #[test]
     fn rollback_restores_replaced_and_removed_files() {
