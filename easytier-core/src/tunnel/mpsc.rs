@@ -162,11 +162,18 @@ impl MpscTunnelSender {
         })
     }
 
-    pub(crate) fn should_yield_after_send(&self) -> bool {
-        // Start the handoff while half the base allowance remains. A
-        // producer doing additional asynchronous route lookups can exhaust
-        // its cooperative budget before it reaches the full allowance.
+    pub(crate) fn should_yield_after_send(&self, relayed: bool) -> bool {
         let queued = self.sender.max_capacity() - self.sender.capacity();
+
+        // Windows TCP bursts can fill a small receive window in fewer than
+        // 16 packets. Start relay writes while the producer is still
+        // running, without splitting direct traffic into smaller batches.
+        if cfg!(windows) && relayed && queued == 4 {
+            return true;
+        }
+
+        // A producer doing additional asynchronous route lookups can exhaust
+        // its cooperative budget before it reaches the full allowance.
         queued == ORDINARY_QUEUE_CAPACITY / 2 || queued == ORDINARY_QUEUE_CAPACITY
     }
 }
