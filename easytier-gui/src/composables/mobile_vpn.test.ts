@@ -778,6 +778,181 @@ describe('mobile VPN reconciliation', () => {
     expect(mocks.stopVpn).not.toHaveBeenCalled()
     expect(mocks.startVpn).not.toHaveBeenCalled()
   })
+
+  it('allows IPv6 bypass for mesh-only configs', async () => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: true,
+    }))
+  })
+
+  it.each([
+    {
+      name: 'manual 0.0.0.0/0 route',
+      setup: () => {
+        mocks.configs.get('A')!.enable_manual_routes = true
+        mocks.configs.get('A')!.routes = ['0.0.0.0/0']
+      },
+    },
+    {
+      name: 'peer-advertised 0.0.0.0/0 route',
+      setup: () => {
+        const info = mocks.networkInfo.get('A') as { routes: unknown[] }
+        info.routes = [{ proxy_cidrs: ['0.0.0.0/0'] }]
+      },
+    },
+  ])('disables IPv6 bypass when active TUN claims $name', async ({ setup }) => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    setup()
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      routes: ['0.0.0.0/0', '10.0.0.0/24'],
+      allowIpv6: false,
+    }))
+  })
+
+  it('disables IPv6 bypass when disable_ipv6 is enabled on an active member', async () => {
+    setConfig('A')
+    mocks.configs.get('A')!.disable_ipv6 = true
+    setReady('A', '10.0.0.1')
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: false,
+    }))
+  })
+
+  it('ignores disable_ipv6 from a rejected member while honoring active members', async () => {
+    setConfig('A')
+    setReady('A', '10.126.126.1')
+    const vpn = await loadVpnModule()
+    await vpn.onNetworkInstanceChange('A')
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({ allowIpv6: true }))
+
+    mocks.startVpn.mockClear()
+    mocks.stopVpn.mockClear()
+    setConfig('B')
+    mocks.configs.get('B')!.disable_ipv6 = true
+    setReady('B', '10.126.126.2')
+    mocks.getMobileTunConfig.mockResolvedValueOnce({
+      ...makeMobileTunConfig(['A']),
+      rejected: [{ instance_id: 'B', error: 'overlapping subnet' }],
+    })
+    await vpn.onNetworkInstanceUpdate('B')
+
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.startVpn).not.toHaveBeenCalled()
+
+    setReady('B', '10.127.0.1')
+    await vpn.onNetworkInstanceUpdate('B')
+
+    expect(mocks.stopVpn).toHaveBeenCalledOnce()
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.126.126.1/24', '10.127.0.1/24'],
+      allowIpv6: false,
+    }))
+  })
+
+  it('restarts the VPN when allowIpv6 changes from disable_ipv6 or 0.0.0.0/0 updates', async () => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    const vpn = await loadVpnModule()
+
+    await vpn.onNetworkInstanceChange('A')
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({ allowIpv6: true }))
+
+    mocks.configs.get('A')!.disable_ipv6 = true
+    await vpn.onNetworkInstanceUpdate('A')
+    expect(mocks.stopVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: false,
+    }))
+
+    mocks.configs.get('A')!.disable_ipv6 = false
+    await vpn.onNetworkInstanceUpdate('A')
+    expect(mocks.stopVpn).toHaveBeenCalledTimes(2)
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: true,
+    }))
+
+    mocks.configs.get('A')!.enable_manual_routes = true
+    mocks.configs.get('A')!.routes = ['0.0.0.0/0']
+    await vpn.onNetworkInstanceUpdate('A')
+    expect(mocks.stopVpn).toHaveBeenCalledTimes(3)
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      routes: ['0.0.0.0/0', '10.0.0.0/24'],
+      allowIpv6: false,
+    }))
+
+    mocks.configs.get('A')!.routes = []
+    await vpn.onNetworkInstanceUpdate('A')
+    expect(mocks.stopVpn).toHaveBeenCalledTimes(4)
+    expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      routes: ['10.0.0.0/24'],
+      allowIpv6: true,
+    }))
+  })
+
+  it('restarts the VPN when native status reports a stale allowIpv6 value', async () => {
+    setConfig('A')
+    setReady('A', '10.0.0.1')
+    const vpn = await loadVpnModule()
+    await vpn.onNetworkInstanceChange('A')
+    mocks.startVpn.mockClear()
+    mocks.stopVpn.mockClear()
+
+    mocks.getVpnStatus.mockResolvedValueOnce({
+      running: true,
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: false,
+    })
+    await vpn.syncMobileVpnService()
+
+    expect(mocks.stopVpn).toHaveBeenCalledOnce()
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: true,
+    }))
+
+    mocks.startVpn.mockClear()
+    mocks.stopVpn.mockClear()
+    mocks.configs.get('A')!.disable_ipv6 = true
+    mocks.getVpnStatus.mockResolvedValueOnce({
+      running: true,
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: true,
+    })
+    await vpn.syncMobileVpnService()
+
+    expect(mocks.stopVpn).toHaveBeenCalledOnce()
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      ipv4Addrs: ['10.0.0.1/24'],
+      routes: ['10.0.0.0/24'],
+      allowIpv6: false,
+    }))
+  })
 })
 
 describe('mobile VPN tile action delivery', () => {

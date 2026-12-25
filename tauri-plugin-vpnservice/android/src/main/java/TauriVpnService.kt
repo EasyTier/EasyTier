@@ -24,6 +24,7 @@ class TauriVpnService : VpnService() {
         @JvmField var ipv4Addrs: Array<String> = emptyArray()
         @JvmField var routes: Array<String> = emptyArray()
         @JvmField var dns: String? = null
+        @JvmField var allowIpv6: Boolean = true
 
         const val IPV4_ADDR = "IPV4_ADDR"
         const val IPV4_ADDRS = "IPV4_ADDRS"
@@ -31,6 +32,7 @@ class TauriVpnService : VpnService() {
         const val DNS = "DNS"
         const val DISALLOWED_APPLICATIONS = "DISALLOWED_APPLICATIONS"
         const val MTU = "MTU"
+        const val ALLOW_IPV6 = "ALLOW_IPV6"
 
         private const val NOTIFICATION_CHANNEL_ID = "easytier_vpn_channel"
         private const val NOTIFICATION_ID = 1356
@@ -52,6 +54,7 @@ class TauriVpnService : VpnService() {
         ipv4Addr = ipv4Addrs.firstOrNull()
         routes = args?.getStringArray(ROUTES) ?: emptyArray()
         dns = args?.getString(DNS)
+        allowIpv6 = args?.getBoolean(ALLOW_IPV6, true) ?: true
 
         vpnInterface = createVpnInterface(args)
         println("vpn created ${vpnInterface.fd}")
@@ -103,6 +106,7 @@ class TauriVpnService : VpnService() {
         ipv4Addrs = emptyArray()
         routes = emptyArray()
         dns = null
+        allowIpv6 = true
     }
 
     private fun startVpnForegroundService() {
@@ -193,17 +197,20 @@ class TauriVpnService : VpnService() {
         var dns: String? = args?.getString(DNS)
         var routes = args?.getStringArray(ROUTES) ?: emptyArray()
         var disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
+        val allowIpv6 = args?.getBoolean(ALLOW_IPV6, true) ?: true
 
         println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dns:" +
-            "$dns, routes: ${java.util.Arrays.toString(routes)}," +
-            "disallowedApplications:  ${java.util.Arrays.toString(disallowedApplications)}")
+            "$dns, routes: ${java.util.Arrays.toString(routes)}, allowIpv6: $allowIpv6, " +
+            "disallowedApplications: ${java.util.Arrays.toString(disallowedApplications)}")
 
         for (ipv4Addr in ipv4Addrs) {
             val ipParts = ipv4Addr.split("/")
             if (ipParts.size != 2) throw IllegalArgumentException("Invalid IP addr string")
             builder.addAddress(ipParts[0], ipParts[1].toInt())
         }
-        builder.allowFamily(AF_INET6)
+        if (allowIpv6) {
+            builder.allowFamily(AF_INET6)
+        }
 
         builder.setMtu(mtu)
         dns?.let { builder.addDnsServer(it) }

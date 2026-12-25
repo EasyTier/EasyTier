@@ -27,6 +27,7 @@ pub struct StartVpnRequest {
     pub dns: Option<String>,
     pub disallowed_applications: Option<Vec<String>>,
     pub mtu: Option<u32>,
+    pub allow_ipv6: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -43,6 +44,7 @@ pub struct VpnStatus {
     pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
     pub dns: Option<String>,
+    pub allow_ipv6: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
