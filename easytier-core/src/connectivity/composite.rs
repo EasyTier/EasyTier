@@ -20,7 +20,8 @@ use crate::{
     socket::{
         SocketContext,
         tcp::{
-            TcpConnectOptions, TcpListenOptions, VirtualTcpListenerFactory, VirtualTcpSocketFactory,
+            TcpConnectOptions, TcpListenOptions, TcpSocketPurpose, VirtualTcpListenerFactory,
+            VirtualTcpSocketFactory,
         },
         udp::{PreferredIpv6Source, UdpBindOptions, VirtualUdpSocketFactory},
     },
@@ -200,6 +201,10 @@ where
     E: Send + Sync + 'static,
 {
     type Socket = S::Socket;
+
+    fn supports_tcp_purpose(&self, purpose: TcpSocketPurpose) -> bool {
+        self.sockets.supports_tcp_purpose(purpose)
+    }
 
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.sockets.connect_tcp(options).await

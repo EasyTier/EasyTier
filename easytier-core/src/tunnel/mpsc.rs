@@ -27,6 +27,19 @@ use crate::{
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 
+/// Packets a producer may queue on a Windows relay path before it yields once
+/// to the connection writer. This caps the first relay batch and is not a
+/// general optimum. Direct traffic never uses it and keeps its larger batches.
+///
+/// A 16 KiB receive window holds about 13 full segments, so a single TCP flow
+/// can stall on its window before the ordinary handoff at 16 packets.
+///
+/// TODO: Tokio 1.52.2 stopped other workers from stealing a task in the LIFO
+/// slot, so a writer woken by a busy producer waits until that producer pauses.
+/// Check whether this handoff is still needed once stealing is back, see
+/// https://github.com/tokio-rs/tokio/pull/8120.
+const WINDOWS_RELAY_YIELD_PACKETS: usize = 4;
+
 #[cfg(feature = "test-utils")]
 thread_local! {
     static QUEUE_CLOCK: std::cell::Cell<fn() -> Instant> = const { std::cell::Cell::new(Instant::now) };
@@ -162,11 +175,15 @@ impl MpscTunnelSender {
         })
     }
 
-    pub(crate) fn should_yield_after_send(&self) -> bool {
-        // Start the handoff while half the base allowance remains. A
-        // producer doing additional asynchronous route lookups can exhaust
-        // its cooperative budget before it reaches the full allowance.
+    pub(crate) fn should_yield_after_send(&self, relayed: bool) -> bool {
         let queued = self.sender.max_capacity() - self.sender.capacity();
+
+        if cfg!(windows) && relayed && queued == WINDOWS_RELAY_YIELD_PACKETS {
+            return true;
+        }
+
+        // A producer doing additional asynchronous route lookups can exhaust
+        // its cooperative budget before it reaches the full allowance.
         queued == ORDINARY_QUEUE_CAPACITY / 2 || queued == ORDINARY_QUEUE_CAPACITY
     }
 }

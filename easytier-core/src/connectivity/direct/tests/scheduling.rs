@@ -81,6 +81,10 @@ impl DialHost {
 impl VirtualTcpSocketFactory for DialHost {
     type Socket = TestTcpSocket;
 
+    fn supports_tcp_purpose(&self, purpose: TcpSocketPurpose) -> bool {
+        purpose != TcpSocketPurpose::FakeTcp
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.dial(options.remote_addr).await?;
         Ok(TestTcpSocket(tokio::io::duplex(1024).0))
@@ -278,6 +282,22 @@ fn start(
 async fn stop(data: &DirectConnectorData<DialHost>, protocol: &PeerProtocol) {
     data.peer_manager.clear_resources().await;
     protocol.remote.clear_resources().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn listeners_the_host_cannot_dial_are_skipped() {
+    let (data, protocol, attempts) = connector(DialResult::Success, DialResult::Success);
+    let ip_list = GetIpListResponse {
+        listeners: vec![Url::parse("faketcp://0.0.0.0:11013").unwrap().into()],
+        ..ip_list()
+    };
+
+    data.try_direct_connect_with_ip_list(protocol.remote.my_peer_id(), ip_list)
+        .await
+        .unwrap_err();
+
+    assert!(attempts.is_empty());
+    stop(&data, &protocol).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,31 +1,6 @@
 use cfg_aliases::cfg_aliases;
 use std::env;
 
-#[cfg(target_os = "windows")]
-struct WindowsBuild {}
-
-#[cfg(target_os = "windows")]
-impl WindowsBuild {
-    pub fn check_for_win() {
-        // add third_party dir to link search path
-        let target = std::env::var("TARGET").unwrap_or_default();
-        let variant = if target.contains("x86_64") {
-            "x86_64"
-        } else if target.contains("i686") {
-            "i686"
-        } else if target.contains("aarch64") {
-            "arm64"
-        } else {
-            return;
-        };
-
-        let mut path = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        path.push("third_party");
-        path.push(variant);
-        println!("cargo:rustc-link-search=native={}", path.to_str().unwrap());
-    }
-}
-
 fn workdir() -> Option<String> {
     if let Ok(cargo_manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         return Some(cargo_manifest_dir);
@@ -120,9 +95,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if target_os == "windows" && (target_arch == "x86" || target_arch == "x86_64") {
         thunk::thunk();
     }
-
-    #[cfg(target_os = "windows")]
-    WindowsBuild::check_for_win();
 
     check_locale();
     set_git_commit_date();
