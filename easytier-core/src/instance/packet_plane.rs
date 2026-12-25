@@ -27,6 +27,8 @@ pub struct CorePacketPlane {
     peer_manager: Arc<PeerManagerCore>,
     runtime_config: CoreRuntimeConfigStore,
     proxy_cidr_monitor_available: bool,
+    #[cfg(all(feature = "proxy-packet", feature = "vpn-portal"))]
+    vpn_portal: Option<Arc<crate::gateway::vpn_portal::PortalModule>>,
 }
 
 impl CorePacketPlane {
@@ -34,11 +36,16 @@ impl CorePacketPlane {
         peer_manager: Arc<PeerManagerCore>,
         runtime_config: CoreRuntimeConfigStore,
         proxy_cidr_monitor_available: bool,
+        #[cfg(all(feature = "proxy-packet", feature = "vpn-portal"))] vpn_portal: Option<
+            Arc<crate::gateway::vpn_portal::PortalModule>,
+        >,
     ) -> Self {
         Self {
             peer_manager,
             runtime_config,
             proxy_cidr_monitor_available,
+            #[cfg(all(feature = "proxy-packet", feature = "vpn-portal"))]
+            vpn_portal,
         }
     }
 
@@ -112,6 +119,10 @@ impl CorePacketPlane {
         fake_ip: std::net::Ipv4Addr,
         resolver: Arc<dyn MagicDnsQueryResolver>,
     ) -> MagicDnsResolverRegistration {
+        #[cfg(feature = "vpn-portal")]
+        if let Some(vpn_portal) = &self.vpn_portal {
+            vpn_portal.set_magic_dns_resolver_weak(fake_ip, Arc::downgrade(&resolver));
+        }
         let state = MagicDnsResolverState::new(
             self.peer_manager.local_packet_sender(),
             self.peer_manager.my_peer_id(),

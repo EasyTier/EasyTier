@@ -393,13 +393,44 @@ impl std::fmt::Debug for VpnPortalConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct VpnPortalClientConfig {
     pub name: String,
     pub virtual_ip: cidr::Ipv4Inet,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Optional client-owned base64 X25519 WireGuard public key (BYOK).
+    /// When set, the server never derives or knows the client's private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Optional base64 32-byte WireGuard preshared key for post-quantum HNDL protection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    /// When true, adds `0.0.0.0/0` to the rendered client `AllowedIPs`.
+    #[serde(default)]
+    pub full_tunnel: bool,
+    /// Optional WireGuard interface MTU (defaults to 1320 when rendered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+}
+
+impl std::fmt::Debug for VpnPortalClientConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VpnPortalClientConfig")
+            .field("name", &self.name)
+            .field("virtual_ip", &self.virtual_ip)
+            .field("groups", &self.groups)
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("full_tunnel", &self.full_tunnel)
+            .field("mtu", &self.mtu)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {

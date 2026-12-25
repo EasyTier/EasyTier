@@ -74,7 +74,20 @@ where
         }
         let host = host
             .ok_or_else(|| anyhow::anyhow!("DHCP is enabled but no host adapter was provided"))?;
-        let route_source: Arc<dyn DhcpRouteSource> = self.peer_manager.clone();
+        let route_source: Arc<dyn DhcpRouteSource> = {
+            let base: Arc<dyn DhcpRouteSource> = self.peer_manager.clone();
+            #[cfg(feature = "vpn-portal")]
+            {
+                Arc::new(crate::gateway::dhcp::ReservedDhcpRouteSource::new(
+                    base,
+                    self.vpn_portal.clone(),
+                ))
+            }
+            #[cfg(not(feature = "vpn-portal"))]
+            {
+                base
+            }
+        };
         self.dhcp
             .start(route_source, self.runtime_config.clone(), host)
             .await;

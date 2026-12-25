@@ -432,6 +432,10 @@ impl NetworkConfigExt for NetworkConfig {
                                 )
                             })?,
                             groups: client.groups.clone(),
+                            public_key: None,
+                            preshared_key: None,
+                            full_tunnel: false,
+                            mtu: None,
                         })
                     })
                     .collect::<Result<Vec<_>, anyhow::Error>>()?,

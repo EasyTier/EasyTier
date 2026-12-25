@@ -2132,6 +2132,10 @@ pub async fn wireguard_vpn_portal(#[values(true, false)] test_v6: bool) {
                         name: "test-client".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
+                        public_key: None,
+                        preshared_key: None,
+                        full_tunnel: false,
+                        mtu: None,
                     }],
                 });
             }
@@ -2249,11 +2253,19 @@ pub async fn wireguard_vpn_portal_multi_client() {
                             name: "client-a".to_owned(),
                             virtual_ip: "10.144.144.4/24".parse().unwrap(),
                             groups: Vec::new(),
+                            public_key: None,
+                            preshared_key: None,
+                            full_tunnel: false,
+                            mtu: None,
                         },
                         VpnPortalClientConfig {
                             name: "client-b".to_owned(),
                             virtual_ip: "10.144.144.5/24".parse().unwrap(),
                             groups: Vec::new(),
+                            public_key: None,
+                            preshared_key: None,
+                            full_tunnel: false,
+                            mtu: None,
                         },
                     ],
                 });
@@ -2393,6 +2405,10 @@ pub async fn wireguard_vpn_portal_client_roaming() {
                         name: "roaming-client".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
+                        public_key: None,
+                        preshared_key: None,
+                        full_tunnel: false,
+                        mtu: None,
                     }],
                 });
             }
@@ -2546,6 +2562,10 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
                         name: "client-a".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
+                        public_key: None,
+                        preshared_key: None,
+                        full_tunnel: false,
+                        mtu: None,
                     }],
                 });
             }

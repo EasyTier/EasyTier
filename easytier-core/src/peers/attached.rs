@@ -11,6 +11,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use parking_lot::Mutex as StdMutex;
+use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -158,6 +159,31 @@ fn build_attached_services(
     services
 }
 
+/// Derives a deterministic, non-zero [`PeerId`] from an attached peer's
+/// `identity_private_key` so identity remains stable across reconnects.
+pub fn derive_stable_peer_id(identity_private_key: &[u8; 32]) -> PeerId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"et-attached-peer-id-v1");
+    hasher.update(identity_private_key);
+    let digest = hasher.finalize();
+    let candidate = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    if candidate == 0 { 1 } else { candidate }
+}
+
+/// Derives a deterministic 16-byte instance UUID from an attached peer's
+/// `identity_private_key`.
+pub fn derive_stable_instance_id(identity_private_key: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"et-attached-instance-id-v1");
+    hasher.update(identity_private_key);
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
 /// One complete EasyTier peer connected to another manager in process.
 ///
 /// The runtime owns the attached manager's lifecycle. Callers exchange only
@@ -165,6 +191,8 @@ fn build_attached_services(
 pub struct AttachedPeerRuntime {
     network_peer_manager: Arc<PeerManagerCore>,
     peer_manager: Arc<PeerManagerCore>,
+    #[cfg(test)]
+    stable_peer_id: PeerId,
     packet_receiver: Mutex<HostPacketReceiver>,
     cleanup_resources: StdMutex<Option<AttachedCleanupResources>>,
     cleanup_done: CancellationToken,
@@ -183,6 +211,8 @@ impl AttachedPeerRuntime {
     ) -> anyhow::Result<Arc<Self>> {
         let runtime_handle = Handle::current();
         let network = network_runtime_config.snapshot();
+        #[cfg(test)]
+        let stable_peer_id = derive_stable_peer_id(&config.identity_private_key);
         let (peer_snapshot, credential_public_key) = build_peer_snapshot(&network, &config)?;
         let credential_registration = match credential_public_key {
             Some(public_key) => Some(AttachedCredentialRegistration::register(
@@ -266,6 +296,8 @@ impl AttachedPeerRuntime {
         Ok(Arc::new(Self {
             network_peer_manager,
             peer_manager,
+            #[cfg(test)]
+            stable_peer_id,
             packet_receiver: Mutex::new(packet_receiver),
             cleanup_resources: StdMutex::new(Some(AttachedCleanupResources {
                 connections,
@@ -281,6 +313,18 @@ impl AttachedPeerRuntime {
 
     pub fn peer_id(&self) -> PeerId {
         self.peer_manager.my_peer_id()
+    }
+
+    /// Deterministic peer ID derived from `identity_private_key`.
+    #[cfg(test)]
+    pub fn stable_peer_id(&self) -> PeerId {
+        self.stable_peer_id
+    }
+
+    /// Deterministic instance UUID derived from `identity_private_key`.
+    #[cfg(test)]
+    pub fn instance_id(&self) -> uuid::Uuid {
+        self.peer_manager.instance_id()
     }
     #[cfg(test)]
     fn credential_id(&self) -> Option<uuid::Uuid> {
@@ -402,8 +446,9 @@ fn build_peer_snapshot(
     }
 
     let mut snapshot = network.peer.as_ref().clone();
-    snapshot.runtime.core.node.peer_id = None;
-    snapshot.runtime.core.node.instance_id = None;
+    snapshot.runtime.core.node.peer_id = Some(derive_stable_peer_id(&config.identity_private_key));
+    snapshot.runtime.core.node.instance_id =
+        Some(derive_stable_instance_id(&config.identity_private_key));
     snapshot.runtime.core.node.hostname = Some(config.name.clone());
     snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
         address: IpAddr::V4(address),
@@ -1428,5 +1473,55 @@ mod tests {
         pause.resume.notify_one();
         pause.finished.notified().await;
         network_peer_manager.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn attached_peer_identity_is_deterministic_across_reconnects() {
+        let (network, store) = peer_manager();
+        network.run().await.unwrap();
+        let identity_key = [77u8; 32];
+        let other_key = [88u8; 32];
+
+        let first = AttachedPeerRuntime::connect(
+            network.clone(),
+            store.clone(),
+            AttachedPeerConfig {
+                name: "wg-alice".to_owned(),
+                virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 20)),
+                groups: vec!["ops".to_owned()],
+                identity_private_key: identity_key,
+            },
+        )
+        .await
+        .unwrap();
+        let first_stable_id = first.stable_peer_id();
+        let first_instance_id = first.instance_id();
+        first.close().await;
+
+        let second = AttachedPeerRuntime::connect(
+            network.clone(),
+            store.clone(),
+            AttachedPeerConfig {
+                name: "wg-alice".to_owned(),
+                virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 20)),
+                groups: vec!["ops".to_owned()],
+                identity_private_key: identity_key,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.stable_peer_id(), first_stable_id);
+        assert_eq!(second.instance_id(), first_instance_id);
+        second.close().await;
+
+        assert_ne!(
+            derive_stable_peer_id(&identity_key),
+            derive_stable_peer_id(&other_key)
+        );
+        assert_ne!(
+            derive_stable_instance_id(&identity_key),
+            derive_stable_instance_id(&other_key)
+        );
+        network.clear_resources().await;
     }
 }
