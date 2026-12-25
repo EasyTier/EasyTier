@@ -21,7 +21,7 @@ use windows::{
         Foundation::{HMODULE, NO_ERROR, WIN32_ERROR},
         NetworkManagement::{
             IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid},
-            Ndis::NET_LUID_LH,
+            Ndis::{NET_LUID_LH, OID_GEN_MAXIMUM_TOTAL_SIZE},
         },
         System::{
             LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW},
@@ -78,6 +78,15 @@ struct RawNetType {
     link_speed: u64,
 }
 
+/// PACKET_OID_DATA for a ULONG, including Packet.dll's legacy buffer padding.
+#[repr(C)]
+struct RawOidU32 {
+    oid: u32,
+    length: u32,
+    value: u32,
+    padding: [u8; 3],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BpfInstruction {
@@ -121,6 +130,7 @@ packet_library! {
     open_adapter: c"PacketOpenAdapter" => fn(*const c_char) -> RawAdapter;
     close_adapter: c"PacketCloseAdapter" => fn(RawAdapter);
     get_net_type: c"PacketGetNetType" => fn(RawAdapter, *mut RawNetType) -> u8;
+    request: c"PacketRequest" => fn(RawAdapter, u8, *mut RawOidU32) -> u8;
     set_hw_filter: c"PacketSetHwFilter" => fn(RawAdapter, u32) -> u8;
     set_bpf: c"PacketSetBpf" => fn(RawAdapter, *const BpfProgram) -> u8;
     set_buff: c"PacketSetBuff" => fn(RawAdapter, c_int) -> u8;
@@ -360,6 +370,21 @@ impl Adapter {
         Ok(&buf[..packet.bytes_received as usize])
     }
 
+    fn max_frame_size(&self) -> Option<usize> {
+        let mut data = RawOidU32 {
+            oid: OID_GEN_MAXIMUM_TOTAL_SIZE,
+            length: size_of::<u32>() as u32,
+            value: 0,
+            padding: [0; 3],
+        };
+        let ok = unsafe { (self.library.request)(self.raw, 0, &mut data) };
+        // Ignore implausible limits outside the range of Ethernet frames
+        // (without FCS) carrying an IP packet with a 16-bit length.
+        let limits = 60..=ETHERNET_HEADER_LEN + u16::MAX as u32;
+        (ok != 0 && data.length == size_of::<u32>() as u32 && limits.contains(&data.value))
+            .then_some(data.value as usize)
+    }
+
     /// Sends the records appended by [`push_send_record`].
     fn write(&self, records: &[u8]) -> io::Result<()> {
         let sent = unsafe {
@@ -423,19 +448,30 @@ fn read_segments(adapter: Adapter, segments: mpsc::Sender<Vec<u8>>) {
     }
 }
 
-fn write_segments(adapter: Adapter, segments: flume::Receiver<Bytes>) {
+fn write_segments(
+    segments: flume::Receiver<Bytes>,
+    max_frame_size: Option<usize>,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) {
     let mut records = Vec::with_capacity(2 * SEND_BATCH_SIZE);
 
     while let Ok(segment) = segments.recv() {
         records.clear();
-        push_send_record(&mut records, &segment);
-        while records.len() < SEND_BATCH_SIZE
-            && let Ok(segment) = segments.try_recv()
-        {
+        // Npcap stops at the first oversized frame. Without a known limit,
+        // submit one frame per write so a failure cannot discard the rest.
+        for segment in std::iter::once(segment).chain(segments.try_iter()) {
+            if max_frame_size.is_some_and(|limit| segment.len() > limit) {
+                continue;
+            }
             push_send_record(&mut records, &segment);
+            if max_frame_size.is_none() || records.len() >= SEND_BATCH_SIZE {
+                break;
+            }
         }
 
-        if let Err(error) = adapter.write(&records) {
+        if !records.is_empty()
+            && let Err(error) = write(&records)
+        {
             tracing::debug!(?error, "Npcap send failed");
         }
     }
@@ -471,7 +507,11 @@ impl NpcapTun {
             .spawn(move || read_segments(reader, captured_tx))?;
         std::thread::Builder::new()
             .name("faketcp-npcap-tx".to_owned())
-            .spawn(move || write_segments(writer, outgoing_rx))?;
+            .spawn(move || {
+                write_segments(outgoing_rx, writer.max_frame_size(), |buf| {
+                    writer.write(buf)
+                })
+            })?;
 
         Ok(Self {
             captured: Mutex::new(captured),
@@ -506,5 +546,59 @@ impl stack::Tun for NpcapTun {
 
     fn driver_type(&self) -> &'static str {
         "npcap"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_only_oversized_frames() {
+        let (tx, rx) = flume::unbounded();
+        let mut expected = Vec::new();
+        for len in [1574, 54, 1574, 74, 1514] {
+            let frame = Bytes::from(vec![1; len]);
+            if len <= 1514 {
+                push_send_record(&mut expected, &frame);
+            }
+            tx.send(frame).unwrap();
+        }
+        drop(tx);
+
+        let mut writes = Vec::new();
+        write_segments(rx, Some(1514), |records| {
+            writes.push(records.to_vec());
+            Ok(())
+        });
+        assert_eq!(writes, [expected]);
+    }
+
+    #[test]
+    fn skips_empty_batches() {
+        let (tx, rx) = flume::unbounded();
+        tx.send(Bytes::from(vec![1; 1515])).unwrap();
+        drop(tx);
+        write_segments(rx, Some(1514), |_| panic!("empty batch"));
+    }
+
+    #[test]
+    fn unknown_frame_limit_isolates_failed_writes() {
+        let (tx, rx) = flume::unbounded();
+        for len in [54, 1574, 74] {
+            tx.send(Bytes::from(vec![1; len])).unwrap();
+        }
+        drop(tx);
+
+        let mut lengths = Vec::new();
+        write_segments(rx, None, |records| {
+            let len = records.len() - 16; // dump_bpf_hdr
+            lengths.push(len);
+            if len > 1514 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Ok(())
+        });
+        assert_eq!(lengths, [54, 1574, 74]);
     }
 }
