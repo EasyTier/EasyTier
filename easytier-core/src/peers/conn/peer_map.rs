@@ -493,6 +493,14 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
 
     let mut ret = PeerInfoForGlobalMap::default();
     for peer in peers {
+        let quality_info = peer_maps
+            .iter()
+            .filter_map(|map| map.get_peer_by_id(peer))
+            .find_map(|peer| peer.quality_direct_info());
+        if let Some(info) = quality_info {
+            ret.direct_peers.insert(peer, info);
+            continue;
+        }
         let mut conns = None;
         for peer_map in peer_maps {
             if let Some(found) = peer_map.list_peer_conns(peer).await {
@@ -513,6 +521,8 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
             peer,
             DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                route_cost: None,
+                quality_sequence: None,
             },
         );
     }

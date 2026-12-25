@@ -165,6 +165,7 @@ impl PingIntervalController {
 }
 
 pub struct PeerConnPinger {
+    pub(super) quality: Option<Arc<parking_lot::Mutex<super::link_quality::LinkQuality>>>,
     pub(super) fast_ping: Arc<AtomicBool>,
     my_peer_id: PeerId,
     peer_id: PeerId,
@@ -204,6 +205,7 @@ impl PeerConnPinger {
         max_interval: Duration,
     ) -> Self {
         Self {
+            quality: None,
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
             peer_id,
@@ -262,11 +264,21 @@ impl PeerConnPinger {
             }
             Ok(())
         };
+        tokio::pin!(wait_for_pong);
+        let mut echo_received = false;
         let resp = timeout(Duration::from_secs(2), async {
             if let Some(token) = liveness_token {
                 tokio::select! {
-                    ret = wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
-                    () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
+                    ret = &mut wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
+                    () = self.liveness.wait_for_echo(token) => {
+                        if self.quality.is_some() {
+                            // An echo must not turn a still-pending valid Pong into a quality failure.
+                            echo_received = true;
+                            wait_for_pong.await.map(|()| PingResponse::Pong(now.elapsed().as_micros()))
+                        } else {
+                            Ok(PingResponse::LivenessEcho)
+                        }
+                    },
                 }
             } else {
                 wait_for_pong
@@ -276,15 +288,16 @@ impl PeerConnPinger {
         })
         .await;
 
-        tracing::trace!(?resp, "wait ping response done");
+        tracing::trace!(?resp, echo_received, "wait ping response done");
 
-        if resp.is_err() {
-            return Err(Error::WaitRespError(
+        match resp {
+            Ok(Ok(response)) => Ok(response),
+            _ if echo_received => Ok(PingResponse::LivenessEcho),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Error::WaitRespError(
                 "wait ping response timeout".to_owned(),
-            ));
+            )),
         }
-
-        resp.unwrap()
     }
 
     pub async fn pingpong(&mut self) {
@@ -339,6 +352,13 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
+            if let Some(quality) = &self.quality {
+                let rtt = match &ret {
+                    Ok(PingResponse::Pong(lat)) => Some(*lat as u64),
+                    _ => None,
+                };
+                quality.lock().record(std::time::Instant::now(), rtt);
+            }
             if let Ok(response) = &ret {
                 // A liveness echo proves reachability, not prompt delivery of a
                 // queued packet. Only a matching Pong supplies an RTT sample.
@@ -405,6 +425,173 @@ mod tests {
         },
     };
 
+    #[cfg(not(target_os = "wasi"))]
+    async fn probe_with_early_echo(
+        quality_mode: bool,
+        pong_delay: Option<Duration>,
+    ) -> (PingResponse, Duration) {
+        let local_liveness = PeerConnLiveness::new();
+        let remote_liveness = PeerConnLiveness::new();
+        local_liveness.set_enabled(true);
+        remote_liveness.set_enabled(true);
+        let (local_transport, remote_transport) = create_ring_tunnel_pair();
+        let local_transport = TunnelWithFilter::new(local_transport, local_liveness.clone());
+        let mut local_tunnel = MpscTunnel::new(local_transport, None);
+        let mut local_stream = local_tunnel.get_stream();
+        let (ctrl_sender, mut receiver) = broadcast::channel(16);
+        let reader_sender = ctrl_sender.clone();
+        let local_reader = tokio::spawn(async move {
+            while let Some(Ok(packet)) = local_stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Pong as u8 {
+                    let _ = reader_sender.send(packet);
+                }
+            }
+        });
+        let remote_transport = TunnelWithFilter::new(remote_transport, remote_liveness);
+        let (mut remote_stream, mut remote_sink) = remote_transport.split();
+        let (pong_sent, pong_observed) = tokio::sync::oneshot::channel();
+        let remote = tokio::spawn(async move {
+            let mut request = remote_stream.next().await.unwrap().unwrap();
+            let mut data = ZCPacket::new_with_payload(b"business traffic");
+            data.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+            remote_sink.send(data).await.unwrap();
+            if let Some(delay) = pong_delay {
+                crate::foundation::time::sleep(delay).await;
+                request.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+                remote_sink.send(request).await.unwrap();
+                let _ = pong_sent.send(());
+            }
+            futures::future::pending::<()>().await;
+        });
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            local_tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            local_liveness.clone(),
+            Duration::from_secs(1),
+        );
+        if quality_mode {
+            pinger.quality = Some(Arc::new(parking_lot::Mutex::new(
+                super::super::link_quality::LinkQuality::default(),
+            )));
+        }
+        let token = local_liveness.start_probe().unwrap();
+        let started = tokio::time::Instant::now();
+        let result = timeout(
+            Duration::from_secs(3),
+            pinger.do_pingpong_once(&mut receiver, 7, Some(token)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let elapsed = started.elapsed();
+        if pong_delay.is_some() {
+            timeout(Duration::from_secs(4), pong_observed)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        local_liveness.finish_probe(token);
+        remote.abort();
+        local_reader.abort();
+        (result, elapsed)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn quality_probe_uses_pong_that_follows_a_liveness_echo() {
+        let (result, _) = probe_with_early_echo(true, Some(Duration::from_millis(10))).await;
+        assert!(
+            matches!(result, PingResponse::Pong(_)),
+            "a valid Pong within the probe deadline was replaced by {result:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn quality_probe_with_only_an_echo_keeps_the_original_deadline() {
+        let (result, elapsed) = probe_with_early_echo(true, None).await;
+        assert!(matches!(result, PingResponse::LivenessEcho));
+        assert_eq!(elapsed, Duration::from_secs(2));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn quality_probe_does_not_wait_for_a_pong_beyond_its_deadline() {
+        let (result, elapsed) = probe_with_early_echo(true, Some(Duration::from_secs(3))).await;
+        assert!(matches!(result, PingResponse::LivenessEcho));
+        assert_eq!(elapsed, Duration::from_secs(2));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn default_probe_still_accepts_the_early_echo_immediately() {
+        let (result, elapsed) = probe_with_early_echo(false, Some(Duration::from_millis(10))).await;
+        assert!(matches!(result, PingResponse::LivenessEcho));
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn echoed_liveness_survives_a_lagged_pong_receiver() {
+        use crate::tunnel::filter::TunnelFilter;
+
+        let liveness = PeerConnLiveness::new();
+        liveness.set_enabled(true);
+        let (transport, _remote) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(transport, None);
+        let (ctrl_sender, mut receiver) = broadcast::channel(1);
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender.clone(),
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            liveness.clone(),
+            Duration::from_secs(1),
+        );
+        pinger.quality = Some(Arc::new(parking_lot::Mutex::new(
+            super::super::link_quality::LinkQuality::default(),
+        )));
+        let token = liveness.start_probe().unwrap();
+        let replies = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let mut echo = ZCPacket::new_with_payload(b"business traffic");
+            echo.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+            echo.mut_peer_manager_header()
+                .unwrap()
+                .set_liveness_echo(token);
+            assert!(liveness.after_received(Ok(echo)).is_some());
+            crate::foundation::time::sleep(Duration::from_millis(10)).await;
+            for seq in [100, 101] {
+                let mut pong = PeerConnPinger::new_ping_packet(2, 1, seq);
+                pong.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+                ctrl_sender.send(pong).unwrap();
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let response = timeout(
+            Duration::from_secs(3),
+            pinger.do_pingpong_once(&mut receiver, 7, Some(token)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(response, PingResponse::LivenessEcho));
+        assert_eq!(started.elapsed(), Duration::from_millis(10));
+        replies.await.unwrap();
+    }
+
     #[test]
     fn queue_delay_uses_recent_minimum_and_adapts_upward_gradually() {
         let start = Instant::now();
@@ -433,10 +620,9 @@ mod tests {
         assert!(
             timeout(Duration::from_millis(10), async {
                 loop {
-                    sender
-                        .send(ZCPacket::new_with_payload(b"queued business"))
-                        .await
-                        .unwrap();
+                    let mut packet = ZCPacket::new_with_payload(b"queued business");
+                    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                    sender.send(packet).await.unwrap();
                 }
             })
             .await

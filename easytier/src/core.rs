@@ -2002,6 +2002,15 @@ enabled = true
     }
 
     #[test]
+    fn quality_first_preserves_explicit_false() {
+        for (value, expected) in [("true", true), ("false", false)] {
+            let patch = parse_flags(&["easytier", "--quality-first", value]).unwrap();
+            assert_eq!(patch.quality_first, Some(expected));
+            assert_eq!(patch.latency_first, None);
+        }
+    }
+
+    #[test]
     fn test_cli_flags_from_schema_preserves_presence() {
         assert_eq!(parse_flags(&["easytier"]).unwrap(), FlagsPatch::default());
         let patch = parse_flags(&[

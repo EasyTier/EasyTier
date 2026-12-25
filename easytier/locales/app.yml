@@ -152,6 +152,9 @@ core_clap:
   mtu:
     en: "mtu of the TUN device, default is 1380 for non-encryption, 1360 for encryption"
     zh-CN: "TUN设备的MTU，默认为非加密时为1380，加密时为1360"
+  quality_first:
+    en: "Prefer paths with low latency and fewer failed probes. Enables one-second link probes and cost updates. Disabled by p2p-only mode."
+    zh-CN: "优先选择延迟低、探测失败少的路径。每秒探测链路并更新成本。仅直连模式下无效。"
   latency_first:
     en: "latency first mode, will try to relay traffic with lowest latency path, default is using shortest path"
     zh-CN: "延迟优先模式，将尝试使用最低延迟路径转发流量，默认使用最短路径"

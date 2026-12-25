@@ -151,7 +151,7 @@ impl PeerRuntimeSnapshot {
             p2p_enabled: !flags.disable_p2p,
             relay_peer_rpc: flags.relay_all_peer_rpc,
             relay_data: !flags.disable_relay_data,
-            latency_first: flags.latency_first,
+            latency_first: flags.latency_first || flags.quality_first,
             encryption_required: flags.enable_encryption,
         };
         let traffic = TrafficConfig {
@@ -583,7 +583,7 @@ impl PeerPacketPolicy {
         Self {
             disable_relay_data: flags.disable_relay_data,
             p2p_only: flags.p2p_only,
-            latency_first: flags.latency_first && !flags.p2p_only,
+            latency_first: (flags.latency_first || flags.quality_first) && !flags.p2p_only,
             disable_p2p: flags.disable_p2p,
             lazy_p2p: flags.lazy_p2p,
         }

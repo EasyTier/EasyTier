@@ -84,6 +84,8 @@ impl PeerCenterServer {
             for (dst_peer_id, peer_info) in &entry.peer_info.direct_peers {
                 dst_peer_id.hash(&mut hasher);
                 peer_info.latency_ms.hash(&mut hasher);
+                peer_info.route_cost.hash(&mut hasher);
+                peer_info.quality_sequence.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -156,9 +158,14 @@ mod tests {
         let server_clone = server.clone();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
 
         server
             .report_peers(
@@ -188,9 +195,14 @@ mod tests {
         let server_b = PeerCenterServer::new();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(101, DirectConnectedPeerInfo { latency_ms: 5 });
+        peers.direct_peers.insert(
+            101,
+            DirectConnectedPeerInfo {
+                latency_ms: 5,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
 
         server_a
             .report_peers(
@@ -226,9 +238,14 @@ mod tests {
     async fn peer_report_replaces_removed_neighbors() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -283,9 +300,14 @@ mod tests {
     async fn peer_latency_change_invalidates_digest() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -305,9 +327,14 @@ mod tests {
             .unwrap();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 30 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 30,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -338,9 +365,14 @@ mod tests {
     async fn expired_peer_report_invalidates_digest() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                route_cost: None,
+                quality_sequence: None,
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -380,5 +412,52 @@ mod tests {
             "expired peer did not change digest"
         );
         assert!(!updated.global_peer_map.contains_key(&99));
+    }
+}
+
+#[cfg(test)]
+mod quality_digest_tests {
+    use super::*;
+    use crate::proto::peer_rpc::DirectConnectedPeerInfo;
+    #[test]
+    fn cost_and_probe_sequence_invalidate_a_constant_latency_digest() {
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            1,
+            PeerCenterInfoEntry {
+                peer_info: PeerInfoForGlobalMap {
+                    direct_peers: [(
+                        2,
+                        DirectConnectedPeerInfo {
+                            latency_ms: 1,
+                            route_cost: Some(1),
+                            quality_sequence: Some(20),
+                        },
+                    )]
+                    .into(),
+                },
+                update_time: std::time::Instant::now(),
+            },
+        );
+        let first = PeerCenterServer::calc_global_digest_data(&peers);
+        peers
+            .get_mut(&1)
+            .unwrap()
+            .peer_info
+            .direct_peers
+            .get_mut(&2)
+            .unwrap()
+            .route_cost = Some(700);
+        let second = PeerCenterServer::calc_global_digest_data(&peers);
+        assert_ne!(first, second);
+        peers
+            .get_mut(&1)
+            .unwrap()
+            .peer_info
+            .direct_peers
+            .get_mut(&2)
+            .unwrap()
+            .quality_sequence = Some(21);
+        assert_ne!(second, PeerCenterServer::calc_global_digest_data(&peers));
     }
 }
