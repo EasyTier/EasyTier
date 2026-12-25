@@ -161,7 +161,14 @@ where
     }
     schemes = schemes.disable_ipv6_shadow("faketcp");
 
-    let plan = plan_listeners(config.request(self_id), &schemes);
+    let mut plan = plan_listeners(config.request(self_id), &schemes);
+    for failure in &mut plan.failures {
+        if let Some(reason) =
+            external_factory.and_then(|factory| factory.unavailable_reason(failure.url.scheme()))
+        {
+            failure.message = reason;
+        }
+    }
     let mut transports = Vec::new();
     let mut external = Vec::new();
     for listener in plan.listeners {

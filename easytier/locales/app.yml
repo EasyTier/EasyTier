@@ -85,11 +85,13 @@ core_clap:
         port number: <11010>. means tcp/udp will listen on 11010, ws/wss will listen on 11010 and 11011, wg will listen on 11011
         url: <tcp://0.0.0.0:11010>. tcp can be tcp, udp, ring, wg, ws, wss, quic, faketcp\n
         proto & port pair: <proto:port>. wg:11011, means listen on 11011 with wireguard protocol url and proto:port can occur multiple times.
+        faketcp on Windows requires the Npcap driver: https://npcap.com/#download
     zh-CN: |+
       监听器用于接受连接，允许以下格式：
       端口号：<11010>，意味着tcp/udp将在11010端口监听，ws/wss将在11010和11011端口监听，wg将在11011端口监听。
       url：<tcp://0.0.0.0:11010>，其中tcp可以是tcp、udp、ring、wg、ws、wss、quic、faketcp协议。
       协议和端口对：<proto:port>，例如wg:11011，表示使用WireGuard协议在11011端口监听。URL 和 协议端口对 可以多次出现。
+      在 Windows 上使用 faketcp 需要安装 Npcap 驱动：https://npcap.com/#download
   no_listener:
     en: "do not listen on any port, only connect to peers"
     zh-CN: "不监听任何端口，只连接到对等节点"

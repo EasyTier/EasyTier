@@ -82,7 +82,26 @@ FunctionEnd
   Call EasyTierPrepareInstall
 !macroend
 
+; Earlier versions shipped the WinDivert driver and Npcap's Packet.dll. A driver
+; that failed to start also left its service behind. The service is shared with
+; other software, so it is only removed if it points to this installation.
+!macro EasyTierRemoveObsoleteDrivers
+  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\WinDivert" "ImagePath"
+  ${If} $0 == "\??\$INSTDIR\WinDivert64.sys"
+  ${OrIf} $0 == "\??\$INSTDIR\WinDivert32.sys"
+    ; Both need administrator rights and are harmless to skip without them.
+    nsExec::Exec '"$SYSDIR\sc.exe" stop WinDivert'
+    Pop $0
+    nsExec::Exec '"$SYSDIR\sc.exe" delete WinDivert'
+    Pop $0
+  ${EndIf}
+  Delete "$INSTDIR\WinDivert64.sys"
+  Delete "$INSTDIR\WinDivert32.sys"
+  Delete "$INSTDIR\Packet.dll"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro EasyTierRemoveObsoleteDrivers
   !insertmacro EasyTierFinish
 !macroend
 

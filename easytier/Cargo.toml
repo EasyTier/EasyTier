@@ -152,7 +152,6 @@ socket2 = { version = "0.6.5", features = ["all"] }
 rand.workspace = true
 
 serde = { workspace = true, features = ["derive"] }
-pnet_datalink = { version = "0.35.0", optional = true }
 smoltcp = { workspace = true, optional = true, features = [
     "std",
     "medium-ethernet",
@@ -239,25 +238,25 @@ machine-uid = "0.6.0"
 [target.'cfg(any(target_os = "linux"))'.dependencies]
 netlink-sys = { version = "0.9.0", optional = true }
 zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"], optional = true }
-[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "3279353956cfe53408d6085f6caf3909a4253582", features = [
-    "static",
-] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking",
     "Win32_System_Com",
     "Win32_System_Diagnostics",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Ole",
+    "Win32_System_Rpc",
     "Win32_System_Variant",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -269,6 +268,7 @@ windows-service = "0.8.1"
 winapi = { workspace = true, features = ["impl-default"] }
 
 [target.'cfg(not(windows))'.dependencies]
+pnet_datalink = { version = "0.35.0", optional = true }
 jemallocator = { package = "tikv-jemallocator", version = "0.7.0", optional = true, features = [
     "unprefixed_malloc_on_supported_platforms",
 ] }

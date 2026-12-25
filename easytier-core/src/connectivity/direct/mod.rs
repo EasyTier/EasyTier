@@ -435,6 +435,11 @@ where
             .filter(|listener| {
                 self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
             })
+            // Do not spend retries on a transport this host cannot dial.
+            .filter(|listener| match DirectTransport::from_url(listener) {
+                Ok(DirectTransport::Tcp(purpose)) => self.host.supports_tcp_purpose(purpose),
+                _ => true,
+            })
             .collect::<Vec<_>>();
 
         if available_listeners.is_empty() {
