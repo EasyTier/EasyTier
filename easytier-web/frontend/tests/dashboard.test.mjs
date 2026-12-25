@@ -126,6 +126,10 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             else if (payload.method_name === 'get_logger_config') result = state.loggerConfig;
             else if (payload.method_name === 'set_logger_config') state.loggerConfig = { level: ['DISABLED', 'ERROR', 'WARNING', 'INFO', 'DEBUG', 'TRACE'][payload.payload.level] };
             else if (payload.method_name === 'show_node_info') result = { node_info: { config: '[instance]\nname = "Engineering"' } };
+        } else if (path === '/releases/latest') result = { version: '2.8.0', page_url: 'https://example.com/notes' };
+        else if (/^\/machines\/[^/]+\/update$/.test(path)) {
+            if (method === 'POST') state.update = { ...payload, stage: 'preparing', received_bytes: 0, total_bytes: 0, error: null };
+            result = { update: state.update ?? null };
         } else if (/\/machines\/[^/]+\/networks$/.test(path)) result = { running_inst_ids: [uuid(100)], disabled_inst_ids: [] };
         else if (path.endsWith('/networks/metas')) result = { metas: { [id(100)]: { network_name: 'Engineering', config_permission: 7 } } };
         else if (path.includes('/networks/info/')) result = { info: { map: { [id(100)]: { error_msg: 'Test device is reconnecting' } } } };
@@ -237,6 +241,78 @@ test('device list card view toggle renders cards and persists across reload', as
     assert.equal(await table.locator('tbody > tr').count(), 6);
 });
 
+test('device updates offer what the device allows and follow the progress', async t => {
+    const allowed = { artifact: 'linux-x86_64', allow_download: true, allow_delivery: true, blocker: 'NONE' };
+    const { page, state } = await open(t, '/h/deviceList', {}, state => {
+        const supports = [allowed, { ...allowed, allow_delivery: false }, { artifact: 'linux-x86_64', blocker: 'DISABLED' }, undefined];
+        supports.forEach((remote_update, i) => {
+            state.machines[i].online = true;
+            state.machines[i].info.remote_update = remote_update;
+        });
+        state.machines[1].info.easytier_version = '2.8.0-abcdef';
+    });
+    const dialog = page.getByRole('dialog', { name: 'Update EasyTier' });
+    const openDialog = name => page.locator('.desktop-list').getByRole('button', { name: `Update EasyTier ${name}` }).click();
+    const close = () => page.keyboard.press('Escape').then(() => dialog.waitFor({ state: 'hidden' }));
+    const start = dialog.getByRole('button', { name: 'Update', exact: true });
+
+    // Offline devices cannot be updated.
+    await page.locator('.desktop-list').getByRole('button', { name: 'Update EasyTier Amsterdam gateway' }).waitFor();
+    assert.equal(await page.locator('.desktop-list').getByRole('button', { name: /^Update EasyTier/ }).count(), 4);
+
+    await openDialog('Office workstation');
+    await dialog.getByText('Remote updates are turned off on this device.', { exact: false }).waitFor();
+    assert.equal(await start.count(), 0);
+    await close();
+    await openDialog('Storage node');
+    await dialog.getByText('cannot be updated from the console', { exact: false }).waitFor();
+    assert.equal(await start.count(), 0);
+    await close();
+    assert.equal(state.requests.filter(request => request.path === '/releases/latest').length, 0);
+
+    await openDialog('Build server');
+    await dialog.getByText('This device is up to date.').waitFor();
+    assert.equal(await start.count(), 0);
+    state.machines[1].info.easytier_version = '2.7.10';
+    await dialog.getByText('Not allowed by this device.', { exact: false }).waitFor();
+    assert.equal(await dialog.getByRole('radio', { name: 'Device downloads it' }).isChecked(), true);
+    assert.equal(await dialog.getByRole('radio', { name: 'Console delivers it' }).isDisabled(), true);
+    await close();
+
+    await openDialog('Amsterdam gateway');
+    await dialog.getByRole('radio', { name: 'Console delivers it' }).check();
+    await start.click();
+    await dialog.getByText('The console is downloading v2.8.0...').waitFor();
+    assert.deepEqual(state.writes, [{ path: `/machines/${id(1)}/update`, method: 'POST', payload: { version: '2.8.0', mode: 'deliver' } }]);
+    assert.equal(await start.count(), 0);
+    Object.assign(state.update, { stage: 'downloading', received_bytes: 25, total_bytes: 100 });
+    await dialog.getByText('Sending v2.8.0 to the device...').waitFor();
+    await dialog.getByText('25%').waitFor();
+    if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/device-update.png` });
+
+    // The progress is kept by the server, so the dialog can be left and reopened.
+    await close();
+    Object.assign(state.update, { stage: 'failed', error: 'the disk is full' });
+    await openDialog('Amsterdam gateway');
+    await dialog.getByText('The update to v2.8.0 failed: the disk is full').waitFor();
+    await start.click();
+    await dialog.getByText('Looking up v2.8.0...').waitFor();
+    state.update.stage = 'succeeded';
+    state.machines[0].info.easytier_version = '2.8.0-abcdef';
+    await dialog.getByText('Updated to v2.8.0. The device is back online.').waitFor();
+    await start.waitFor({ state: 'detached' });
+    await close();
+
+    state.failures.add('/releases/latest');
+    state.update = undefined;
+    state.machines[0].info.easytier_version = '2.4.5';
+    await openDialog('Amsterdam gateway');
+    await dialog.getByText('Could not look up the latest release', { exact: false }).waitFor();
+    assert.equal(await start.count(), 0);
+    state.failures.clear();
+    await dialog.getByRole('button', { name: 'Retry' }).click();
+    await start.waitFor();
+});
 test('network creation retains gateway and advanced standalone modes', async t => {
     const { page, state } = await open(t, '/h/networks');
     await page.locator('.desktop-list').getByRole('button', { name: 'Engineering', exact: true }).waitFor();

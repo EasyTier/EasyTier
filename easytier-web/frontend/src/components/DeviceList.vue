@@ -5,6 +5,7 @@ import Tooltip from 'primevue/tooltip';
 import { useRoute, useRouter } from 'vue-router';
 import { Utils } from 'easytier-frontend-lib';
 import DeviceDetails from './DeviceDetails.vue';
+import DeviceUpdateDialog from './DeviceUpdateDialog.vue';
 import { useI18n } from 'vue-i18n'
 import ApiClient from '../modules/api';
 import { enrollCommand as buildEnrollCommand } from '../modules/enroll';
@@ -131,6 +132,16 @@ const handleDeleteDevice = (device: Utils.DeviceInfo) => {
 
 // 别名仅改变控制台内的显示名，不影响设备上报的主机名
 const deviceName = (device: Utils.DeviceInfo) => device.alias || device.hostname || device.machine_id;
+
+// 更新设备上的 easytier-core；对话框跟随设备列表，重启后版本号会随之刷新
+const updateVisible = ref(false);
+const updateTargetId = ref<string>();
+const updateTarget = computed(() => deviceList.value?.find(device => device.machine_id === updateTargetId.value));
+
+const handleUpdateDevice = (device: Utils.DeviceInfo) => {
+    updateTargetId.value = device.machine_id;
+    updateVisible.value = true;
+};
 
 const aliasVisible = ref(false);
 const aliasTarget = ref<Utils.DeviceInfo | null>(null);
@@ -261,9 +272,11 @@ const locationText = (device: Utils.DeviceInfo) => {
                     <Column :header="t('web.device.last_seen')" style="width: 10rem">
                         <template #body="{ data }"><span v-if="!data.online && data.last_seen" class="muted">{{ data.last_seen.replace('T', ' ').slice(5, 16) }}</span><span v-else class="muted">—</span></template>
                     </Column>
-                    <Column :header="t('web.console.manage')" style="width: 7rem">
+                    <Column :header="t('web.console.manage')" style="width: 9rem">
                         <template #body="{ data }">
                             <div class="flex items-center gap-1">
+                                <Button v-if="data.online" v-tooltip.top="t('web.update.title')" icon="pi pi-arrow-circle-up" severity="secondary"
+                                    text rounded :aria-label="`${t('web.update.title')} ${deviceName(data)}`" @click="handleUpdateDevice(data)" />
                                 <Button v-if="centralEnabled" v-tooltip.top="t('web.console.set_alias')" icon="pi pi-pencil" severity="secondary"
                                     text rounded :aria-label="t('web.console.set_alias')" @click="handleSetAlias(data)" />
                                 <Button v-if="centralEnabled" v-tooltip.top="t('web.console.delete_device')" icon="pi pi-trash" severity="danger"
@@ -295,6 +308,8 @@ const locationText = (device: Utils.DeviceInfo) => {
                         <div class="device-card-actions">
                             <span class="muted"><i class="pi pi-sitemap" aria-hidden="true"></i> {{ device.running_network_count }} {{ t('web.console.instances') }}</span>
                             <div class="flex items-center gap-1">
+                                <Button v-if="device.online" v-tooltip.top="t('web.update.title')" icon="pi pi-arrow-circle-up" severity="secondary"
+                                    text rounded class="w-8 h-8" :aria-label="`${t('web.update.title')} ${deviceName(device)}`" @click="handleUpdateDevice(device)" />
                                 <Button v-if="centralEnabled" v-tooltip.top="t('web.console.set_alias')" icon="pi pi-pencil" severity="secondary"
                                     text rounded class="w-8 h-8" :aria-label="t('web.console.set_alias')" @click="handleSetAlias(device)" />
                                 <Button v-if="centralEnabled" v-tooltip.top="t('web.console.delete_device')" icon="pi pi-trash" severity="danger"
@@ -319,11 +334,15 @@ const locationText = (device: Utils.DeviceInfo) => {
                         <details>
                             <summary>{{ t('web.console.details') }}</summary>
                             <DeviceDetails :device="device" :compact="true" />
+                            <Button v-if="device.online" :label="t('web.update.title')" icon="pi pi-arrow-circle-up" severity="secondary"
+                                size="small" outlined @click="handleUpdateDevice(device)" />
                         </details>
                     </article>
                 </div>
             </template>
         </section>
+
+        <DeviceUpdateDialog v-model:visible="updateVisible" :api="api" :device="updateTarget" />
 
         <!-- 设置别名对话框 -->
         <Dialog v-model:visible="aliasVisible" modal :header="t('web.console.alias_dialog_title')" :style="{ width: '26rem' }">

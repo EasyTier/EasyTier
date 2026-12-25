@@ -39,6 +39,7 @@ use session::{Location, ManagedConfigPersistedChange, Session};
 use storage::{Storage, StorageToken};
 
 use crate::FeatureFlags;
+use crate::core_update::CoreUpdates;
 use crate::webhook::{ManagedNetworkConfig, SharedWebhookConfig};
 use tokio::task::JoinSet;
 
@@ -448,6 +449,10 @@ impl ClientManager {
 
     fn db(&self) -> &Db {
         self.storage.db()
+    }
+
+    pub fn core_updates(&self) -> &CoreUpdates {
+        self.storage.core_updates()
     }
 
     fn lookup_location(

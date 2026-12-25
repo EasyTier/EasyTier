@@ -409,6 +409,12 @@ pub mod manage {
     }
 }
 
+pub mod update {
+    include!(concat!(env!("OUT_DIR"), "/api.update.rs"));
+    #[cfg(feature = "json-rpc")]
+    include!(concat!(env!("OUT_DIR"), "/api.update.serde.rs"));
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;

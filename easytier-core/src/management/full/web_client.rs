@@ -5,11 +5,13 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
+#[cfg(feature = "management")]
+use easytier_proto::api::update::UpdateRpcServer;
 use easytier_proto::{
     rpc_types::controller::BaseController,
     web::{
         DeviceOsInfo, GetFeatureRequest, GetFeatureResponse, HeartbeatRequest, HeartbeatResponse,
-        WebServerServiceClientFactory,
+        RemoteUpdateSupport, WebServerServiceClientFactory,
     },
 };
 use tokio::{sync::Mutex, task::JoinSet};
@@ -28,7 +30,10 @@ use crate::{
 use super::register_web_client_rpc;
 use super::{ConfigFileStorage, DaemonGuard, InstanceManager, InstanceMutationHooks};
 #[cfg(feature = "management")]
-use super::{LoggerControl, register_management_rpc};
+use super::{
+    LoggerControl, UpdateControl, register_management_rpc,
+    update_rpc::{CurrentConfigServer, UpdateManagementRpc},
+};
 
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 // Keep retry ownership in this loop when transport or protocol handshakes stall.
@@ -226,10 +231,30 @@ where
     }
 }
 
+#[cfg(feature = "management")]
+struct RemoteUpdate {
+    control: Arc<dyn UpdateControl>,
+    config_server: Arc<CurrentConfigServer>,
+}
+
 struct WebClientController {
     config: WebClientConfig,
     backend: Arc<dyn WebClientBackend>,
+    #[cfg(feature = "management")]
+    remote_update: Option<RemoteUpdate>,
     runtime_id: uuid::Uuid,
+}
+
+impl WebClientController {
+    fn remote_update_support(&self) -> Option<RemoteUpdateSupport> {
+        #[cfg(feature = "management")]
+        return self
+            .remote_update
+            .as_ref()
+            .map(|update| update.control.support());
+        #[cfg(not(feature = "management"))]
+        None
+    }
 }
 
 /// Portable config-server client. Hosts only supply identity and adapters.
@@ -254,6 +279,7 @@ where
         hooks: Arc<dyn InstanceMutationHooks>,
         storage: Arc<dyn ConfigFileStorage>,
         #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
+        #[cfg(feature = "management")] update: Option<Arc<dyn UpdateControl>>,
     ) -> Self {
         let manager_guard = instances.register_daemon();
         let backend = Arc::new(NativeWebClientBackend {
@@ -263,7 +289,14 @@ where
             #[cfg(feature = "management")]
             logger,
         });
-        Self::start(connector, config, backend, Some(manager_guard))
+        Self::start(
+            connector,
+            config,
+            backend,
+            #[cfg(feature = "management")]
+            update,
+            Some(manager_guard),
+        )
     }
 }
 
@@ -274,7 +307,14 @@ impl WebClient<()> {
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
     ) -> Self {
-        Self::start(connector, config, backend, None)
+        Self::start(
+            connector,
+            config,
+            backend,
+            #[cfg(feature = "management")]
+            None,
+            None,
+        )
     }
 }
 
@@ -283,11 +323,17 @@ impl<F> WebClient<F> {
         connector: T,
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
+        #[cfg(feature = "management")] update: Option<Arc<dyn UpdateControl>>,
         manager_guard: Option<DaemonGuard>,
     ) -> Self {
         let controller = Arc::new(WebClientController {
             config,
             backend,
+            #[cfg(feature = "management")]
+            remote_update: update.map(|control| RemoteUpdate {
+                control,
+                config_server: Arc::default(),
+            }),
             runtime_id: uuid::Uuid::new_v4(),
         });
         let connected = Arc::new(AtomicBool::new(false));
@@ -416,6 +462,7 @@ fn build_heartbeat_request(
     runtime_id: uuid::Uuid,
     running_network_instances: Vec<uuid::Uuid>,
     failed_network_instances: Vec<uuid::Uuid>,
+    remote_update: Option<RemoteUpdateSupport>,
 ) -> HeartbeatRequest {
     HeartbeatRequest {
         machine_id: Some(config.machine_id.into()),
@@ -438,6 +485,7 @@ fn build_heartbeat_request(
         support_manual_routes_patch: true,
         support_dns_config_patch: Some(true),
         support_port_forward_comments: true,
+        remote_update,
     }
 }
 
@@ -473,8 +521,35 @@ impl WebClientSession {
         if self.heartbeat_started.swap(true, Ordering::AcqRel) {
             return;
         }
+        #[cfg(feature = "management")]
+        self.register_update_rpc();
         let mut tasks = self.tasks.lock().await;
         Self::heartbeat_routine(&self.rpc, Arc::downgrade(&self.controller), &mut tasks);
+    }
+
+    /// Accepts updates on this session only. Sessions that merely probe the
+    /// server's features never get here.
+    #[cfg(feature = "management")]
+    fn register_update_rpc(&self) {
+        let Some(update) = &self.controller.remote_update else {
+            return;
+        };
+        update.config_server.set(Arc::from(
+            self.rpc
+                .rpc_client()
+                .scoped_client::<WebServerServiceClientFactory<BaseController>>(
+                    1,
+                    1,
+                    String::new(),
+                ),
+        ));
+        self.rpc.rpc_server().registry().register(
+            UpdateRpcServer::new(UpdateManagementRpc::new(
+                update.control.clone(),
+                update.config_server.clone(),
+            )),
+            "",
+        );
     }
 
     fn heartbeat_routine(
@@ -511,6 +586,7 @@ impl WebClientSession {
                     controller.runtime_id,
                     running_network_instances,
                     failed_network_instances,
+                    controller.remote_update_support(),
                 );
 
                 match client
@@ -731,6 +807,7 @@ mod tests {
             runtime_id,
             vec![registered],
             vec![failed],
+            None,
         );
 
         assert_eq!(request.inst_id.map(uuid::Uuid::from), Some(runtime_id));

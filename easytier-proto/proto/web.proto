@@ -10,6 +10,34 @@ message DeviceOsInfo {
   string distribution = 3;
 }
 
+message RemoteUpdateSupport {
+  // Why a core cannot be updated through the config server.
+  enum Blocker {
+    NONE = 0;
+    // The device has not opted in.
+    DISABLED = 1;
+    // The binary belongs to a container image.
+    IN_CONTAINER = 2;
+    // No release package is published for this platform.
+    NO_RELEASE = 3;
+    INSTALL_DIR_NOT_WRITABLE = 4;
+    // Linux file capabilities on the binary would be lost.
+    FILE_CAPABILITIES = 5;
+    // The Windows service is not configured to restart on failure.
+    SERVICE_NO_RESTART = 6;
+    // The configuration was piped in and cannot be read again.
+    CONFIG_FROM_STDIN = 7;
+  }
+
+  // Release artifact of this build, such as "linux-x86_64". Empty if none.
+  string artifact = 1;
+  // The core may download an official release by itself.
+  bool allow_download = 2;
+  // The core also accepts a package delivered by the config server.
+  bool allow_delivery = 3;
+  Blocker blocker = 4;
+}
+
 message HeartbeatRequest {
   common.UUID machine_id = 1;
   common.UUID inst_id = 2;
@@ -31,6 +59,8 @@ message HeartbeatRequest {
   optional bool support_dns_config_patch = 13;
   // GetConfig returns saved port-forward comments; older peers omit this bit.
   bool support_port_forward_comments = 14;
+  // Unset by clients that do not implement remote updates.
+  optional RemoteUpdateSupport remote_update = 15;
 }
 
 message HeartbeatResponse {
@@ -44,7 +74,17 @@ message GetFeatureResponse {
   bool support_encryption = 1;
 }
 
+message GetUpdateChunkRequest {
+  string update_id = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message GetUpdateChunkResponse { bytes data = 1; }
+
 service WebServerService {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc GetFeature(GetFeatureRequest) returns (GetFeatureResponse);
+  // Reads part of the update package offered to the calling machine.
+  rpc GetUpdateChunk(GetUpdateChunkRequest) returns (GetUpdateChunkResponse);
 }

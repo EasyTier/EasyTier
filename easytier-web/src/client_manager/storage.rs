@@ -2,7 +2,10 @@ use std::sync::{Arc, Weak};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 
-use crate::db::{Db, UserIdInDb};
+use crate::{
+    core_update::CoreUpdates,
+    db::{Db, UserIdInDb},
+};
 
 use super::session::{
     ManagedConfigPersistedChange, ManagedConfigReconcileHint, ManagedRuntimeState,
@@ -41,6 +44,7 @@ struct ManagedRuntimeContinuity {
 pub struct StorageInner {
     user_clients_map: DashMap<UserIdInDb, DashMap<uuid::Uuid, ClientInfo>>,
     managed_runtime_states: DashMap<(UserIdInDb, uuid::Uuid), ManagedRuntimeContinuity>,
+    pub(super) core_updates: CoreUpdates,
     pub db: Db,
 }
 
@@ -91,6 +95,7 @@ impl Storage {
         Storage(Arc::new(StorageInner {
             user_clients_map: DashMap::new(),
             managed_runtime_states: DashMap::new(),
+            core_updates: CoreUpdates::default(),
             db,
         }))
     }
@@ -407,6 +412,10 @@ impl Storage {
 
     pub fn db(&self) -> &Db {
         &self.0.db
+    }
+
+    pub fn core_updates(&self) -> &CoreUpdates {
+        &self.0.core_updates
     }
 
     pub async fn auto_create_user(&self, username: &str) -> anyhow::Result<UserIdInDb> {
