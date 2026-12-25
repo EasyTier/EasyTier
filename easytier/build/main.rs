@@ -77,6 +77,48 @@ fn set_git_commit_date() {
     }
 }
 
+/// Names the release package built for this target, following the build matrix
+/// in .github/workflows/core.yml. Left empty when there is none.
+fn set_release_artifact(target: &str) {
+    let (arch, platform) = target.split_once('-').unwrap_or_default();
+    let artifact = match platform {
+        "unknown-linux-musl" | "unknown-linux-gnu" => match arch {
+            "x86_64" => "linux-x86_64",
+            "aarch64" => "linux-aarch64",
+            "riscv64gc" => "linux-riscv64",
+            "loongarch64" => "linux-loongarch64",
+            "powerpc64le" => "linux-ppc64le",
+            "mips" => "linux-mips",
+            "mipsel" => "linux-mipsel",
+            _ => "",
+        },
+        "unknown-linux-musleabihf" | "unknown-linux-gnueabihf" => match arch {
+            "armv7" => "linux-armv7hf",
+            "arm" => "linux-armhf",
+            _ => "",
+        },
+        "unknown-linux-musleabi" | "unknown-linux-gnueabi" => match arch {
+            "armv7" => "linux-armv7",
+            "arm" => "linux-arm",
+            _ => "",
+        },
+        "apple-darwin" => match arch {
+            "x86_64" => "macos-x86_64",
+            "aarch64" => "macos-aarch64",
+            _ => "",
+        },
+        "pc-windows-msvc" | "pc-windows-gnu" => match arch {
+            "x86_64" => "windows-x86_64",
+            "i686" => "windows-i686",
+            "aarch64" => "windows-arm64",
+            _ => "",
+        },
+        "unknown-freebsd" if arch == "x86_64" => "freebsd-13.2-x86_64",
+        _ => "",
+    };
+    println!("cargo:rustc-env=EASYTIER_RELEASE_ARTIFACT={artifact}");
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg_aliases! {
         mobile: {
@@ -98,5 +140,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     check_locale();
     set_git_commit_date();
+    set_release_artifact(&env::var("TARGET")?);
     Ok(())
 }

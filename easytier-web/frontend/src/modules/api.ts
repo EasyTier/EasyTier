@@ -171,6 +171,23 @@ export interface BlockedDevice {
     last_attempt_time?: string | null;
 }
 
+export interface LatestRelease {
+    version: string;
+    page_url: string;
+}
+
+/// Who downloads the release: the device itself, or the server on its behalf.
+export type UpdateMode = 'download' | 'deliver';
+
+export interface UpdateProgress {
+    version: string;
+    mode: UpdateMode;
+    stage: 'preparing' | 'downloading' | 'installing' | 'restarting' | 'succeeded' | 'failed';
+    received_bytes: number;
+    total_bytes: number;
+    error?: string | null;
+}
+
 export interface ConsoleInfo {
     username: string;
     config_server_protocol: string;
@@ -328,6 +345,20 @@ export class ApiClient {
 
     public async update_machine_alias(machine_id: string, alias: string): Promise<undefined> {
         await this.client.put(`/machines/${machine_id}/alias`, { alias });
+    }
+
+    public async latest_release(): Promise<LatestRelease> {
+        return await this.client.get<any, LatestRelease>('/releases/latest');
+    }
+
+    public async update_progress(machine_id: string): Promise<UpdateProgress | null> {
+        const response = await this.client.get<any, { update: UpdateProgress | null }>(`/machines/${machine_id}/update`);
+        return response.update;
+    }
+
+    public async start_update(machine_id: string, version: string, mode: UpdateMode): Promise<UpdateProgress | null> {
+        const response = await this.client.post<any, { update: UpdateProgress | null }>(`/machines/${machine_id}/update`, { version, mode });
+        return response.update;
     }
 
     public async list_blocked_devices(): Promise<BlockedDevice[]> {

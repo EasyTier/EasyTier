@@ -15,6 +15,8 @@ pub(super) mod packet_proxy;
 mod process_rpc;
 #[cfg(feature = "management")]
 pub mod remote_client;
+#[cfg(feature = "management")]
+mod update_rpc;
 mod web_client;
 
 use std::sync::Arc;
@@ -53,6 +55,8 @@ pub use process_rpc::{
     ConfigFileStorage, InstanceMutationHooks, InstanceMutationResult, ProcessManagement,
     ProcessManagementRpc, UnsupportedConfigFileStorage,
 };
+#[cfg(feature = "management")]
+pub use update_rpc::{UpdateControl, UpdatePackageReader};
 #[cfg(target_os = "wasi")]
 pub(crate) use web_client::WebClientBackend;
 pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};

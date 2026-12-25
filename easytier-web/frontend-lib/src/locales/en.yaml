@@ -448,6 +448,46 @@ web:
     instances: "instances"
     view_table: "Table view"
     view_card: "Card view"
+  update:
+    title: "Update EasyTier"
+    current_version: "Current version"
+    latest_version: "Latest version"
+    release_notes: "Release notes"
+    release_failed: "Could not look up the latest release: {error}"
+    up_to_date: "This device is up to date."
+    start: "Update"
+    close: "Close"
+    restart_hint: "EasyTier on the device restarts after the update, which interrupts its networks for a few seconds."
+    background_hint: "You can close this window. The update continues in the background."
+    succeeded: "Updated to v{version}. The device is back online."
+    failed: "The update to v{version} failed: {error}"
+    mode:
+      title: "How the device gets the update"
+      download: "Device downloads it"
+      download_hint: "The device needs access to GitHub."
+      deliver: "Console delivers it"
+      deliver_hint: "The console downloads the update and sends it to the device. Use this if the device cannot reach GitHub."
+      deliver_disabled: "Not allowed by this device. To allow it, start easytier-core with --remote-update full."
+    stage:
+      download:
+        preparing: "Looking up v{version}..."
+        downloading: "The device is downloading v{version}..."
+        installing: "The device is installing v{version}..."
+        restarting: "The device is restarting..."
+      deliver:
+        preparing: "The console is downloading v{version}..."
+        downloading: "Sending v{version} to the device..."
+        installing: "The device is installing v{version}..."
+        restarting: "The device is restarting..."
+    blocker:
+      NOT_SUPPORTED: "The EasyTier program on this device cannot be updated from the console. Update it manually once to a version that supports this."
+      DISABLED: "Remote updates are turned off on this device. To turn them on, start easytier-core with --remote-update download, or with --remote-update full to also accept updates delivered by this console."
+      IN_CONTAINER: "EasyTier runs in a container on this device. Update the container image instead."
+      NO_RELEASE: "No release package is published for this device's platform."
+      INSTALL_DIR_NOT_WRITABLE: "easytier-core cannot write to the directory it is installed in."
+      FILE_CAPABILITIES: "easytier-core uses file capabilities (setcap) on this device, and an update would remove them."
+      SERVICE_NO_RESTART: "The Windows service on this device is not set to restart after a failure, so it would stay stopped after an update."
+      CONFIG_FROM_STDIN: "easytier-core reads its configuration from standard input on this device, so it cannot restart by itself."
   login:
     title: Login
     username: Username

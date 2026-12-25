@@ -13,6 +13,7 @@ use crate::{
     },
     instance::factory::{NativeInstanceManager, native_cli_instance_manager},
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
+    remote_update::{PendingRestart, RemoteUpdateMode, RemoteUpdateOptions, RemoteUpdater},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
     web_client,
@@ -116,6 +117,15 @@ struct Cli {
         help = t!("core_clap.state_dir").to_string()
     )]
     state_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "ET_REMOTE_UPDATE",
+        value_enum,
+        default_value_t,
+        help = t!("core_clap.remote_update").to_string()
+    )]
+    remote_update: RemoteUpdateMode,
 
     #[arg(
         short,
@@ -1095,6 +1105,7 @@ fn win_service_set_work_dir(service_name: &std::ffi::OsString) -> anyhow::Result
 #[cfg(target_os = "windows")]
 fn win_service_event_loop(
     stop_notify: std::sync::Arc<tokio::sync::Notify>,
+    service_name: std::ffi::OsString,
     cli: Cli,
     status_handle: windows_service::service_control_handler::ServiceStatusHandle,
 ) {
@@ -1124,10 +1135,15 @@ fn win_service_event_loop(
     std::thread::spawn(move || {
         let rt = Runtime::new().unwrap();
         rt.block_on(async move {
-            match run_main(cli, Some(stop_notify)).await {
-                Ok(_) => {
+            match run_main(cli, Some(stop_notify), Some(service_name)).await {
+                Ok(None) => {
                     status_handle.set_service_status(normal_status).unwrap();
                     std::process::exit(0);
+                }
+                Ok(Some(_)) => {
+                    // The SCM starts the updated program as a failure action.
+                    status_handle.set_service_status(error_status).unwrap();
+                    std::process::exit(1);
                 }
                 Err(error) => {
                     status_handle.set_service_status(error_status).unwrap();
@@ -1307,13 +1323,19 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
         .set_service_status(next_status)
         .expect("set service status fail");
 
-    win_service_event_loop(stop_notify_recv, cli, registered);
+    win_service_event_loop(stop_notify_recv, arg[0].clone(), cli, registered);
 }
 
+/// How long stopping may take before an installed update starts regardless.
+const UPDATE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs until something asks the core to stop. Returns the way to start the new
+/// version if that was an update.
 async fn run_main(
     mut cli: Cli,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
-) -> anyhow::Result<()> {
+    service_name: Option<std::ffi::OsString>,
+) -> anyhow::Result<Option<PendingRestart>> {
     defer!(dump_profile(0););
     log::init_with_default_console_targets(
         &cli.logging_options,
@@ -1330,24 +1352,41 @@ async fn run_main(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
     );
-    let result = run_with_manager(cli, manager.clone(), stop_notify).await;
-    // DNS restoration needs the instance runtime and its interface to remain
-    // alive until the existing asynchronous stop path has finished.
-    #[cfg(target_os = "linux")]
-    let _mutation = manager.mutation_lock().lock_owned().await;
-    let stopped = manager.retain_network_instances(&[]).await;
-    #[cfg(target_os = "linux")]
-    manager.wait().await;
-    result?;
-    stopped?;
-    Ok(())
+    let result = run_with_manager(cli, manager.clone(), stop_notify, service_name).await;
+    let stop = async {
+        // DNS restoration needs the instance runtime and its interface to remain
+        // alive until the existing asynchronous stop path has finished.
+        #[cfg(target_os = "linux")]
+        let _mutation = manager.mutation_lock().lock_owned().await;
+        let stopped = manager.retain_network_instances(&[]).await;
+        #[cfg(target_os = "linux")]
+        manager.wait().await;
+        stopped
+    };
+    let restart = match result {
+        Ok(Some(restart)) => restart,
+        result => {
+            let stopped = stop.await;
+            result?;
+            stopped?;
+            return Ok(None);
+        }
+    };
+    // Nobody may be around to help if the device stays offline now.
+    match tokio::time::timeout(UPDATE_STOP_TIMEOUT, stop).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => log::warn!(?error, "failed to stop cleanly before the update restart"),
+        Err(_) => log::warn!("timed out stopping before the update restart"),
+    }
+    Ok(Some(restart))
 }
 
 async fn run_with_manager(
     mut cli: Cli,
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
-) -> anyhow::Result<()> {
+    service_name: Option<std::ffi::OsString>,
+) -> anyhow::Result<Option<PendingRestart>> {
     cli.network_options.expand_derp_map().await?;
 
     let _rpc_server = ApiRpcServer::new(
@@ -1358,8 +1397,19 @@ async fn run_with_manager(
     .serve()
     .await?;
 
+    let mut update_installed = None;
     let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
-        let wc = web_client::run_web_client(
+        let (updater, installed) = RemoteUpdater::new(RemoteUpdateOptions {
+            mode: cli.remote_update,
+            config_from_stdin: cli
+                .config_file
+                .iter()
+                .flatten()
+                .any(|path| path.as_os_str() == "-"),
+            service_name,
+        });
+        update_installed = Some(installed);
+        let wc = web_client::run_updatable_web_client(
             config_server_url_s,
             crate::common::MachineIdOptions {
                 explicit_machine_id: cli.machine_id.clone(),
@@ -1368,7 +1418,7 @@ async fn run_with_manager(
             cli.network_options.hostname.clone(),
             cli.network_options.secure_mode.unwrap_or(false),
             manager.clone(),
-            None,
+            Arc::new(updater),
         )
         .await
         .inspect(|_| {
@@ -1499,6 +1549,15 @@ async fn run_with_manager(
         }
     };
 
+    let update_installed = async {
+        match update_installed {
+            Some(installed) => match installed.await {
+                Ok(restart) => restart,
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         _ = manager.wait() => {
             let infos = manager.collect_network_infos().await?;
@@ -1526,8 +1585,10 @@ async fn run_with_manager(
         _ = service_stop => {
             log::info!("service stop received, exiting...");
         }
+
+        restart = update_installed => return Ok(Some(restart)),
     }
-    Ok(())
+    Ok(None)
 }
 
 fn memory_monitor(_force_dump: Arc<AtomicBool>) {
@@ -1641,9 +1702,13 @@ pub async fn main() -> ExitCode {
 
     let mut ret_code = 0;
 
-    if let Err(error) = run_main(cli, None).await {
-        log::error!(error = %format_args!("{error:#}"));
-        ret_code = 1;
+    match run_main(cli, None, None).await {
+        Ok(None) => {}
+        Ok(Some(restart)) => return restart.run().await,
+        Err(error) => {
+            log::error!(error = %format_args!("{error:#}"));
+            ret_code = 1;
+        }
     }
 
     log::info!("Stopping easytier...");
