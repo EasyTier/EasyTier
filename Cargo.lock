@@ -2802,6 +2802,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resolv-conf",
+ "ring",
  "rstest",
  "rust-i18n",
  "rustls",
@@ -10476,8 +10477,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-websockets"
-version = "0.13.2"
-source = "git+https://github.com/EasyTier/tokio-websockets#dc9771c7c215882349c3cb328877550a3593df21"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -10487,12 +10489,9 @@ dependencies = [
  "http",
  "httparse",
  "ring",
- "rustls-pki-types",
  "simdutf8",
  "tokio",
- "tokio-rustls",
  "tokio-util",
- "webpki-roots",
 ]
 
 [[package]]
