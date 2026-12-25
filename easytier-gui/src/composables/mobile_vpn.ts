@@ -1,3 +1,4 @@
+import type { NetworkTypes } from 'easytier-frontend-lib'
 import type { MobileTunConfig } from './backend'
 import { addPluginListener } from '@tauri-apps/api/core'
 import { Utils } from 'easytier-frontend-lib'
@@ -16,7 +17,10 @@ interface vpnStatus {
   ipv4Addrs: string[]
   routes: string[]
   dns: string | null | undefined
+  allowIpv6: boolean
 }
+
+const IPV4_DEFAULT_ROUTE = '0.0.0.0/0'
 
 let vpnReconcileTimer: ReturnType<typeof setTimeout> | null = null
 const VPN_RECONCILE_INTERVAL_MS = 2000
@@ -51,6 +55,23 @@ const curVpnStatus: vpnStatus = {
   ipv4Addrs: [],
   routes: [],
   dns: undefined,
+  allowIpv6: true,
+}
+
+function shouldAllowIpv6(
+  routes: string[],
+  activeInstanceIds: string[],
+  configsById: ReadonlyMap<string, NetworkTypes.NetworkConfig>,
+) {
+  if (routes.includes(IPV4_DEFAULT_ROUTE)) {
+    return false
+  }
+  for (const instanceId of activeInstanceIds) {
+    if (configsById.get(instanceId)?.disable_ipv6) {
+      return false
+    }
+  }
+  return true
 }
 
 export function setMobileVpnTileActionHandler(
@@ -165,6 +186,7 @@ function resetVpnConfigStatus() {
   curVpnStatus.ipv4Addrs = []
   curVpnStatus.routes = []
   curVpnStatus.dns = undefined
+  curVpnStatus.allowIpv6 = true
 }
 
 function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_status>>) {
@@ -177,6 +199,7 @@ function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_statu
   curVpnStatus.ipv4Addrs = [...(status?.ipv4Addrs ?? [])]
   curVpnStatus.routes = [...(status?.routes ?? [])]
   curVpnStatus.dns = status?.dns ?? undefined
+  curVpnStatus.allowIpv6 = status?.allowIpv6 ?? true
 }
 
 async function waitVpnStatus(target_status: boolean, timeout_sec: number) {
@@ -219,6 +242,8 @@ async function doStartVpn(
   ipv4Addrs: string[],
   routes: string[],
   dns: string | undefined,
+  allowIpv6: boolean,
+  configsById: ReadonlyMap<string, NetworkTypes.NetworkConfig>,
 ) {
   if (curVpnStatus.running) {
     return
@@ -227,13 +252,14 @@ async function doStartVpn(
   vpnStartingInstanceIds = instanceIds
   vpnAttachment = null
 
-  console.log('start vpn service', ipv4Addrs, routes, dns)
+  console.log('start vpn service', ipv4Addrs, routes, dns, allowIpv6)
   const request = {
     ipv4Addrs,
     routes,
     dns,
     disallowedApplications: ['com.kkrainbow.easytier'],
     mtu: 1300,
+    allowIpv6,
   }
 
   let start_ret = await start_vpn(request)
@@ -255,10 +281,12 @@ async function doStartVpn(
   curVpnStatus.ipv4Addrs = [...ipv4Addrs]
   curVpnStatus.routes = routes
   curVpnStatus.dns = dns
+  curVpnStatus.allowIpv6 = allowIpv6
   vpnAttachedInstanceIds = [...actual.instance_ids].sort()
   if (JSON.stringify(actual.addresses) !== JSON.stringify(ipv4Addrs)
     || JSON.stringify(actual.routes) !== JSON.stringify(routes)
-    || (actual.dns ?? undefined) !== dns) {
+    || (actual.dns ?? undefined) !== dns
+    || shouldAllowIpv6(actual.routes, vpnAttachedInstanceIds, configsById) !== allowIpv6) {
     scheduleVpnReconcile(vpnReconcileGeneration, 'attachment_configuration_changed')
   }
 }
@@ -433,12 +461,15 @@ async function reconcileNetworkInstance(generation: number) {
   const sortedRoutes = [...config.routes].sort()
   const instanceIds = [...config.instance_ids].sort()
   const dns = config.dns ?? undefined
+  const configsById = new Map(instances.map(({ instanceId, config }) => [instanceId, config]))
+  const allowIpv6 = shouldAllowIpv6(sortedRoutes, instanceIds, configsById)
   // A replacement runtime needs its own attachment even with identical OS routes.
   const membersChanged = JSON.stringify(instanceIds) !== JSON.stringify(vpnAttachedInstanceIds)
   const configChanged
     = JSON.stringify(sortedIpv4Addrs) !== JSON.stringify(curVpnStatus.ipv4Addrs)
       || JSON.stringify(sortedRoutes) !== JSON.stringify(curVpnStatus.routes)
       || dns !== curVpnStatus.dns
+      || allowIpv6 !== curVpnStatus.allowIpv6
 
   if (!curVpnStatus.running || configChanged || membersChanged) {
     if (curVpnStatus.running) {
@@ -454,7 +485,7 @@ async function reconcileNetworkInstance(generation: number) {
       return
 
     try {
-      await doStartVpn(instanceIds, sortedIpv4Addrs, sortedRoutes, dns)
+      await doStartVpn(instanceIds, sortedIpv4Addrs, sortedRoutes, dns, allowIpv6, configsById)
       if (!isCurrentVpnReconcile(generation))
         await doStopVpn()
     }
