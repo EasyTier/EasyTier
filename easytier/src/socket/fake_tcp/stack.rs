@@ -48,7 +48,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::sync::broadcast;
 use tokio::time;
@@ -172,6 +172,8 @@ pub struct Socket {
     remote_mac: AtomicCell<Option<MacAddr>>,
     seq: AtomicU32,
     ack: AtomicU32,
+    seq_initialized: AtomicBool,
+    ack_initialized: AtomicBool,
     last_ack: AtomicU32,
     sends_acks: bool,
     state: AtomicCell<State>,
@@ -185,7 +187,6 @@ pub struct Socket {
 /// To close a TCP connection that is no longer needed, simply drop this object
 /// out of scope.
 impl Socket {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         shared: Arc<Shared>,
         tun: Arc<dyn Tun>,
@@ -193,7 +194,6 @@ impl Socket {
         remote_addr: SocketAddr,
         local_mac: MacAddr,
         remote_mac: Option<MacAddr>,
-        ack: Option<u32>,
         state: State,
     ) -> (Socket, flume::Sender<Bytes>) {
         let (incoming_tx, incoming_rx) = flume::bounded(MPMC_BUFFER_LEN);
@@ -208,8 +208,10 @@ impl Socket {
                 local_mac,
                 remote_mac: AtomicCell::new(remote_mac),
                 seq: AtomicU32::new(0),
-                ack: AtomicU32::new(ack.unwrap_or(0)),
-                last_ack: AtomicU32::new(ack.unwrap_or(0)),
+                ack: AtomicU32::new(0),
+                seq_initialized: AtomicBool::new(false),
+                ack_initialized: AtomicBool::new(false),
+                last_ack: AtomicU32::new(0),
                 sends_acks: false,
                 state: AtomicCell::new(state),
             },
@@ -261,7 +263,7 @@ impl Socket {
 
         // Until it gets an ACK from us, the accepting side does not know the
         // sequence number its kernel started with.
-        if self.ack.load(Ordering::Relaxed) != 0 {
+        if self.ack_initialized.load(Ordering::Relaxed) {
             self.send_ack();
         }
     }
@@ -276,17 +278,19 @@ impl Socket {
     fn update_ack(&self, new_ack: u32) {
         if !self.sends_acks {
             self.ack.store(new_ack, Ordering::Relaxed);
+            self.ack_initialized.store(true, Ordering::Relaxed);
             return;
         }
 
         // Segments can arrive out of order, and the peer's kernel still sends
-        // its own ones from the start of the connection. Zero means that
-        // nothing has been received yet.
+        // its own ones from the start of the connection. Both positions
+        // can wrap to zero, even during the handshake.
         let ack = self.ack.load(Ordering::Relaxed);
-        if ack != 0 && new_ack.wrapping_sub(ack) as i32 <= 0 {
+        if self.ack_initialized.load(Ordering::Relaxed) && new_ack.wrapping_sub(ack) as i32 <= 0 {
             return;
         }
         self.ack.store(new_ack, Ordering::Relaxed);
+        self.ack_initialized.store(true, Ordering::Relaxed);
 
         if new_ack.wrapping_sub(self.last_ack.load(Ordering::Relaxed)) >= MAX_UNACKED_LEN {
             self.send_ack();
@@ -349,10 +353,13 @@ impl Socket {
                     // its kernel started with. The first segment tells, since
                     // it acknowledges the SYN-ACK. Stateful middleboxes drop
                     // segments that are too far off.
-                    let is_seq_unknown = self.seq.load(Ordering::Relaxed) == 0;
-                    if tcp_packet.ack() && (is_seq_unknown || tcp_packet.payload().is_empty()) {
+                    if tcp_packet.ack()
+                        && (!self.seq_initialized.load(Ordering::Relaxed)
+                            || tcp_packet.payload().is_empty())
+                    {
                         self.seq
                             .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
+                        self.seq_initialized.store(true, Ordering::Relaxed);
                     }
 
                     let payload = tcp_packet.payload();
@@ -440,6 +447,8 @@ impl Socket {
                             (tcp_packet.seq_number().0 as u32).wrapping_add(1),
                             Ordering::Relaxed,
                         );
+                        self.seq_initialized.store(true, Ordering::Relaxed);
+                        self.ack_initialized.store(true, Ordering::Relaxed);
                         self.remote_mac.store(Some(src_mac));
                         self.state.store(State::Established);
                         return Some(0);
@@ -568,7 +577,6 @@ impl Stack {
             remote_addr,
             self.local_mac,
             None,
-            Some(0), // Initial ACK
             state,
         );
         assert!(stack_state.tuples.insert(tuple, incoming).is_none());
@@ -812,11 +820,15 @@ mod tests {
 
     impl Accepted {
         fn new() -> Self {
+            Self::with_state(State::Established)
+        }
+
+        fn with_state(state: State) -> Self {
             let (local_addr, remote_addr) = Self::addrs();
             let tun = Arc::new(RecordingTun::default());
             let stack = Stack::new(tun.clone(), None);
             let socket = stack
-                .try_alloc_established_socket(local_addr, remote_addr, State::Established)
+                .try_alloc_established_socket(local_addr, remote_addr, state)
                 .unwrap();
             let incoming = socket.shared.state.read().unwrap().tuples
                 [&AddrTuple::new(local_addr, remote_addr)]
@@ -837,6 +849,10 @@ mod tests {
         }
 
         fn push(&self, seq: u32, ack: u32, payload: &[u8]) {
+            self.push_with_flags(seq, ack, TCP_FLAG_ACK, payload);
+        }
+
+        fn push_with_flags(&self, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
             let (local_addr, remote_addr) = Self::addrs();
             let segment = build_tcp_packet(
                 MacAddr::default(),
@@ -845,7 +861,7 @@ mod tests {
                 local_addr,
                 seq,
                 ack,
-                TCP_FLAG_ACK,
+                flags,
                 Some(payload),
             );
             self.incoming.send(segment).unwrap();
@@ -879,6 +895,44 @@ mod tests {
             accepted.tun.take_sent(),
             [(9_000, 5_005, 5), (9_005, 5_005, 4)]
         );
+    }
+
+    #[tokio::test]
+    async fn late_data_after_wrap_preserves_both_positions() {
+        let mut accepted = Accepted::new();
+        accepted.socket.take_over_acks();
+        let start = 0xffff_fc00;
+        let payload = [1; 1024];
+        accepted.push(start, start, &payload);
+        accepted.recv().await;
+        accepted.socket.try_send(&payload).unwrap();
+        assert_eq!(accepted.tun.take_sent(), [(start, 0, 1024)]);
+
+        accepted.push(start, start, b"late");
+        accepted.recv().await;
+        accepted.socket.try_send(b"next").unwrap();
+        assert_eq!(accepted.tun.take_sent(), [(0, 0, 4)]);
+
+        // A pure ACK still synchronizes the send position.
+        accepted.push(0, 2, &[]);
+        accepted.push(0, 0, b"more");
+        accepted.recv().await;
+        accepted.socket.try_send(b"reply").unwrap();
+        assert_eq!(accepted.tun.take_sent(), [(2, 4, 5)]);
+    }
+
+    #[tokio::test]
+    async fn syn_ack_can_initialize_both_positions_to_zero() {
+        let mut active = Accepted::with_state(State::SynSent);
+        active.push_with_flags(u32::MAX, 0, TCP_FLAG_SYN | TCP_FLAG_ACK, &[]);
+        active.recv().await;
+        active.socket.take_over_acks();
+        assert_eq!(active.tun.take_sent(), [(0, 0, 0)]);
+
+        active.push(0xffff_fc00, 0xffff_fc00, b"late");
+        active.recv().await;
+        active.socket.try_send(b"next").unwrap();
+        assert_eq!(active.tun.take_sent(), [(0, 0, 4)]);
     }
 
     #[tokio::test]
