@@ -23,9 +23,10 @@ filter = 'test(tests::upnp_test) | test(common::ifcfg::netlink::tests) | test(in
 threads-required = 'num-test-threads'
 priority = 100
 
-# These assertions require a reply within 100 ms, on the first ping, or a
-# minimum measured throughput. Competing tests can delay packet processing.
+# These tests require a reply within 100 ms, a successful first ping, three
+# consecutive ping replies, or a minimum measured throughput. Competing tests
+# can delay packet processing until packets expire in the peer send queue.
 [[profile.default.overrides]]
-filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test)'
+filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test) | test(tests::credential_tests::prefer_peer_relay_)'
 threads-required = 'num-test-threads'
 priority = 100
