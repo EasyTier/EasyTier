@@ -12,6 +12,8 @@ pub mod instance;
 mod vpn_portal;
 
 pub mod common;
+#[cfg(feature = "cli")]
+pub mod update;
 #[cfg(feature = "management")]
 pub mod core;
 #[cfg(feature = "upnp")]
