@@ -1492,6 +1492,8 @@ impl NicCtx {
             tracing::error!("proxy CIDR monitor host is unavailable");
             return Ok(());
         };
+        #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+        let mut wanted = diff.current;
         if let Err(err) =
             Self::apply_route_changes(&backend, &mut cur_proxy_cidrs, diff.added, diff.removed)
                 .await
@@ -1537,32 +1539,55 @@ impl NicCtx {
                     }
                 }
 
-                // A prefix advertised while the link was down may have failed
-                // to install. There may be no further CIDR change to retry it.
+                // The CIDR monitor only publishes changes between its snapshots.
+                // Sampling live routes here could install a short-lived prefix
+                // for which the monitor will never send a withdrawal.
+                #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+                if let Some(index) = recovery_index {
+                    Self::restore_proxy_routes(&backend, index, &cur_proxy_cidrs).await;
+                    let pending = wanted.difference(&cur_proxy_cidrs).copied().collect();
+                    if let Err(err) = Self::apply_route_changes(
+                        &backend,
+                        &mut cur_proxy_cidrs,
+                        pending,
+                        Vec::new(),
+                    )
+                    .await
+                    {
+                        tracing::error!(?err, "failed to retry proxy CIDR routes");
+                    }
+                    continue;
+                }
+
                 let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
                     tracing::error!("proxy CIDR monitor host is unavailable");
                     return;
                 };
-
                 #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
-                if let Some(index) = recovery_index {
-                    // Replay only previously installed, still wanted prefixes.
-                    // New routes go through the normal ownership checks below.
-                    let mut retained = diff.current;
-                    for cidr in &diff.added {
-                        retained.remove(cidr);
-                    }
-                    Self::restore_proxy_routes(&backend, index, &retained).await;
+                {
+                    wanted = diff.current;
                 }
-
-                if let Err(err) = Self::apply_route_changes(
+                #[cfg(test)]
+                let (added, removed) = (diff.added.clone(), diff.removed.clone());
+                let result = Self::apply_route_changes(
                     &backend,
                     &mut cur_proxy_cidrs,
                     diff.added,
                     diff.removed,
                 )
-                .await
-                {
+                .await;
+                #[cfg(test)]
+                let _ = global_ctx.proxy_route_updates.send(
+                    crate::common::global_ctx::ProxyRouteUpdate {
+                        added,
+                        removed,
+                        error: result.as_ref().err().map(|err| match err {
+                            Error::IOError(e) => e.kind(),
+                            _ => io::ErrorKind::Other,
+                        }),
+                    },
+                );
+                if let Err(err) = result {
                     tracing::error!(?err, "failed to update proxy CIDR routes");
                 }
             }

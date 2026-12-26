@@ -809,11 +809,17 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
 }
 
 #[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
+#[rstest::rstest]
+#[case::dedicated(false, false)]
+#[case::shared_down(true, false)]
+#[case::shared_missing_source(true, true)]
 #[tokio::test]
 #[serial_test::serial]
-async fn dedicated_tun_reconciles_proxy_changes_while_down() {
-    use crate::{common::global_ctx::GlobalCtxEvent, proto::api::config::ConfigPatchAction};
+async fn tun_reconciles_proxy_changes(#[case] shared: bool, #[case] drop_source: bool) {
+    use crate::proto::api::config::ConfigPatchAction;
+    use crate::tunnel::common::tests::wait_for_condition_named;
 
+    let name = test_dev_name();
     let lab = ProxyLab::new();
     let ns = lab.network.namespace("source");
     let runtime = SharedTestRuntime::new();
@@ -822,7 +828,7 @@ async fn dedicated_tun_reconciles_proxy_changes_while_down() {
         "repair",
         "repair",
         Some(ns),
-        None,
+        shared.then_some(name.as_str()),
         "10.144.244.1/24",
     ));
     let config = test_config(
@@ -847,7 +853,7 @@ async fn dedicated_tun_reconciles_proxy_changes_while_down() {
     let index = tun_ifindex(ns, &dev).unwrap();
     let installed =
         |prefix: &str| ipv4_route_exists_in_ns(ns, &format!("{prefix} dev {dev} proto static"));
-    wait_for_condition(|| async { installed(existing) }, WAIT).await;
+    wait_for_condition_named(|| async { installed(existing) }, WAIT, "first route").await;
     let ip = |args: &[&str]| {
         assert!(
             Command::new("ip")
@@ -858,31 +864,80 @@ async fn dedicated_tun_reconciles_proxy_changes_while_down() {
                 .success()
         );
     };
-    let mut events = ctx.subscribe();
+    if shared {
+        ip(&["link", "set", &dev, "down"]);
+        assert!(!installed(existing));
+        if drop_source {
+            ip(&["addr", "del", "10.144.244.1/24", "dev", &dev]);
+            ip(&["link", "set", &dev, "up"]);
+        }
+        patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+
+        // A failed claim update invalidates the shared NIC. Let the
+        // supervisor bring the replacement up before checking its claims.
+        wait_for_condition_named(
+            || async {
+                tun_ifindex(ns, &dev).is_some_and(|current| current != index)
+                    && installed(existing)
+                    && installed(PROXY_CIDR)
+            },
+            WAIT,
+            "replacement NIC with both routes",
+        )
+        .await;
+        for prefix in [existing, PROXY_CIDR] {
+            assert!(ipv4_route_exists_in_ns(
+                ns,
+                &format!("{prefix} dev {dev} proto static src 10.144.244.1")
+            ));
+            let cidr = prefix.parse::<cidr::Ipv4Cidr>().unwrap();
+            let route = SharedIpv4Route::new(cidr.first_address(), cidr.network_length(), None);
+            assert_eq!(
+                shared_route_owner_count(&runtime.registry, &dev, &route).await,
+                1
+            );
+        }
+        wait_for_condition_named(
+            || async { ping_test(ns, "10.144.244.2", None).await },
+            WAIT,
+            "ping after replacement",
+        )
+        .await;
+        patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+        wait_proxy_route_absent(&source, owner.peer_id(), PROXY_CIDR).await;
+        wait_for_condition_named(
+            || async { !installed(PROXY_CIDR) && installed(existing) },
+            WAIT,
+            "withdrawal after replacement",
+        )
+        .await;
+        drop_insts(vec![source, owner]).await;
+        return;
+    }
+
+    let mut updates = ctx.proxy_route_updates.subscribe();
+    let prefix = PROXY_CIDR.parse().unwrap();
     for action in [ConfigPatchAction::Add, ConfigPatchAction::Remove] {
         ip(&["link", "set", &dev, "down"]);
         assert!(!installed(existing));
         patch_proxy_cidr(&owner, action).await;
-        // Wait for the actual CIDR notification while the device is down.
+        // A CIDR notification alone does not mean the updater has run.
         tokio::time::timeout(WAIT, async {
             loop {
-                if let GlobalCtxEvent::ProxyCidrsUpdated(added, removed) =
-                    events.recv().await.unwrap()
-                {
-                    let changed = if action == ConfigPatchAction::Add {
-                        added
-                    } else {
-                        removed
-                    };
-                    if changed.contains(&PROXY_CIDR.parse().unwrap()) {
-                        break;
-                    }
+                let update = updates.recv().await.unwrap();
+                if action == ConfigPatchAction::Add && update.added.contains(&prefix) {
+                    assert_eq!(update.added, [prefix]);
+                    assert_eq!(update.error, Some(std::io::ErrorKind::NetworkDown));
+                    break;
+                }
+                if action == ConfigPatchAction::Remove && update.removed.contains(&prefix) {
+                    assert_eq!(update.error, None);
+                    break;
                 }
             }
         })
         .await
-        .unwrap();
-        tokio::task::yield_now().await;
+        .expect("route updater did not process the change while the TUN was down");
         assert!(!installed(PROXY_CIDR));
 
         // Another interface owns the old prefix during the first recovery.
@@ -898,7 +953,7 @@ async fn dedicated_tun_reconciles_proxy_changes_while_down() {
         ]);
         ip(&["link", "set", &dev, "up"]);
         let expected = if adding { PROXY_CIDR } else { existing };
-        wait_for_condition(|| async { installed(expected) }, WAIT).await;
+        wait_for_condition_named(|| async { installed(expected) }, WAIT, expected).await;
         assert_eq!(tun_ifindex(ns, &dev), Some(index));
         assert_eq!(installed(PROXY_CIDR), adding);
         assert_eq!(installed(existing), !adding);
