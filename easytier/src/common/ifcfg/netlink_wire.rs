@@ -18,6 +18,8 @@ pub(crate) const NLMSG_ERROR: u16 = 2;
 pub(crate) const NLMSG_DONE: u16 = 3;
 pub(crate) const RTM_NEWADDR: u16 = 20;
 pub(crate) const RTM_DELADDR: u16 = 21;
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
+pub(crate) const RTM_GETADDR: u16 = 22;
 pub(crate) const RTM_NEWROUTE: u16 = 24;
 pub(crate) const RTM_DELROUTE: u16 = 25;
 pub(crate) const RTM_GETROUTE: u16 = 26;
@@ -32,6 +34,12 @@ const NLA_TYPE_MASK: u16 = 0x3fff;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const IFA_BROADCAST: u16 = 4;
+const IFA_CACHEINFO: u16 = 6;
+const IFA_FLAGS: u16 = 8;
+
+const IFA_F_DADFAILED: u32 = 0x08;
+const IFA_F_DEPRECATED: u32 = 0x20;
+const IFA_F_TENTATIVE: u32 = 0x40;
 
 const RTA_DST: u16 = 1;
 const RTA_SRC: u16 = 2;
@@ -268,8 +276,17 @@ pub(crate) trait NetlinkDecode: Sized {
 pub(crate) struct AddressMessage {
     family: u8,
     prefix_len: u8,
+    flags: u8,
+    scope: u8,
     ifindex: u32,
     attributes: Vec<Attribute>,
+}
+
+/// Remaining lifetimes from `IFA_CACHEINFO`, in seconds; `u32::MAX` means forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AddressCacheInfo {
+    pub(crate) preferred: u32,
+    pub(crate) valid: u32,
 }
 
 impl AddressMessage {
@@ -277,6 +294,8 @@ impl AddressMessage {
         Self {
             family,
             prefix_len,
+            flags: 0,
+            scope: 0,
             ifindex,
             attributes: vec![Attribute::new(IFA_ADDRESS, ip_bytes(address))],
         }
@@ -297,9 +316,89 @@ impl AddressMessage {
 
 impl NetlinkEncode for AddressMessage {
     fn write_to(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
-        bytes.extend_from_slice(&[self.family, self.prefix_len, 0, 0]);
+        bytes.extend_from_slice(&[self.family, self.prefix_len, self.flags, self.scope]);
         bytes.extend_from_slice(&self.ifindex.to_ne_bytes());
         write_attributes(&self.attributes, bytes)
+    }
+}
+
+#[cfg_attr(not(feature = "public-ipv6-provider"), allow(dead_code))]
+impl AddressMessage {
+    pub(crate) fn dump_header(family: u8) -> Vec<u8> {
+        let mut bytes = vec![family, 0, 0, 0];
+        bytes.extend_from_slice(&0_u32.to_ne_bytes());
+        bytes
+    }
+
+    pub(crate) fn family(&self) -> u8 {
+        self.family
+    }
+
+    pub(crate) fn ifindex(&self) -> u32 {
+        self.ifindex
+    }
+
+    pub(crate) fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    fn attribute(&self, kind: u16) -> Option<&Attribute> {
+        self.attributes
+            .iter()
+            .find(|attribute| attribute.kind & NLA_TYPE_MASK == kind)
+    }
+
+    /// The interface address: `IFA_LOCAL` when present (point-to-point links),
+    /// otherwise `IFA_ADDRESS`, matching iproute2.
+    pub(crate) fn address(&self) -> Option<IpAddr> {
+        self.attribute(IFA_LOCAL)
+            .or_else(|| self.attribute(IFA_ADDRESS))
+            .and_then(|attribute| parse_ip(self.family, &attribute.value))
+    }
+
+    /// Address flags; `IFA_FLAGS` carries the full 32-bit set when present.
+    pub(crate) fn flags(&self) -> u32 {
+        self.attribute(IFA_FLAGS)
+            .and_then(|attribute| read_u32(&attribute.value).ok())
+            .unwrap_or(self.flags.into())
+    }
+
+    pub(crate) fn is_deprecated(&self) -> bool {
+        self.flags() & IFA_F_DEPRECATED != 0
+    }
+
+    pub(crate) fn is_tentative(&self) -> bool {
+        self.flags() & IFA_F_TENTATIVE != 0
+    }
+
+    pub(crate) fn is_dad_failed(&self) -> bool {
+        self.flags() & IFA_F_DADFAILED != 0
+    }
+
+    pub(crate) fn cache_info(&self) -> Option<AddressCacheInfo> {
+        let value = &self.attribute(IFA_CACHEINFO)?.value;
+        Some(AddressCacheInfo {
+            preferred: read_u32(value).ok()?,
+            valid: read_u32(value.get(4..)?).ok()?,
+        })
+    }
+}
+
+impl NetlinkDecode for AddressMessage {
+    const MESSAGE_TYPE: u16 = RTM_NEWADDR;
+
+    fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < 8 {
+            return Err(invalid_data("truncated address message"));
+        }
+        Ok(Self {
+            family: bytes[0],
+            prefix_len: bytes[1],
+            flags: bytes[2],
+            scope: bytes[3],
+            ifindex: read_u32(&bytes[4..])?,
+            attributes: parse_attributes(&bytes[8..])?,
+        })
     }
 }
 
@@ -707,6 +806,91 @@ mod tests {
         assert_eq!(decoded.ifindex(), 9);
         assert!(decoded.is_proxy());
         assert_eq!(decoded.destination(), message.destination());
+    }
+
+    fn ipv6_address_message_bytes(
+        ifindex: u32,
+        prefix_len: u8,
+        header_flags: u8,
+        attributes: &[Attribute],
+    ) -> Vec<u8> {
+        let mut bytes = vec![
+            libc::AF_INET6 as u8,
+            prefix_len,
+            header_flags,
+            libc::RT_SCOPE_UNIVERSE,
+        ];
+        bytes.extend_from_slice(&ifindex.to_ne_bytes());
+        write_attributes(attributes, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn cache_info_attribute(preferred: u32, valid: u32) -> Attribute {
+        let mut value = Vec::new();
+        for field in [preferred, valid, 100, 200] {
+            value.extend_from_slice(&field.to_ne_bytes());
+        }
+        Attribute::new(IFA_CACHEINFO, value)
+    }
+
+    #[test]
+    fn address_parser_reads_ipv6_lifetimes_and_flags() {
+        let address: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let bytes = ipv6_address_message_bytes(
+            3,
+            64,
+            IFA_F_DEPRECATED as u8,
+            &[
+                Attribute::new(IFA_ADDRESS, address.octets().to_vec()),
+                cache_info_attribute(0, 3600),
+                Attribute::new(IFA_FLAGS, (IFA_F_DEPRECATED | 0x100).to_ne_bytes().to_vec()),
+            ],
+        );
+
+        let message = AddressMessage::from_bytes(&bytes).unwrap();
+        assert_eq!(message.family(), libc::AF_INET6 as u8);
+        assert_eq!(message.ifindex(), 3);
+        assert_eq!(message.prefix_len(), 64);
+        assert_eq!(message.address(), Some(IpAddr::V6(address)));
+        assert!(message.is_deprecated());
+        assert!(!message.is_tentative());
+        assert!(!message.is_dad_failed());
+        assert_eq!(message.flags(), IFA_F_DEPRECATED | 0x100);
+        assert_eq!(
+            message.cache_info(),
+            Some(AddressCacheInfo {
+                preferred: 0,
+                valid: 3600,
+            })
+        );
+        assert_eq!(encode(&message), bytes);
+    }
+
+    #[test]
+    fn address_parser_falls_back_to_header_flags_and_prefers_local() {
+        let peer: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let local: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let bytes = ipv6_address_message_bytes(
+            5,
+            128,
+            (IFA_F_TENTATIVE | IFA_F_DADFAILED) as u8,
+            &[
+                Attribute::new(IFA_ADDRESS, peer.octets().to_vec()),
+                Attribute::new(IFA_LOCAL, local.octets().to_vec()),
+            ],
+        );
+
+        let message = AddressMessage::from_bytes(&bytes).unwrap();
+        assert_eq!(message.address(), Some(IpAddr::V6(local)));
+        assert!(message.is_tentative());
+        assert!(message.is_dad_failed());
+        assert!(!message.is_deprecated());
+        assert_eq!(message.cache_info(), None);
+    }
+
+    #[test]
+    fn address_parser_rejects_truncated_header() {
+        assert!(AddressMessage::from_bytes(&[libc::AF_INET6 as u8, 64, 0, 0]).is_err());
     }
 
     #[test]
