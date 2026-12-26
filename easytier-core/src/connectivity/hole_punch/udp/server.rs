@@ -136,7 +136,7 @@ where
     }
 
     fn busy_signal_error() -> UdpHolePunchSignalError {
-        UdpHolePunchSignalError::RemoteRejected("sym punch lock is busy".into())
+        UdpHolePunchSignalError::RemoteRejected(super::runtime::SYM_PUNCH_BUSY.into())
     }
 
     fn anyhow_to_signal_error(error: anyhow::Error) -> UdpHolePunchSignalError {
