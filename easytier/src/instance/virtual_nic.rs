@@ -99,7 +99,16 @@ impl Stream for TunStream {
         ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
 
         match ret {
-            Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
+            Ok(_) => {
+                let mut packet = ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC);
+                // Platforms that prepend packet information keep their own layout.
+                if !*self_mut.has_packet_info
+                    && let Some(ip_len) = ip_packet_len(packet.payload())
+                {
+                    packet.truncate_payload(ip_len);
+                }
+                Poll::Ready(Some(Ok(packet)))
+            }
             Err(err) => {
                 tracing::error!("tun stream error: {:?}", err);
                 Poll::Ready(None)
@@ -150,6 +159,41 @@ fn infer_proto(buf: &[u8]) -> PacketProtocol {
         4 => PacketProtocol::IPv4,
         6 => PacketProtocol::IPv6,
         _ => PacketProtocol::Other,
+    }
+}
+
+/// Returns the IP packet length carried by `buf`, excluding any trailing
+/// link-layer padding.
+///
+/// Linux keeps the Ethernet minimum-frame padding when a short packet is
+/// forwarded through the flow offload fast path, so a packet read from a TUN
+/// device can be longer than the length declared in its IP header.
+fn ip_packet_len(buf: &[u8]) -> Option<usize> {
+    match buf.first()? >> 4 {
+        4 => {
+            if buf.len() < 20 {
+                return None;
+            }
+            let header_len = usize::from(buf[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if header_len < 20 || total_len < header_len || total_len > buf.len() {
+                return None;
+            }
+            Some(total_len)
+        }
+        6 => {
+            if buf.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+            // A zero payload length is a jumbogram, which a TUN read cannot carry.
+            if payload_len == 0 {
+                return None;
+            }
+            let total_len = 40 + payload_len;
+            (total_len <= buf.len()).then_some(total_len)
+        }
+        _ => None,
     }
 }
 
@@ -1760,7 +1804,7 @@ impl NicCtx {
 mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
-    use super::{NicCtx, VirtualNic};
+    use super::{NicCtx, VirtualNic, ip_packet_len};
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {
@@ -1780,6 +1824,37 @@ mod tests {
             assert_eq!(NicCtx::virtual_nic_config(&global_ctx).mtu(), expected);
             assert_eq!(global_ctx.get_flags().mtu, 1380);
         }
+    }
+
+    #[test]
+    fn ip_packet_len_ignores_trailing_padding() {
+        let mut ipv4 = vec![0u8; 20];
+        ipv4[0] = 0x45;
+        ipv4[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(ip_packet_len(&ipv4), Some(20));
+
+        // Flow offload keeps the Ethernet minimum-frame padding on short packets.
+        let mut padded_v4 = ipv4.clone();
+        padded_v4.extend_from_slice(&[0u8; 8]);
+        assert_eq!(ip_packet_len(&padded_v4), Some(20));
+        assert_eq!(ip_packet_len(&padded_v4[..19]), None);
+
+        let mut ipv6 = vec![0u8; 48];
+        ipv6[0] = 0x60;
+        ipv6[4..6].copy_from_slice(&8u16.to_be_bytes());
+        assert_eq!(ip_packet_len(&ipv6), Some(48));
+
+        let mut padded_v6 = ipv6.clone();
+        padded_v6.extend_from_slice(&[0u8; 8]);
+        assert_eq!(ip_packet_len(&padded_v6), Some(48));
+
+        // payload_len == 0 is a jumbogram, which a TUN read cannot carry.
+        let mut jumbogram = vec![0u8; 64];
+        jumbogram[0] = 0x60;
+        assert_eq!(ip_packet_len(&jumbogram), None);
+
+        assert_eq!(ip_packet_len(&[]), None);
+        assert_eq!(ip_packet_len(&[0x70; 20]), None);
     }
 
     #[cfg(target_os = "windows")]

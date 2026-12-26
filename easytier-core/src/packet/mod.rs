@@ -836,6 +836,17 @@ impl ZCPacket {
         self.inner.len()
     }
 
+    /// Drops trailing payload bytes beyond `len`.
+    ///
+    /// A packet read from a host TUN device may carry trailing bytes that are
+    /// not part of the IP packet (e.g. the Ethernet minimum-frame padding that
+    /// the Linux flow offload fast path leaves on the skb), so the host
+    /// adapter trims the payload down to the IP packet before forwarding it.
+    pub fn truncate_payload(&mut self, len: usize) {
+        let new_len = (self.payload_offset() + len).min(self.inner.len());
+        self.inner.truncate(new_len);
+    }
+
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.for_each_packet_mut(|packet| {
             let payload_len = packet.payload_len();
@@ -1031,6 +1042,19 @@ mod tests {
             let bytes = self.bytes_from_offset(offset)?;
             TCPTunnelHeader::ref_from_prefix(bytes)
         }
+    }
+
+    #[test]
+    fn truncate_payload_drops_trailing_bytes() {
+        let mut packet = ZCPacket::new_with_payload(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(packet.payload_len(), 6);
+
+        packet.truncate_payload(3);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+
+        // Asking for a longer payload keeps the packet unchanged.
+        packet.truncate_payload(10);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
     }
 
     #[cfg(feature = "aes-gcm")]
