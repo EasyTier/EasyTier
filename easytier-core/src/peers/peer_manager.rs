@@ -1559,6 +1559,12 @@ impl PeerManagerCore {
         self.traffic_metrics.clone()
     }
 
+    pub(crate) fn proxy_cidr_revision(&self) -> Option<u64> {
+        self.route_algo_inst
+            .ospf_route()
+            .map(|route| route.proxy_cidr_revision())
+    }
+
     pub fn get_route(&self) -> ArcRoute {
         self.route.clone()
     }
@@ -3666,6 +3672,15 @@ mod tests {
     };
 
     impl PeerManagerCore {
+        #[cfg(feature = "proxy-cidr-monitor")]
+        pub(crate) fn for_cidr_monitor_test() -> (Arc<Self>, Arc<PeerRoute>, CoreRuntimeConfigStore)
+        {
+            let manager = build_portable_for_test(portable_runtime_config("cidr-monitor")).unwrap();
+            let route = manager.route_algo_inst.ospf_route().unwrap();
+            let runtime = manager.runtime_config.clone();
+            (Arc::new(manager), route, runtime)
+        }
+
         pub(crate) fn new_portable_for_test(
             config: PortablePeerManagerConfig,
             nic_channel: HostPacketSender,

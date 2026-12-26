@@ -96,6 +96,12 @@ pub struct GlobalCtx {
 
     event_bus: EventBus,
     #[cfg(test)]
+    pub(crate) route_gate: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) recovery_complete: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) static_ipv4_gate: tokio::sync::Mutex<()>,
+    #[cfg(test)]
     pub(crate) proxy_route_updates: tokio::sync::broadcast::Sender<ProxyRouteUpdate>,
 
     cached_ipv4: AtomicCell<Option<cidr::Ipv4Inet>>,
@@ -212,6 +218,12 @@ impl GlobalCtx {
             network,
 
             event_bus,
+            #[cfg(test)]
+            route_gate: Default::default(),
+            #[cfg(test)]
+            recovery_complete: Default::default(),
+            #[cfg(test)]
+            static_ipv4_gate: Default::default(),
             #[cfg(test)]
             proxy_route_updates: tokio::sync::broadcast::channel(16).0,
             cached_ipv4: AtomicCell::new(ipv4),

@@ -1250,6 +1250,8 @@ impl NicCtx {
             let mut delay = PERIOD;
             loop {
                 tokio::time::sleep(delay).await;
+                #[cfg(test)]
+                let _permit = ctx.static_ipv4_gate.lock().await;
                 if ctx.get_ipv4() != Some(ip) || ctx.config.get_dhcp() {
                     break;
                 }
@@ -1487,13 +1489,14 @@ impl NicCtx {
                 .ok()
         };
 
-        // Initial sync: get current proxy_cidrs state and apply routes
-        let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
+        #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+        let initial = packet_plane.published_proxy_cidr_diff(&cur_proxy_cidrs);
+        #[cfg(not(all(target_os = "linux", feature = "linux-netlink", not(mobile))))]
+        let initial = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await;
+        let Some(diff) = initial else {
             tracing::error!("proxy CIDR monitor host is unavailable");
             return Ok(());
         };
-        #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
-        let mut wanted = diff.current;
         if let Err(err) =
             Self::apply_route_changes(&backend, &mut cur_proxy_cidrs, diff.added, diff.removed)
                 .await
@@ -1524,7 +1527,10 @@ impl NicCtx {
                 let event = Some(event_receiver.recv().await);
                 if let Some(event) = event {
                     match event {
-                        Ok(GlobalCtxEvent::ProxyCidrsUpdated(_, _)) => {}
+                        Ok(GlobalCtxEvent::ProxyCidrsUpdated(_, _)) => {
+                            #[cfg(test)]
+                            drop(global_ctx.route_gate.lock().await);
+                        }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             tracing::debug!("event bus closed, stopping proxy_cidrs route updater");
@@ -1539,33 +1545,23 @@ impl NicCtx {
                     }
                 }
 
-                // The CIDR monitor only publishes changes between its snapshots.
-                // Sampling live routes here could install a short-lived prefix
-                // for which the monitor will never send a withdrawal.
+                // Live peer routes can change twice between two samples.
+                // Use the monitor's set for notifications, lag and recovery.
                 #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
-                if let Some(index) = recovery_index {
-                    Self::restore_proxy_routes(&backend, index, &cur_proxy_cidrs).await;
-                    let pending = wanted.difference(&cur_proxy_cidrs).copied().collect();
-                    if let Err(err) = Self::apply_route_changes(
-                        &backend,
-                        &mut cur_proxy_cidrs,
-                        pending,
-                        Vec::new(),
-                    )
-                    .await
-                    {
-                        tracing::error!(?err, "failed to retry proxy CIDR routes");
-                    }
-                    continue;
-                }
-
-                let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
+                let state = packet_plane.published_proxy_cidr_diff(&cur_proxy_cidrs);
+                #[cfg(not(all(target_os = "linux", feature = "linux-netlink", not(mobile))))]
+                let state = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await;
+                let Some(diff) = state else {
                     tracing::error!("proxy CIDR monitor host is unavailable");
                     return;
                 };
                 #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
-                {
-                    wanted = diff.current;
+                if let Some(index) = recovery_index {
+                    let retained = cur_proxy_cidrs
+                        .intersection(&diff.current)
+                        .copied()
+                        .collect();
+                    Self::restore_proxy_routes(&backend, index, &retained).await;
                 }
                 #[cfg(test)]
                 let (added, removed) = (diff.added.clone(), diff.removed.clone());
@@ -1576,6 +1572,10 @@ impl NicCtx {
                     diff.removed,
                 )
                 .await;
+                #[cfg(all(test, target_os = "linux", feature = "linux-netlink", not(mobile)))]
+                if recovery_index.is_some() {
+                    global_ctx.recovery_complete.notify_waiters();
+                }
                 #[cfg(test)]
                 let _ = global_ctx.proxy_route_updates.send(
                     crate::common::global_ctx::ProxyRouteUpdate {
