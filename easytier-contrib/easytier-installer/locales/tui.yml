@@ -1,0 +1,280 @@
+_version: 2
+overview:
+  en: "Overview"
+  zh-CN: "概览"
+actions_short:
+  en: "Actions"
+  zh-CN: "操作"
+install_service:
+  en: "Install service"
+  zh-CN: "安装系统服务"
+files_short:
+  en: "Extract only"
+  zh-CN: "仅解压文件"
+uninstall:
+  en: "Uninstall"
+  zh-CN: "卸载"
+manage_short:
+  en: "Networks"
+  zh-CN: "网络"
+upgrade:
+  en: "Upgrade"
+  zh-CN: "升级 / 换版本"
+review:
+  en: "Review changes"
+  zh-CN: "查看变更"
+history:
+  en: "Run history"
+  zh-CN: "执行记录"
+preflight:
+  en: "Preflight"
+  zh-CN: "自检详情"
+switch_target:
+  en: "Switch target"
+  zh-CN: "切换安装"
+along:
+  en: "Install alongside"
+  zh-CN: "并存安装"
+proxy_short:
+  en: "Proxy settings"
+  zh-CN: "代理设置"
+more_actions:
+  en: "More"
+  zh-CN: "更多"
+last_run:
+  en: "Last run"
+  zh-CN: "上次执行"
+pending_short:
+  en: "pending"
+  zh-CN: "待应用"
+in_memory:
+  en: "In memory only"
+  zh-CN: "尚未写盘"
+not_installed:
+  en: "Not installed"
+  zh-CN: "未安装"
+unknown:
+  en: "Unknown"
+  zh-CN: "未知"
+auto_short:
+  en: "Auto"
+  zh-CN: "自启"
+privileged:
+  en: "Administrator"
+  zh-CN: "管理员权限"
+peers:
+  en: "peers"
+  zh-CN: "个对端"
+peer_state:
+  en: "Peers / state"
+  zh-CN: "连接概况"
+not_created:
+  en: "Not created"
+  zh-CN: "尚未创建"
+rpc_unknown:
+  en: "No RPC data"
+  zh-CN: "RPC 不可用"
+stale:
+  en: "Last"
+  zh-CN: "上次"
+ago:
+  en: "ago"
+  zh-CN: "前采样"
+on_disk:
+  en: "On disk"
+  zh-CN: "磁盘"
+name_short:
+  en: "Name"
+  zh-CN: "名称"
+virtual_ip:
+  en: "Virtual IP"
+  zh-CN: "当前虚拟 IP"
+details:
+  en: "Details"
+  zh-CN: "详情"
+edit_row:
+  en: "Edit network"
+  zh-CN: "编辑网络"
+restore_row:
+  en: "Undo delete"
+  zh-CN: "撤销删除"
+undo_toggle:
+  en: "Undo toggle"
+  zh-CN: "撤销启停"
+undo_add:
+  en: "Undo add"
+  zh-CN: "撤销新增"
+staged:
+  en: "Staged in memory. Press a to review."
+  zh-CN: "已暂存。按 a 查看变更。"
+unsaved:
+  en: "Keep editing or discard your unsaved work?"
+  zh-CN: "有未应用的修改，继续编辑还是放弃？"
+continue_edit:
+  en: "Keep editing"
+  zh-CN: "继续编辑"
+discard_exit:
+  en: "Discard and quit"
+  zh-CN: "放弃并退出"
+drop_form:
+  en: "Discard this edit"
+  zh-CN: "放弃本次编辑"
+nothing_pending:
+  en: "No changes to apply."
+  zh-CN: "没有待应用的变更。"
+resolve_first:
+  en: "Apply pending changes first or discard and reload."
+  zh-CN: "请先应用待办，或放弃草稿并重新加载。"
+discard_reload:
+  en: "Discard and reload"
+  zh-CN: "放弃草稿并重新加载"
+reload_help:
+  en: "Check the target and reload if its configuration changed."
+  zh-CN: "请检查目标。若配置已变化，请重新加载。"
+retry_help:
+  en: "Draft retained. Review the files before retrying."
+  zh-CN: "草稿已保留，请核对文件后再试。"
+check_history:
+  en: "Check the interrupted run and recovery files before continuing."
+  zh-CN: "请先检查中断任务的执行记录和恢复文件，再继续操作。"
+need_version:
+  en: "Select a version before installation."
+  zh-CN: "请先选择安装版本。"
+apply:
+  en: "Apply changes"
+  zh-CN: "应用变更"
+undo:
+  en: "Undo selected"
+  zh-CN: "撤销选中项"
+diff:
+  en: "Changes   PgUp/PgDn"
+  zh-CN: "展开差异   PgUp/PgDn"
+risk:
+  en: "! Restart once. All networks disconnect briefly. SSH may need another route. Observe for 6 s and roll back on failure."
+  zh-CN: "! 统一重启一次，其他网络也会中断几秒。经停用网络的 SSH 需换路径重连。观察 6 秒，失败自动回滚。"
+stop_risk:
+  en: "! Stop the service. All networks and SSH through them will disconnect."
+  zh-CN: "! 将停服，所有网络及经此服务的 SSH 都将断开。"
+ssh_remove:
+  en: "! SSH through this service will disconnect. Keep another route. Unrelated files and exported backups stay intact."
+  zh-CN: "! 经此服务的 SSH 会断开，请保留其他入口。无关文件和已导出的外部备份不受影响。"
+stable:
+  en: "Release (latest)"
+  zh-CN: "Release 最新稳定版"
+nightly_short:
+  en: "Nightly"
+  zh-CN: "Nightly 每日构建"
+pre_short:
+  en: "Pre-release"
+  zh-CN: "Pre-release 测试版"
+local_zip:
+  en: "Local zip"
+  zh-CN: "本地 zip"
+custom_url:
+  en: "Custom URL"
+  zh-CN: "自定义 URL"
+metadata_only:
+  en: "Only metadata is loaded before confirmation."
+  zh-CN: "确认应用前只查询元数据，不下载 zip。"
+local_trust:
+  en: "Use only trusted archives and URLs."
+  zh-CN: "仅选择可信的安装包与地址。"
+direct:
+  en: "GitHub direct"
+  zh-CN: "GitHub 直连"
+loading:
+  en: "Loading metadata…"
+  zh-CN: "正在查询元数据…"
+busy:
+  en: "Waiting for previous requests. Try again shortly."
+  zh-CN: "正在等待之前的查询结束，请稍后重试。"
+use_version:
+  en: "Use this version"
+  zh-CN: "选用此版本"
+refreshing:
+  en: "Refreshing service and peer status…"
+  zh-CN: "正在刷新服务和对端状态…"
+no_terminal:
+  en: "A full terminal is required. Try easytier-installer --help or status."
+  zh-CN: "需要支持光标定位的终端。请使用 easytier-installer --help 或 status。"
+resize:
+  en: "Resize to 60x18 or larger."
+  zh-CN: "请放大终端至 60×18 或更大。"
+keys:
+  en: "Keyboard help"
+  zh-CN: "按键帮助"
+home_keys:
+  en: "Enter Open   Tab Focus   a Review   r Refresh   ? Help   q Quit"
+  zh-CN: "Enter 打开   Tab 切换   a 查看变更   r 刷新   ? 帮助   q 退出"
+popup_keys:
+  en: "Up/Down Select   Enter Accept   Esc Cancel"
+  zh-CN: "上下选择   Enter 确认   Esc 取消"
+net_keys:
+  en: "Enter Actions   n Add   Tab Focus   a Review   Esc Back"
+  zh-CN: "Enter 操作   n 新增   Tab 切换   a 预览   Esc 返回"
+form_keys:
+  en: "Up/Down Move   Left/Right Switch   Enter Edit   Esc Cancel"
+  zh-CN: "上下移动   左右切换   Enter 编辑或接受   Esc 取消"
+review_keys:
+  en: "Up/Down Changes   Tab Buttons   Enter Select   Esc Back"
+  zh-CN: "上下查看差异   Tab 切换按钮   Enter 选择   Esc 返回"
+remove_keys:
+  en: "Up/Down Choose   PgUp/PgDn Files   Enter Continue   Esc Cancel"
+  zh-CN: "上下选择   PgUp/PgDn 清单   Enter 继续   Esc 取消"
+nav_help:
+  en: "Arrows or j/k select. Tab moves focus. Esc goes back."
+  zh-CN: "方向键或 j/k 选择，Tab 切换焦点，Esc 返回。"
+edit_help:
+  en: "Enter edits a field. Esc cancels one field. Ctrl+C requests exit."
+  zh-CN: "Enter 编辑，Esc 取消当前字段，Ctrl+C 请求退出。"
+stage_help:
+  en: "n adds a network. a previews. Changes stay in memory until applied."
+  zh-CN: "n 新增，a 预览。应用前变更只保留在内存里。"
+peer_help:
+  en: "Peer counts include relays. Unknown RPC data is not zero peers."
+  zh-CN: "对端数含中继。RPC 未知不代表没有对端。"
+run_help:
+  en: "An accepted task continues locally after you disconnect."
+  zh-CN: "本机受理后，关闭界面或断线不会中止执行。"
+fetch_zip:
+  en: "Prepare archive"
+  zh-CN: "准备安装包"
+hash_zip:
+  en: "Verify SHA256"
+  zh-CN: "核对 SHA256"
+extract_zip:
+  en: "Extract and check version"
+  zh-CN: "解压并检查版本"
+handing_off:
+  en: "Waiting for local acceptance. Do not resubmit."
+  zh-CN: "正在确认本机受理状态，请勿重复提交。"
+keep_watching:
+  en: "Keep watching"
+  zh-CN: "继续查看"
+detach:
+  en: "Leave while the task continues"
+  zh-CN: "离开界面，任务继续"
+log:
+  en: "Event log"
+  zh-CN: "日志"
+following:
+  en: "Following"
+  zh-CN: "跟随最新"
+paused:
+  en: "Paused"
+  zh-CN: "已暂停跟随"
+watch_keys:
+  en: "PgUp/PgDn Log   End Follow   Tab View   q Leave   ? Help"
+  zh-CN: "PgUp/PgDn 日志   End 跟随   Tab 视图   q 离开   ? 帮助"
+result_keys:
+  en: "Enter Overview   PgUp/PgDn Log   Tab View   q Quit"
+  zh-CN: "Enter 返回概览   PgUp/PgDn 日志   Tab 视图   q 退出"
+tcp_shared:
+  en: "Shared TCP listeners may prevent a network from starting. Use distinct ports or Client only in Advanced."
+  zh-CN: "共享 TCP 监听端口可能导致部分网络启动失败。请在高级选项里分配不同端口，或设为不监听。"
+next_page:
+  en: "PgDown / Enter to read more   Esc Cancel"
+  zh-CN: "PgDown / Enter 继续阅读   Esc 取消"
+one_peer:
+  en: "peer"
+  zh-CN: "个对端"
