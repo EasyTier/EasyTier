@@ -843,7 +843,7 @@ impl ZCPacket {
     /// the Linux flow offload fast path leaves on the skb), so the host
     /// adapter trims the payload down to the IP packet before forwarding it.
     pub fn truncate_payload(&mut self, len: usize) {
-        let new_len = (self.payload_offset() + len).min(self.inner.len());
+        let new_len = self.payload_offset().saturating_add(len).min(self.inner.len());
         self.inner.truncate(new_len);
     }
 
@@ -1052,8 +1052,11 @@ mod tests {
         packet.truncate_payload(3);
         assert_eq!(packet.payload(), &[1, 2, 3]);
 
-        // Asking for a longer payload keeps the packet unchanged.
+        // Asking for a longer payload keeps the packet unchanged, even when
+        // the addition of the payload offset would overflow.
         packet.truncate_payload(10);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+        packet.truncate_payload(usize::MAX);
         assert_eq!(packet.payload(), &[1, 2, 3]);
     }
 
