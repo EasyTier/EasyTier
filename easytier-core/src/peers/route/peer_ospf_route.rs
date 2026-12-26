@@ -18,9 +18,8 @@ use ordered_hash_map::OrderedHashMap;
 use parking_lot::{RwLock, lock_api::RwLockUpgradableReadGuard};
 use petgraph::{
     Directed,
-    algo::dijkstra,
-    graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences, VisitMap, Visitable},
+    graph::{EdgeReference, Graph, NodeIndex},
+    visit::{EdgeRef, VisitMap, Visitable},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -152,6 +151,33 @@ pub struct OspfPeerConnInfo {
     pub connected_peers: BTreeSet<PeerId>,
 }
 
+/// Finds the position of every member in `sorted`, a strictly ascending list.
+///
+/// Both sides are ordered, so each search resumes from the previous position. It
+/// costs one comparison per member when most of `sorted` is present and stays
+/// logarithmic when members are sparse.
+fn locate_in_sorted<'a>(
+    sorted: &'a [PeerId],
+    members: &'a BTreeSet<PeerId>,
+) -> impl Iterator<Item = (PeerId, Option<usize>)> + 'a {
+    let mut start = 0;
+    members.iter().map(move |&member| {
+        let mut end = start;
+        let mut step = 1;
+        while end < sorted.len() && sorted[end] < member {
+            start = end + 1;
+            end += step;
+            step *= 2;
+        }
+        let end = end.min(sorted.len());
+        start += sorted[start..end].partition_point(|peer_id| *peer_id < member);
+        (
+            member,
+            (sorted.get(start) == Some(&member)).then_some(start),
+        )
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct OspfRouteSnapshot {
     pub peer_infos: Vec<OspfPeerInfo>,
@@ -195,7 +221,6 @@ impl OspfRouteSnapshotLookup<'_> {
 }
 
 type PeerGraph = Graph<PeerId, u64, Directed>;
-type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OspfNextHopInfo {
@@ -320,17 +345,20 @@ impl OspfRouteTable {
         cost_calc: &T,
     ) -> (PeerGraph, NodeIndex) {
         let mut graph = PeerGraph::with_capacity(snapshot.peer_infos.len(), 0);
-        let mut peer_id_to_node_index =
-            PeerIdToNodeIdxMap::with_capacity(snapshot.peer_infos.len());
-        for entry in &snapshot.peer_infos {
-            if entry.info.version != 0 {
-                peer_id_to_node_index.insert(entry.peer_id, graph.add_node(entry.peer_id));
-            }
-        }
+        let mut nodes: Vec<(PeerId, NodeIndex)> = snapshot
+            .peer_infos
+            .iter()
+            .filter(|entry| entry.info.version != 0)
+            .map(|entry| (entry.peer_id, graph.add_node(entry.peer_id)))
+            .collect();
+        nodes.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+        let (node_peer_ids, node_indexes): (Vec<PeerId>, Vec<NodeIndex>) =
+            nodes.into_iter().unzip();
 
-        let Some(&start_node_idx) = peer_id_to_node_index.get(&my_peer_id) else {
+        let Ok(start_pos) = node_peer_ids.binary_search(&my_peer_id) else {
             return (graph, NodeIndex::end());
         };
+        let start_node_idx = node_indexes[start_pos];
 
         let mut discovered = graph.visit_map();
         discovered.visit(start_node_idx);
@@ -360,10 +388,12 @@ impl OspfRouteTable {
             } else {
                 0
             };
-            for &dst_peer_id in &connections.connected_peers {
-                let Some(&dst) = peer_id_to_node_index.get(&dst_peer_id) else {
+            for (dst_peer_id, pos) in locate_in_sorted(&node_peer_ids, &connections.connected_peers)
+            {
+                let Some(pos) = pos else {
                     continue;
                 };
+                let dst = node_indexes[pos];
                 if discovered.visit(dst) {
                     pending.push(dst);
                 }
@@ -431,42 +461,19 @@ impl OspfRouteTable {
             );
             return;
         }
-        let normalize_edge_cost = |e: petgraph::graph::EdgeReference<u64>| {
-            *e.weight() / AVOID_RELAY_COST * AVOID_RELAY_COST + 1
-        };
+        let normalize_edge_cost =
+            |e: EdgeReference<u64>| *e.weight() / AVOID_RELAY_COST * AVOID_RELAY_COST + 1;
         // Step 1: first Dijkstra, compute shortest hop count.
-        let path_len_map = dijkstra(graph, *start_node, None, normalize_edge_cost);
+        let path_len =
+            dijkstra_with_first_hop(graph, *start_node, |e| Some(normalize_edge_cost(e)));
 
-        // Step 2: build subgraph containing only shortest-hop and AVOID RELAY edges.
-        let mut subgraph: PeerGraph = PeerGraph::new();
-        let mut start_node_idx = None;
-        for (node_idx, peer_id) in graph.node_references() {
-            let new_node_idx = subgraph.add_node(*peer_id);
-            if node_idx == *start_node {
-                start_node_idx = Some(new_node_idx);
-            }
-        }
-
-        for edge in graph.edge_references() {
-            let (src, tgt) = graph.edge_endpoints(edge.id()).unwrap();
-            let Some(src_path_len) = path_len_map.get(&src) else {
-                continue;
-            };
-            let Some(tgt_path_len) = path_len_map.get(&tgt) else {
-                continue;
-            };
-            if *src_path_len + normalize_edge_cost(edge) == *tgt_path_len {
-                subgraph.add_edge(src, tgt, *edge.weight());
-            }
-        }
-
-        // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
-        Self::gen_next_hop_map_with_least_cost(
-            &self.next_hop_map,
-            &subgraph,
-            &start_node_idx.unwrap(),
-            version,
-        );
+        // Step 2: second Dijkstra restricted to shortest-hop and AVOID RELAY edges,
+        // choose least-cost among shortest-hop paths.
+        Self::store_next_hops(&self.next_hop_map, graph, start_node, version, |e| {
+            let src_path_len = path_len.score(e.source())?;
+            let tgt_path_len = path_len.score(e.target())?;
+            (src_path_len + normalize_edge_cost(e) == tgt_path_len).then(|| *e.weight())
+        });
     }
 
     fn gen_next_hop_map_with_least_cost(
@@ -483,16 +490,25 @@ impl OspfRouteTable {
             );
             return;
         }
-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        Self::store_next_hops(hops, graph, start_node, version, |e| Some(*e.weight()));
+    }
 
-        for (dst, (next_hop, path_len)) in next_hops.iter() {
+    // Edges for which `edge_cost` returns `None` are not used.
+    fn store_next_hops<'a>(
+        hops: &NextHopMap,
+        graph: &'a PeerGraph,
+        start_node: &NodeIndex,
+        version: Version,
+        edge_cost: impl FnMut(EdgeReference<'a, u64>) -> Option<u64>,
+    ) {
+        for (dst, path) in dijkstra_with_first_hop(graph, *start_node, edge_cost).iter() {
             let info = OspfNextHopInfo {
-                next_hop_peer_id: *graph.node_weight(*next_hop).unwrap(),
-                path_latency: (*costs.get(dst).unwrap() % AVOID_RELAY_COST) as i32,
-                path_len: *path_len,
+                next_hop_peer_id: graph[path.first_hop],
+                path_latency: (path.score % AVOID_RELAY_COST) as i32,
+                path_len: path.hops,
                 version,
             };
-            let dst_peer_id = *graph.node_weight(*dst).unwrap();
+            let dst_peer_id = graph[dst];
             hops.entry(dst_peer_id)
                 .and_modify(|x| {
                     if x.version < version {
@@ -924,6 +940,60 @@ impl Default for RouteConnInfo {
             version: AtomicVersion::new(),
             last_update: SystemTime::now(),
         }
+    }
+}
+
+/// Builds the connection matrix of every peer that a reachable peer is connected to.
+fn build_conn_bitmap(
+    conn_map: &OrderedHashMap<PeerId, RouteConnInfo>,
+    is_reachable: impl Fn(PeerId) -> bool,
+) -> RouteConnBitmap {
+    // the conn_bitmap should contain complete list of directly connected peers.
+    // use union of dst peers can preserve this property.
+    let mut known_peer_ids: Vec<PeerId> = conn_map.iter().map(|(peer_id, _)| *peer_id).collect();
+    known_peer_ids.sort_unstable();
+    let mut included = vec![false; known_peer_ids.len()];
+    // Connected peers may lack a row of their own.
+    let mut versions: BTreeMap<PeerId, Version> = BTreeMap::new();
+    for (peer_id, conn_info) in conn_map.iter() {
+        if !is_reachable(*peer_id) {
+            continue;
+        }
+        versions.insert(*peer_id, conn_info.version.get());
+        for (dst_peer_id, pos) in locate_in_sorted(&known_peer_ids, &conn_info.connected_peers) {
+            match pos {
+                Some(pos) if included[pos] => {}
+                Some(pos) => {
+                    included[pos] = true;
+                    versions.entry(dst_peer_id).or_insert(0);
+                }
+                None => {
+                    versions.entry(dst_peer_id).or_insert(0);
+                }
+            }
+        }
+    }
+
+    let peer_ids: Vec<PeerId> = versions.keys().copied().collect();
+    let mut bitmap = vec![0; (peer_ids.len() * peer_ids.len()).div_ceil(8)];
+    for (peer_idx, peer_id) in peer_ids.iter().enumerate() {
+        let Some(conn_info) = conn_map.get(peer_id) else {
+            continue;
+        };
+        for (_, pos) in locate_in_sorted(&peer_ids, &conn_info.connected_peers) {
+            if let Some(idx) = pos {
+                let bit_idx = peer_idx * peer_ids.len() + idx;
+                bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
+            }
+        }
+    }
+
+    RouteConnBitmap {
+        bitmap,
+        peer_ids: versions
+            .into_iter()
+            .map(|(peer_id, version)| PeerIdVersion { peer_id, version })
+            .collect(),
     }
 }
 
@@ -1454,6 +1524,13 @@ impl SyncedRouteInfo {
         Ok(())
     }
 
+    fn is_newer_conn_info(&self, peer_id_version: &PeerIdVersion) -> bool {
+        self.conn_map
+            .read()
+            .get(&peer_id_version.peer_id)
+            .is_none_or(|old| peer_id_version.version > old.version.get())
+    }
+
     fn update_conn_info_one_peer(
         &self,
         peer_id_version: &PeerIdVersion,
@@ -1484,9 +1561,12 @@ impl SyncedRouteInfo {
         let mut need_inc_version = false;
 
         for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
-            let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
-            self.fill_empty_peer_info(&connceted_peers);
-            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
+            // Peers of a row always come from `peer_ids`, which were all filled above.
+            if !self.is_newer_conn_info(peer_id_version) {
+                continue;
+            }
+            let connected_peers = conn_bitmap.get_connected_peers(peer_idx);
+            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connected_peers);
         }
         if need_inc_version {
             self.version.inc();
@@ -2416,6 +2496,8 @@ struct PeerRouteServiceImpl {
     self_public_ipv6_addr_lease: std::sync::Mutex<Option<Ipv6Inet>>,
     cached_local_conn_map: std::sync::Mutex<RouteConnBitmap>,
     cached_local_conn_map_version: AtomicVersion,
+    // Synced route info version that the route table and the cached bitmap already reflect.
+    applied_route_version: std::sync::Mutex<Option<Version>>,
     cached_interface_peer_snapshot: std::sync::Mutex<Arc<InterfacePeerSnapshot>>,
     interface_peers_generation: AtomicU64,
     applied_interface_peers_generation: AtomicU64,
@@ -2488,6 +2570,7 @@ impl PeerRouteServiceImpl {
             self_public_ipv6_addr_lease: std::sync::Mutex::new(None),
             cached_local_conn_map: std::sync::Mutex::new(RouteConnBitmap::default()),
             cached_local_conn_map_version: AtomicVersion::new(),
+            applied_route_version: std::sync::Mutex::new(None),
             cached_interface_peer_snapshot: std::sync::Mutex::new(Arc::new(
                 InterfacePeerSnapshot::default(),
             )),
@@ -2937,64 +3020,21 @@ impl PeerRouteServiceImpl {
     fn update_route_table_and_cached_local_conn_bitmap(&self) {
         self.update_peer_info_last_update();
 
+        // Read the version before the data: a concurrent change then only causes one
+        // more rebuild, it is never missed.
+        let route_version = self.standalone_route_version();
+        if route_version.is_some() && *self.applied_route_version.lock().unwrap() == route_version {
+            return;
+        }
+
         // update route table first because we want to filter out unreachable peers.
         self.update_route_table();
 
         let synced_version = self.synced_route_info.version.get();
 
-        // the conn_bitmap should contain complete list of directly connected peers.
-        // use union of dst peers can preserve this property.
-        let mut all_peer_ids: BTreeMap<PeerId, Version> = BTreeMap::new();
-        let mut add_to_all_peer_ids = |peer_id: PeerId, version: Version| {
-            all_peer_ids
-                .entry(peer_id)
-                .and_modify(|x| {
-                    if *x < version {
-                        *x = version;
-                    }
-                })
-                .or_insert(version);
-        };
-        for item in self.synced_route_info.conn_map.read().iter() {
-            let src_peer_id = *item.0;
-            if !self.route_table.topology_peer_reachable(src_peer_id) {
-                continue;
-            }
-            add_to_all_peer_ids(src_peer_id, item.1.version.get());
-            for dst_peer_id in item.1.connected_peers.iter() {
-                add_to_all_peer_ids(*dst_peer_id, 0);
-            }
-        }
-
-        let mut conn_bitmap = RouteConnBitmap {
-            bitmap: vec![0; (all_peer_ids.len() * all_peer_ids.len()).div_ceil(8)],
-            peer_ids: all_peer_ids
-                .iter()
-                .map(|x| PeerIdVersion {
-                    peer_id: *x.0,
-                    version: *x.1,
-                })
-                .collect(),
-        };
-
-        let locked_conn_map = self.synced_route_info.conn_map.read();
-        let all_peer_ids = &conn_bitmap.peer_ids;
-        for (peer_idx, peer_id_version) in all_peer_ids.iter().enumerate() {
-            let Some(connected) = locked_conn_map.get(&peer_id_version.peer_id) else {
-                continue;
-            };
-
-            for (idx, other_peer_id_version) in all_peer_ids.iter().enumerate() {
-                if connected
-                    .connected_peers
-                    .contains(&other_peer_id_version.peer_id)
-                {
-                    let bit_idx = peer_idx * all_peer_ids.len() + idx;
-                    conn_bitmap.bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
-                }
-            }
-        }
-        drop(locked_conn_map);
+        let conn_bitmap = build_conn_bitmap(&self.synced_route_info.conn_map.read(), |peer_id| {
+            self.route_table.topology_peer_reachable(peer_id)
+        });
 
         let mut locked = self.cached_local_conn_map.lock().unwrap();
         if self
@@ -3003,6 +3043,18 @@ impl PeerRouteServiceImpl {
         {
             *locked = conn_bitmap;
         }
+        drop(locked);
+
+        *self.applied_route_version.lock().unwrap() = route_version;
+    }
+
+    // Version of the synced route info, if it alone determines the route table and the
+    // cached bitmap. The local connections and the edge costs live outside of it.
+    fn standalone_route_version(&self) -> Option<Version> {
+        (!self.peer_relay_projection_enabled()
+            && !self.self_conn_info_withdrawn.load(Ordering::Acquire)
+            && !self.cost_calculator_need_update())
+        .then(|| self.synced_route_info.version.get())
     }
 
     fn collect_missing_peer_ids(
@@ -5127,6 +5179,7 @@ mod tests {
                 last_update: SystemTime::now(),
             },
         );
+        service_impl.synced_route_info.version.inc();
     }
 
     async fn test_route_with_admin_peer(
@@ -6045,6 +6098,116 @@ mod tests {
             service.collect_missing_peer_ids(&session, Some(&conn_info), false, &[]),
             (vec![], vec![3])
         );
+    }
+
+    #[test]
+    fn locate_in_sorted_matches_linear_search() {
+        let sorted: Vec<PeerId> = (1..200).map(|x| x * 3).collect();
+        for step in [1, 2, 3, 7, 50, 900] {
+            for offset in 0..5 {
+                let members: BTreeSet<PeerId> = (offset..700).step_by(step).collect();
+                let expected: Vec<_> = members
+                    .iter()
+                    .map(|member| (*member, sorted.iter().position(|x| x == member)))
+                    .collect();
+                assert_eq!(
+                    locate_in_sorted(&sorted, &members).collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(locate_in_sorted(&[], &members).all(|(_, pos)| pos.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn conn_bitmap_contains_every_link_between_known_peers() {
+        // Peers 1..=20 have rows, 21..=25 are only seen as neighbours, 7 is unreachable.
+        let mut conn_map = OrderedHashMap::new();
+        for peer_id in (1..=20).rev() {
+            conn_map.insert(
+                peer_id,
+                RouteConnInfo {
+                    connected_peers: (1..=25)
+                        .filter(|other| *other != peer_id && (peer_id * other) % 5 < 2)
+                        .collect(),
+                    version: (peer_id + 100).into(),
+                    last_update: SystemTime::now(),
+                },
+            );
+        }
+        let is_reachable = |peer_id: PeerId| peer_id != 7;
+
+        let mut expected: BTreeMap<PeerId, Version> = BTreeMap::new();
+        for (peer_id, row) in conn_map
+            .iter()
+            .filter(|(peer_id, _)| is_reachable(**peer_id))
+        {
+            expected.insert(*peer_id, row.version.get());
+            for connected in &row.connected_peers {
+                expected.entry(*connected).or_insert(0);
+            }
+        }
+
+        let bitmap = build_conn_bitmap(&conn_map, is_reachable);
+        assert_eq!(
+            bitmap
+                .peer_ids
+                .iter()
+                .map(|x| (x.peer_id, x.version))
+                .collect::<Vec<_>>(),
+            expected.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bitmap.bitmap.len(),
+            (expected.len() * expected.len()).div_ceil(8)
+        );
+        for (idx, peer_id) in expected.keys().enumerate() {
+            let connected: BTreeSet<PeerId> = conn_map
+                .get(peer_id)
+                .into_iter()
+                .flat_map(|row| row.connected_peers.iter().copied())
+                .filter(|connected| expected.contains_key(connected))
+                .collect();
+            assert_eq!(bitmap.get_connected_peers(idx), connected, "{peer_id}");
+        }
+    }
+
+    #[test]
+    fn route_table_is_rebuilt_only_when_its_inputs_change() {
+        let service = test_service_impl(1);
+        for peer_id in 1..=3 {
+            install_peer_info(&service, peer_id, Vec::new(), false);
+        }
+        install_conn_row(&service, 1, [2]);
+        install_conn_row(&service, 2, [1]);
+        install_conn_row(&service, 3, []);
+        service.update_route_table_and_cached_local_conn_bitmap();
+        assert!(service.route_table.topology_peer_reachable(2));
+
+        // The entry only comes back with a rebuild.
+        service.route_table.next_hop_map.remove(&2);
+        service.update_route_table_and_cached_local_conn_bitmap();
+        assert!(!service.route_table.topology_peer_reachable(2));
+
+        service.synced_route_info.version.inc();
+        service.update_route_table_and_cached_local_conn_bitmap();
+        assert!(service.route_table.topology_peer_reachable(2));
+
+        // Local connections are an input that has no version.
+        service.route_table.next_hop_map.remove(&2);
+        service
+            .self_conn_info_withdrawn
+            .store(true, Ordering::Release);
+        service
+            .cached_interface_peer_snapshot
+            .lock()
+            .unwrap()
+            .clone_from(&Arc::new(InterfacePeerSnapshot {
+                peers: [2].into(),
+                ..Default::default()
+            }));
+        service.update_route_table_and_cached_local_conn_bitmap();
+        assert!(service.route_table.topology_peer_reachable(2));
     }
 
     #[test]
