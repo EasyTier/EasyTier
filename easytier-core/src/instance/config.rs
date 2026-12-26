@@ -44,6 +44,7 @@ pub struct CoreInstanceHostConfig {
     pub host_routing: HostRoutingPolicy,
     pub force_exit_node: bool,
     pub allow_interface_bind: bool,
+    pub udp_device_binding_supported: bool,
     pub smoltcp_available: bool,
     pub requires_smoltcp: bool,
     pub icmp_failure_is_fatal: bool,
@@ -70,6 +71,7 @@ impl Default for CoreInstanceHostConfig {
             host_routing: HostRoutingPolicy::default(),
             force_exit_node: false,
             allow_interface_bind: true,
+            udp_device_binding_supported: false,
             smoltcp_available: false,
             requires_smoltcp: false,
             icmp_failure_is_fatal: false,
@@ -184,6 +186,11 @@ impl CoreInstanceConfig {
     ) -> anyhow::Result<Self> {
         crate::config::validate_derp_config(config)?;
         let flags = host.runtime_flags(config.get_flags());
+        anyhow::ensure!(
+            flags.udp_bind_device.is_empty()
+                || (host.allow_interface_bind && host.udp_device_binding_supported),
+            "UDP device binding is unsupported by this host"
+        );
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -207,6 +214,9 @@ impl CoreInstanceConfig {
         let network_name = identity.network_name.clone();
         let socket_context = SocketContext::default()
             .with_socket_mark(flags.socket_mark)
+            .with_udp_bind_device(
+                (!flags.udp_bind_device.is_empty()).then(|| flags.udp_bind_device.clone()),
+            )
             .with_netns(config.get_netns().map(NetNamespace::new));
         let hostname = match config.get_hostname() {
             hostname if !hostname.is_empty() => hostname,
@@ -451,6 +461,41 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
     use super::*;
+
+    #[test]
+    fn udp_device_binding_is_instance_scoped_and_rejected_by_unsupported_hosts() {
+        let config = TomlConfig::new_from_str("[flags]\nudp_bind_device='device0'\n").unwrap();
+        let mut host = CoreInstanceHostConfig {
+            udp_device_binding_supported: true,
+            ..Default::default()
+        };
+        let normalized = CoreInstanceConfig::from_toml_with_host(&config, &host).unwrap();
+        assert_eq!(
+            normalized
+                .connectivity
+                .direct
+                .udp_bind
+                .context
+                .udp_bind_device
+                .as_deref(),
+            Some("device0")
+        );
+        assert!(
+            CoreInstanceConfig::from_toml(&TomlConfig::default())
+                .unwrap()
+                .connectivity
+                .direct
+                .udp_bind
+                .context
+                .udp_bind_device
+                .is_none()
+        );
+        host.allow_interface_bind = false;
+        assert!(CoreInstanceConfig::from_toml_with_host(&config, &host).is_err());
+        host.allow_interface_bind = true;
+        host.udp_device_binding_supported = false;
+        assert!(CoreInstanceConfig::from_toml_with_host(&config, &host).is_err());
+    }
 
     #[test]
     fn udp_fec_rejects_mtu_overhead_underflow() {

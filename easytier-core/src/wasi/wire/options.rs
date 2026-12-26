@@ -160,6 +160,12 @@ fn encode_mark(encoded: &mut Vec<u8>, mark: Option<u32>) {
 }
 
 fn encode_context(encoded: &mut Vec<u8>, context: &SocketContext) -> io::Result<()> {
+    if context.udp_bind_device.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP device binding is not available in the WASI socket context ABI",
+        ));
+    }
     encoded.push(match context.ip_version {
         IpVersion::V4 => 0,
         IpVersion::V6 => 1,
@@ -209,6 +215,17 @@ mod tests {
     use crate::socket::{NetNamespace, tcp::TcpBindOptions};
 
     use super::*;
+
+    #[test]
+    fn native_udp_device_binding_is_not_silently_dropped_by_wasi() {
+        let options = UdpBindOptions::stun_probe().with_context(
+            SocketContext::default().with_udp_bind_device(Some("device0".to_owned())),
+        );
+        assert_eq!(
+            encode_udp_bind_options(&options).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 
     #[test]
     fn encodes_tcp_connect_options_with_stable_offsets() {

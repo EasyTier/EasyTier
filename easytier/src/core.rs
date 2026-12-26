@@ -2002,6 +2002,12 @@ enabled = true
     }
 
     #[test]
+    fn udp_bind_device_preserves_interface_name() {
+        let patch = parse_flags(&["easytier", "--udp-bind-device", "device0"]).unwrap();
+        assert_eq!(patch.udp_bind_device.as_deref(), Some("device0"));
+    }
+
+    #[test]
     fn test_cli_flags_from_schema_preserves_presence() {
         assert_eq!(parse_flags(&["easytier"]).unwrap(), FlagsPatch::default());
         let patch = parse_flags(&[
