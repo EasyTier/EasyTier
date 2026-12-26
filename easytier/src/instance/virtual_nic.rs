@@ -1453,6 +1453,9 @@ impl NicCtx {
         index: u32,
         routes: &BTreeSet<cidr::Ipv4Cidr>,
     ) {
+        if routes.is_empty() {
+            return;
+        }
         match backend {
             NicBackend::Dedicated(nic) => {
                 let nic = nic.lock().await;
@@ -1500,49 +1503,57 @@ impl NicCtx {
         self.tasks.spawn(async move {
             loop {
                 #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
-                let event = if let Some(tun) = &monitor {
+                let (event, recovery_index) = if let Some(tun) = &monitor {
                     tokio::select! {
-                        event = event_receiver.recv() => event,
-                        result = tun.next_recovery_event() => {
-                            match result {
-                                Ok(index) => Self::restore_proxy_routes(&backend, index, &cur_proxy_cidrs).await,
-                                Err(err) => {
-                                    tracing::warn!(?err, "TUN link and address monitor stopped");
-                                    monitor = None;
-                                }
+                        event = event_receiver.recv() => (Some(event), None),
+                        result = tun.next_recovery_event() => match result {
+                            Ok(index) => (None, Some(index)),
+                            Err(err) => {
+                                tracing::warn!(?err, "TUN link and address monitor stopped");
+                                monitor = None;
+                                continue;
                             }
-                            continue;
                         }
                     }
                 } else {
-                    event_receiver.recv().await
+                    (Some(event_receiver.recv().await), None)
                 };
                 #[cfg(not(all(target_os = "linux", feature = "linux-netlink", not(mobile))))]
-                let event = event_receiver.recv().await;
-                let should_sync = match event {
-                    Ok(GlobalCtxEvent::ProxyCidrsUpdated(_, _)) => true,
-                    Ok(_) => false,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::debug!("event bus closed, stopping proxy_cidrs route updater");
-                        break;
+                let event = Some(event_receiver.recv().await);
+                if let Some(event) = event {
+                    match event {
+                        Ok(GlobalCtxEvent::ProxyCidrsUpdated(_, _)) => {}
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            tracing::debug!("event bus closed, stopping proxy_cidrs route updater");
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            tracing::warn!(
+                                "event bus lagged in proxy_cidrs route updater, doing full sync"
+                            );
+                            event_receiver = event_receiver.resubscribe();
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        tracing::warn!(
-                            "event bus lagged in proxy_cidrs route updater, doing full sync"
-                        );
-                        event_receiver = event_receiver.resubscribe();
-                        true
-                    }
-                };
-                if !should_sync {
-                    continue;
                 }
 
-                // Full sync also retries routes that previously failed to apply.
+                // A prefix advertised while the link was down may have failed
+                // to install. There may be no further CIDR change to retry it.
                 let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
                     tracing::error!("proxy CIDR monitor host is unavailable");
                     return;
                 };
+
+                #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+                if let Some(index) = recovery_index {
+                    // Replay only previously installed, still wanted prefixes.
+                    // New routes go through the normal ownership checks below.
+                    let mut retained = diff.current;
+                    for cidr in &diff.added {
+                        retained.remove(cidr);
+                    }
+                    Self::restore_proxy_routes(&backend, index, &retained).await;
+                }
 
                 if let Err(err) = Self::apply_route_changes(
                     &backend,

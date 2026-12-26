@@ -160,15 +160,8 @@ impl TunMonitor {
             if sender.port_number() != 0 {
                 continue;
             }
-            for frame in MessageIter::new(&bytes) {
-                let (header, payload) = frame?;
-                if super::netlink_wire::is_route_recovery_event(
-                    header.message_type,
-                    payload,
-                    self.index,
-                )? {
-                    return Ok(self.index);
-                }
+            if super::netlink_wire::has_route_recovery_event(&bytes, self.index) {
+                return Ok(self.index);
             }
         }
     }

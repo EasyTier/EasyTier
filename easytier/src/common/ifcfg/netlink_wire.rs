@@ -69,7 +69,23 @@ fn read_u32(bytes: &[u8]) -> io::Result<u32> {
 }
 
 #[cfg(feature = "tun")]
-pub(crate) fn is_route_recovery_event(kind: u16, payload: &[u8], index: u32) -> io::Result<bool> {
+pub(crate) fn has_route_recovery_event(bytes: &[u8], index: u32) -> bool {
+    // A bad notification must not stop the subscription. MessageIter
+    // discards the rest of the datagram if framing itself is invalid.
+    MessageIter::new(bytes).any(|frame| {
+        frame
+            .and_then(|(header, payload)| {
+                is_route_recovery_event(header.message_type, payload, index)
+            })
+            .unwrap_or_else(|err| {
+                tracing::debug!(?err, "ignoring malformed TUN notification");
+                false
+            })
+    })
+}
+
+#[cfg(feature = "tun")]
+fn is_route_recovery_event(kind: u16, payload: &[u8], index: u32) -> io::Result<bool> {
     match kind {
         libc::RTM_NEWLINK => {
             // ifinfomsg: family, pad, type, index, flags, change mask.
@@ -676,6 +692,21 @@ mod tests {
         assert!(is_route_recovery_event(RTM_NEWADDR, &msg[..7], 7).is_err());
         msg[0] = libc::AF_INET6 as u8;
         assert!(!is_route_recovery_event(RTM_NEWADDR, &msg, 7).unwrap());
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn malformed_notification_does_not_hide_a_later_address() {
+        assert!(!has_route_recovery_event(&[0; 8], 7));
+        let mut bytes = MessageBuilder::new(libc::RTM_NEWLINK, 0).finish().unwrap();
+        assert!(!has_route_recovery_event(&bytes, 7));
+
+        let mut address = MessageBuilder::new(RTM_NEWADDR, 0);
+        address.append_bytes(&[libc::AF_INET as u8, 24, 0, 0]);
+        address.append_bytes(&7_u32.to_ne_bytes());
+        bytes.extend(address.finish().unwrap());
+        assert!(has_route_recovery_event(&bytes, 7));
+        assert!(!has_route_recovery_event(&bytes, 8));
     }
 
     fn encode<T: NetlinkEncode>(message: &T) -> Vec<u8> {
