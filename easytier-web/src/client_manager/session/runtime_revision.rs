@@ -732,12 +732,12 @@ async fn cleanup_stale_web_source_instances(
         return RoundStatus::Ready(ReconcileOutcome::default());
     }
 
-    let db_web_inst_ids = match storage
+    let stored_configs = match storage
         .db
         .list_network_configs((round.user_id, round.machine_id), ListNetworkProps::All)
         .await
     {
-        Ok(configs) => managed_config::desired_web_source_instance_ids(&configs),
+        Ok(configs) => configs,
         Err(e) => {
             tracing::error!("Failed to list all network configs, error: {:?}", e);
             return RoundStatus::Skip;
@@ -746,18 +746,25 @@ async fn cleanup_stale_web_source_instances(
 
     let running_web_inst_ids = managed_config::running_web_source_instance_ids(
         &round.running_inst_ids,
-        &db_web_inst_ids,
+        &managed_config::desired_web_source_instance_ids(&stored_configs),
         running_metas,
     );
-    let should_delete_inst_ids = running_web_inst_ids
+    // A stale instance whose configuration is still stored here was only
+    // disabled, so the device must not forget its profile.
+    let (disabled_inst_ids, removed_inst_ids): (HashSet<_>, HashSet<_>) = running_web_inst_ids
         .difference(desired_web_inst_ids)
         .cloned()
-        .collect::<HashSet<_>>();
-    let should_delete_ids =
-        managed_config::parse_instance_ids(should_delete_inst_ids.iter().cloned());
+        .partition(|id| {
+            stored_configs
+                .iter()
+                .any(|config| config.network_instance_id == *id)
+        });
 
     let mut outcome = ReconcileOutcome::default();
-    if !should_delete_ids.is_empty() {
+    for (stale_inst_ids, disable_only) in [(disabled_inst_ids, true), (removed_inst_ids, false)] {
+        if stale_inst_ids.is_empty() {
+            continue;
+        }
         if !begin_managed_runtime_mutation(session_data, round, mutation_fence).await {
             tracing::debug!(
                 machine_id = ?round.machine_id,
@@ -770,13 +777,15 @@ async fn cleanup_stale_web_source_instances(
             .delete_network_instance(
                 BaseController::default(),
                 DeleteNetworkInstanceRequest {
-                    inst_ids: should_delete_ids,
+                    inst_ids: managed_config::parse_instance_ids(stale_inst_ids.iter().cloned()),
+                    disable_only,
                 },
             )
             .await;
         tracing::info!(
             user_id = ?round.user_id,
             machine_id = ?round.machine_id,
+            disable_only,
             elapsed_ms = operation_started_at.elapsed().as_millis(),
             "Clean stale web-source network instances on heartbeat: {:?}",
             ret
@@ -785,9 +794,9 @@ async fn cleanup_stale_web_source_instances(
             Err(_) => outcome.record_failure(true),
             Ok(response) => {
                 let undeleted_instance_ids =
-                    retained_requested_instance_ids(response, &should_delete_inst_ids);
+                    retained_requested_instance_ids(response, &stale_inst_ids);
                 if undeleted_instance_ids.is_empty() {
-                    cache.runtime_configs.forget_many(&should_delete_inst_ids);
+                    cache.runtime_configs.forget_many(&stale_inst_ids);
                 } else {
                     tracing::warn!(
                         user_id = ?round.user_id,
@@ -855,6 +864,7 @@ async fn cleanup_patch_deleted_instances(
                 inst_ids: managed_config::parse_instance_ids(
                     running_web_instance_ids.iter().cloned(),
                 ),
+                disable_only: false,
             },
         )
         .await;

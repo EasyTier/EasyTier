@@ -516,6 +516,7 @@ mod tests {
                 "DeleteNetworkInstance",
                 serde_json::to_value(DeleteNetworkInstanceRequest {
                     inst_ids: vec![central_id.into()],
+                    disable_only: false,
                 })
                 .unwrap(),
                 true,
@@ -524,6 +525,7 @@ mod tests {
                 "DeleteNetworkInstance",
                 serde_json::to_value(DeleteNetworkInstanceRequest {
                     inst_ids: vec![other_id.into()],
+                    disable_only: false,
                 })
                 .unwrap(),
                 false,
