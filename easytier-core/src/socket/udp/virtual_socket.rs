@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use crate::socket::{IpVersion, SocketContext};
@@ -62,6 +62,22 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
         self.send_to(data, addr).await
     }
 
+    /// Sends several datagrams to `addr` with a single Host call.
+    ///
+    /// All datagrams have the same length, except that the last one may be
+    /// shorter. An error means that none of them was sent. Hosts that cannot send
+    /// this group at once return [`io::ErrorKind::Unsupported`], and callers then
+    /// send the datagrams one by one.
+    async fn send_segments(
+        &self,
+        datagrams: &[Bytes],
+        addr: SocketAddr,
+        meta: UdpSocketSendMeta,
+    ) -> std::io::Result<()> {
+        let _ = (datagrams, addr, meta);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     async fn recv_from_with_meta(
         &self,
         buf: &mut [u8],
@@ -85,6 +101,9 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     /// oversized datagram remains distinguishable from a valid maximum-sized
     /// datagram. Native hosts may override this when they can detect truncation
     /// without the extra byte.
+    ///
+    /// A Host may read several datagrams at once here and return them one by one.
+    /// Once a socket is used for sessions, do not mix this with other receive calls.
     async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
         recv_portable_datagram(self, MAX_UDP_SESSION_DATAGRAM_SIZE + 1).await
     }

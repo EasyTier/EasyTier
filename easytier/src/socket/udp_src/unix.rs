@@ -5,6 +5,12 @@ use std::{
 
 use bytes::BytesMut;
 use tokio::net::UdpSocket;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use {
+    bytes::Bytes,
+    easytier_core::socket::udp::{MAX_UDP_DATAGRAM_SIZE, UdpSocketDatagram, UdpSocketRecvMeta},
+    easytier_core::tunnel::framed::reserve_buf,
+};
 
 pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -94,20 +100,290 @@ pub(crate) async fn recv_datagram_with_dst_ip(
                 };
                 match ret {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok((_len, _remote_addr, _dst_ip, true)) => {
+                    Ok(received) if received.truncated => {
                         drop(payload);
                         tracing::debug!(capacity, "dropping oversized udp session datagram");
                     }
-                    Ok((len, remote_addr, dst_ip, false)) => {
+                    Ok(received) => {
                         // recvmsg initialized exactly len bytes in the empty tail.
-                        unsafe { payload.set_len(len) };
-                        break Ok((payload.split(), remote_addr, dst_ip));
+                        unsafe { payload.set_len(received.len) };
+                        break Ok((payload.split(), received.remote_addr, received.dst_ip));
                     }
                     Err(err) => break Err(err),
                 }
             }
         })
         .await
+}
+
+/// Receives session datagrams, letting the kernel coalesce them (UDP GRO) once
+/// the socket is busy. Idle sockets keep the small receive buffer.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Default)]
+pub(crate) struct CoalescingReceiver(parking_lot::Mutex<CoalescingState>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Default)]
+struct CoalescingState {
+    pending: std::collections::VecDeque<UdpSocketDatagram>,
+    received: u32,
+    coalescing: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl CoalescingReceiver {
+    /// Datagrams received before asking the kernel to coalesce them.
+    pub(crate) const ENABLE_AFTER: u32 = 256;
+
+    /// Datagrams larger than `max_datagram_size` are dropped.
+    pub(crate) async fn recv(
+        &self,
+        socket: &UdpSocket,
+        buffer: &parking_lot::Mutex<BytesMut>,
+        max_datagram_size: usize,
+    ) -> io::Result<UdpSocketDatagram> {
+        let has_pending = !self.0.lock().pending.is_empty();
+        if has_pending {
+            // Datagrams that need no syscall must still let their consumers run, or
+            // a coalesced burst overflows the session queues.
+            tokio::task::consume_budget().await;
+            if let Some(datagram) = self.0.lock().pending.pop_front() {
+                return Ok(datagram);
+            }
+        }
+        socket
+            .async_io(tokio::io::Interest::READABLE, || {
+                let mut state = self.0.lock();
+                loop {
+                    if let Some(datagram) = state.pending.pop_front() {
+                        return Ok(datagram);
+                    }
+                    state.receive_once(socket, &mut buffer.lock(), max_datagram_size)?;
+                }
+            })
+            .await
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl CoalescingState {
+    fn receive_once(
+        &mut self,
+        socket: &UdpSocket,
+        buffer: &mut BytesMut,
+        max_datagram_size: usize,
+    ) -> io::Result<()> {
+        self.received = self.received.saturating_add(1);
+        if self.received == CoalescingReceiver::ENABLE_AFTER {
+            // Kernels older than 5.0 refuse this and keep delivering single datagrams.
+            self.coalescing = enable_gro(socket).is_ok();
+        }
+
+        // Truncation would lose every coalesced datagram, so leave room for the
+        // largest possible message.
+        let capacity = if self.coalescing {
+            max_datagram_size.max(MAX_UDP_DATAGRAM_SIZE)
+        } else {
+            max_datagram_size
+        };
+        reserve_buf(buffer, capacity, capacity * 2);
+        // The syscall must see the limit even if more space remains in the
+        // allocation, so MSG_TRUNC still rejects oversize datagrams.
+        let spare = &mut buffer.spare_capacity_mut()[..capacity];
+        let received = loop {
+            match unsafe {
+                recv_from_with_dst_ip_raw(socket, spare.as_mut_ptr().cast(), spare.len())
+            } {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                ret => break ret?,
+            }
+        };
+        let segment_size = received.segment_size.unwrap_or(received.len);
+        if received.truncated || segment_size > max_datagram_size {
+            tracing::debug!(max_datagram_size, "dropping oversized udp session datagram");
+            return Ok(());
+        }
+
+        // recvmsg initialized exactly len bytes in the empty tail.
+        unsafe { buffer.set_len(received.len) };
+        let mut payload = buffer.split();
+        loop {
+            let rest = payload.split_off(segment_size.min(payload.len()));
+            self.pending.push_back(UdpSocketDatagram {
+                payload,
+                remote_addr: received.remote_addr,
+                meta: UdpSocketRecvMeta {
+                    dst_ip: received.dst_ip,
+                },
+            });
+            if rest.is_empty() {
+                return Ok(());
+            }
+            payload = rest;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use nix::libc;
+
+    let enabled: libc::c_int = 1;
+    let ret = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_GRO,
+            &enabled as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Sends equally sized datagrams (the last may be shorter) with UDP GSO.
+///
+/// Fails with [`io::ErrorKind::Unsupported`] if the kernel, the device or the
+/// route cannot segment them. Nothing is sent in that case.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) async fn send_segments(
+    socket: &UdpSocket,
+    datagrams: &[Bytes],
+    dst_addr: SocketAddr,
+    src_ip: Option<IpAddr>,
+) -> io::Result<()> {
+    use nix::libc;
+
+    let ret = socket
+        .async_io(tokio::io::Interest::WRITABLE, || {
+            loop {
+                match send_segments_raw(socket, datagrams, dst_addr, src_ip) {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    ret => break ret,
+                }
+            }
+        })
+        .await;
+    ret.map_err(|err| match err.raw_os_error() {
+        // EINVAL: old kernel, or a segment exceeds the route MTU.
+        // EIO: the device cannot checksum the segments.
+        Some(libc::EINVAL | libc::EIO | libc::EMSGSIZE | libc::ENOPROTOOPT | libc::EOPNOTSUPP) => {
+            io::Error::new(io::ErrorKind::Unsupported, err)
+        }
+        _ => err,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_segments_raw(
+    socket: &UdpSocket,
+    datagrams: &[Bytes],
+    dst_addr: SocketAddr,
+    src_ip: Option<IpAddr>,
+) -> io::Result<()> {
+    use std::{mem, os::fd::AsRawFd, ptr};
+
+    use nix::libc;
+
+    #[repr(align(8))]
+    struct ControlBuffer([u8; 128]);
+
+    unsafe fn put_cmsg<T>(
+        cmsg: *mut libc::cmsghdr,
+        level: libc::c_int,
+        cmsg_type: libc::c_int,
+        value: T,
+    ) -> usize {
+        unsafe {
+            (*cmsg).cmsg_level = level;
+            (*cmsg).cmsg_type = cmsg_type;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<T>() as libc::c_uint) as _;
+            ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut T, value);
+            libc::CMSG_SPACE(mem::size_of::<T>() as libc::c_uint) as usize
+        }
+    }
+
+    let segment_size = datagrams
+        .first()
+        .and_then(|datagram| u16::try_from(datagram.len()).ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // Same address handling as for single datagrams with a selected source.
+    let dst_addr = match (src_ip, dst_addr) {
+        (Some(IpAddr::V4(_)), SocketAddr::V6(dst)) => match dst.ip().to_ipv4_mapped() {
+            Some(mapped) => SocketAddr::V4(SocketAddrV4::new(mapped, dst.port())),
+            None => return Err(io::ErrorKind::Unsupported.into()),
+        },
+        (Some(IpAddr::V6(_)), SocketAddr::V4(_)) => {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // OHOS cannot select an IPv6 source.
+        #[cfg(target_env = "ohos")]
+        (Some(IpAddr::V6(_)), _) => return Err(io::ErrorKind::Unsupported.into()),
+        _ => dst_addr,
+    };
+    let dst_addr = socket2::SockAddr::from(dst_addr);
+
+    let mut iov: Vec<libc::iovec> = datagrams
+        .iter()
+        .map(|datagram| libc::iovec {
+            iov_base: datagram.as_ptr() as *mut libc::c_void,
+            iov_len: datagram.len(),
+        })
+        .collect();
+    let mut control = ControlBuffer([0u8; 128]);
+    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
+    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
+    msg.msg_namelen = dst_addr.len() as _;
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = iov.len() as _;
+    msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = control.0.len() as _;
+
+    // The buffer holds the largest pair of messages: in6_pktinfo and the segment size.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let mut control_len = put_cmsg(cmsg, libc::SOL_UDP, libc::UDP_SEGMENT, segment_size);
+        if let Some(src_ip) = src_ip {
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            control_len += match src_ip {
+                IpAddr::V4(src_ip) => put_cmsg(
+                    cmsg,
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    libc::in_pktinfo {
+                        ipi_ifindex: 0,
+                        ipi_spec_dst: libc::in_addr {
+                            s_addr: u32::from(src_ip).to_be(),
+                        },
+                        ipi_addr: libc::in_addr { s_addr: 0 },
+                    },
+                ),
+                IpAddr::V6(src_ip) => put_cmsg(
+                    cmsg,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_PKTINFO,
+                    libc::in6_pktinfo {
+                        ipi6_addr: libc::in6_addr {
+                            s6_addr: src_ip.octets(),
+                        },
+                        ipi6_ifindex: 0,
+                    },
+                ),
+            };
+        }
+        msg.msg_controllen = control_len as _;
+
+        if libc::sendmsg(socket.as_raw_fd(), &msg, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -124,14 +400,24 @@ fn recv_from_with_dst_ip_once(
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
     unsafe { recv_from_with_dst_ip_raw(socket, buf.as_mut_ptr(), buf.len()) }
-        .map(|(len, remote_addr, dst_ip, _truncated)| (len, remote_addr, dst_ip))
+        .map(|received| (received.len, received.remote_addr, received.dst_ip))
+}
+
+struct RawReceived {
+    len: usize,
+    remote_addr: SocketAddr,
+    dst_ip: Option<IpAddr>,
+    truncated: bool,
+    /// Size of each datagram but the last, when the kernel coalesced several.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    segment_size: Option<usize>,
 }
 
 unsafe fn recv_from_with_dst_ip_raw(
     socket: &UdpSocket,
     buf_ptr: *mut u8,
     buf_len: usize,
-) -> io::Result<(usize, SocketAddr, Option<IpAddr>, bool)> {
+) -> io::Result<RawReceived> {
     use std::{mem, os::fd::AsRawFd};
 
     use nix::libc;
@@ -201,6 +487,8 @@ unsafe fn recv_from_with_dst_ip_raw(
 
     let remote_addr = sockaddr_to_socket_addr(&name, msg.msg_namelen)?;
     let mut dst_ip = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut segment_size = None;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -211,6 +499,11 @@ unsafe fn recv_from_with_dst_ip_raw(
                     dst_ip = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
                         pktinfo.ipi_addr.s_addr,
                     ))));
+                }
+                if (*cmsg).cmsg_level == libc::SOL_UDP && (*cmsg).cmsg_type == libc::UDP_GRO {
+                    let size =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::c_int);
+                    segment_size = usize::try_from(size).ok().filter(|size| *size > 0);
                 }
             }
             #[cfg(any(
@@ -236,8 +529,14 @@ unsafe fn recv_from_with_dst_ip_raw(
         }
     }
 
-    let truncated = msg.msg_flags & libc::MSG_TRUNC != 0;
-    Ok((len as usize, remote_addr, dst_ip, truncated))
+    Ok(RawReceived {
+        len: len as usize,
+        remote_addr,
+        dst_ip,
+        truncated: msg.msg_flags & libc::MSG_TRUNC != 0,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        segment_size,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -656,4 +955,91 @@ async fn ipv4_source_selection_preserves_explicit_bind() {
     .unwrap();
     assert_eq!(source, bound);
     assert_eq!(&buf[..len], b"reply");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    const MAX_SIZE: usize = 2000;
+
+    async fn receive(
+        receiver: &CoalescingReceiver,
+        socket: &UdpSocket,
+        buffer: &parking_lot::Mutex<BytesMut>,
+    ) -> UdpSocketDatagram {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            receiver.recv(socket, buffer, MAX_SIZE),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn segmented_datagrams_roundtrip(bind_addr: &str, src_ip: Option<IpAddr>) {
+        let sender = UdpSocket::bind(bind_addr).await.unwrap();
+        let socket = UdpSocket::bind(bind_addr).await.unwrap();
+        enable_recv_pktinfo(&socket).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let receiver = CoalescingReceiver::default();
+        let buffer = Default::default();
+
+        // Long enough to receive both before and after coalescing starts.
+        let rounds = CoalescingReceiver::ENABLE_AFTER as usize / 4;
+        for round in 0..rounds {
+            let mut datagrams: Vec<Bytes> = (0..8)
+                .map(|idx| vec![(round + idx) as u8; 1000].into())
+                .collect();
+            datagrams.push(vec![round as u8; 10].into());
+            send_segments(&sender, &datagrams, addr, src_ip)
+                .await
+                .unwrap();
+            for expected in datagrams {
+                let datagram = receive(&receiver, &socket, &buffer).await;
+                assert_eq!(datagram.payload, expected);
+                assert_eq!(datagram.remote_addr, sender.local_addr().unwrap());
+                assert_eq!(datagram.meta.dst_ip, Some(addr.ip()));
+            }
+        }
+        assert!(receiver.0.lock().coalescing);
+
+        // The size limit also holds with the larger receive buffer.
+        sender.send_to(&[1; MAX_SIZE + 1], addr).await.unwrap();
+        sender.send_to(&[2; MAX_SIZE], addr).await.unwrap();
+        sender.send_to(&[], addr).await.unwrap();
+        assert_eq!(
+            receive(&receiver, &socket, &buffer).await.payload,
+            [2; MAX_SIZE].as_slice()
+        );
+        assert!(
+            receive(&receiver, &socket, &buffer)
+                .await
+                .payload
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn segmented_datagrams_roundtrip_v4() {
+        segmented_datagrams_roundtrip("127.0.0.1:0", None).await;
+        segmented_datagrams_roundtrip("127.0.0.1:0", Some("127.0.0.1".parse().unwrap())).await;
+    }
+
+    #[tokio::test]
+    async fn segmented_datagrams_roundtrip_v6() {
+        segmented_datagrams_roundtrip("[::1]:0", None).await;
+        segmented_datagrams_roundtrip("[::1]:0", Some("::1".parse().unwrap())).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_segments_are_reported_as_unsupported() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // More segments than any kernel accepts.
+        let datagrams = vec![Bytes::from_static(&[0; 10]); 1000];
+        let err = send_segments(&sender, &datagrams, sender.local_addr().unwrap(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
 }
