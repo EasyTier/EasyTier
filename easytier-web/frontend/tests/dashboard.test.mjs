@@ -188,15 +188,34 @@ test('enrollment command preserves the configured URL path on the reported rever
     assert.equal(await displayedEnrollmentCommand(page), 'easytier-core --config-server wss://example.com/ws/admin');
 });
 
-for (const [apiHost, hostname] of [
-    ['https://api.example.test:8443/', 'api.example.test'],
-    ['http://[2001:db8::1]:8848/', '[2001:db8::1]'],
-    ['.', '127.0.0.1'],
+for (const route of ['/h', '/h/deviceList']) {
+    test(`enrollment command copies the complete query and fragment on ${route}`, async t => {
+        const { page } = await open(t, route, { permissions: ['clipboard-read', 'clipboard-write'] }, state => {
+            state.machines = [];
+            state.configServerHost = 'wss://example.com/ws?region=cn&team=ops#frag';
+            state.username = 'admin';
+        });
+        if (route === '/h') {
+            await page.getByRole('button', { name: 'Device Enrollment', exact: true }).click();
+        }
+
+        const expected = 'easytier-core --config-server "wss://example.com/ws/admin?region=cn&team=ops#frag"';
+        assert.equal(await displayedEnrollmentCommand(page), expected);
+        await page.evaluate(() => navigator.clipboard.writeText(''));
+        await page.getByRole('button', { name: 'Copy enrollment command' }).click();
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
+    });
+}
+
+for (const [apiHost, expected] of [
+    ['https://api.example.test:8443/', 'udp://api.example.test:22020/test-user'],
+    ['http://[2001:db8::1]:8848/', '"udp://[2001:db8::1]:22020/test-user"'],
+    ['.', 'udp://127.0.0.1:22020/test-user'],
 ]) {
     test(`enrollment command uses the configured API hostname for ${apiHost}`, async t => {
         const { page } = await open(t, '/h', {}, state => { state.apiHost = apiHost; });
         await page.getByRole('button', { name: 'Device Enrollment', exact: true }).click();
-        await page.getByText(`easytier-core --config-server udp://${hostname}:22020/test-user`).waitFor();
+        assert.equal(await displayedEnrollmentCommand(page), `easytier-core --config-server ${expected}`);
     });
 }
 
@@ -220,6 +239,7 @@ for (const [configured, expected] of [
     ['wss://example.com:443/ws', 'wss://example.com:443/ws/test-user'],
     ['wss://example.com', 'wss://example.com/test-user'],
     ['wss://example.com/ws/', 'wss://example.com/ws/test-user'],
+    ["wss://example.com/ws?team=O'Brien&tag=$USER", String.raw`'wss://example.com/ws/test-user?team=O'\''Brien&tag=$USER'`],
 ]) {
     test(`enrollment command preserves a full config server URL ${configured}`, async t => {
         const { page } = await open(t, '/h', {}, state => {

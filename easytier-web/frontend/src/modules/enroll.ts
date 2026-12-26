@@ -43,5 +43,13 @@ export const enrollCommand = (info: ConsoleInfo): string => {
     const suffixIndex = endpoint.search(/[?#]/);
     const path = (suffixIndex === -1 ? endpoint : endpoint.slice(0, suffixIndex)).replace(/\/+$/, '');
     const suffix = suffixIndex === -1 ? '' : endpoint.slice(suffixIndex);
-    return `easytier-core --config-server ${path}/${encodeURIComponent(info.username)}${suffix}`;
+    const url = `${path}/${encodeURIComponent(info.username)}${suffix}`;
+    let argument = url;
+    if (/["$`!\\]/.test(url)) {
+        // Double quotes still allow shell expansion. Reopen single quotes around each literal apostrophe.
+        argument = `'${url.replace(/'/g, "'\\''")}'`;
+    } else if (/[^a-zA-Z0-9_./:@%+,-]/.test(url)) {
+        argument = `"${url}"`;
+    }
+    return `easytier-core --config-server ${argument}`;
 };
