@@ -48,6 +48,8 @@ pub struct RuntimeUdpSocket {
     context: SocketContext,
     #[cfg(unix)]
     receive_buffer: parking_lot::Mutex<bytes::BytesMut>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    session_receiver: udp_src::CoalescingReceiver,
 }
 
 impl RuntimeUdpSocket {
@@ -65,6 +67,8 @@ impl RuntimeUdpSocket {
             context,
             #[cfg(unix)]
             receive_buffer: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            session_receiver: Default::default(),
         }
     }
 
@@ -114,6 +118,16 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.socket.send_to(data, addr).await
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn send_segments(
+        &self,
+        datagrams: &[bytes::Bytes],
+        addr: SocketAddr,
+        meta: UdpSocketSendMeta,
+    ) -> std::io::Result<()> {
+        udp_src::send_segments(&self.socket, datagrams, addr, meta.src_ip).await
+    }
+
     async fn recv_from_with_meta(
         &self,
         buf: &mut [u8],
@@ -137,7 +151,18 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
+        self.session_receiver
+            .recv(
+                &self.socket,
+                &self.receive_buffer,
+                MAX_UDP_SESSION_DATAGRAM_SIZE,
+            )
+            .await
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
         let (payload, remote_addr, dst_ip) = udp_src::recv_datagram_with_dst_ip(
             &self.socket,

@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::BytesMut;
 use dashmap::DashMap;
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot, watch},
@@ -24,8 +24,8 @@ use super::{
     MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_QUEUE_CAPACITY,
     packet::{new_data_packet, udp_session_payload_len},
     virtual_socket::{
-        PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket,
-        send_to_with_pinned_source,
+        PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, UdpSocketSendMeta,
+        VirtualUdpSocket, send_to_with_pinned_source,
     },
 };
 
@@ -843,6 +843,84 @@ pub(super) enum UdpSessionEnqueuePolicy {
     Reliable,
 }
 
+/// Datagrams taken from the outgoing ring before sending. The kernel accepts at
+/// most 64 segments per call on every version that supports segmentation.
+const MAX_SEND_BATCH: usize = 64;
+/// Upper bound for the bytes of one segmented send, below the IP length limit.
+const MAX_SEGMENTED_SEND_BYTES: usize = 65_000;
+
+struct EncodedUdpDatagram {
+    datagram: bytes::Bytes,
+    completion: Option<(oneshot::Sender<io::Result<usize>>, usize)>,
+}
+
+impl EncodedUdpDatagram {
+    /// Reports an encoding error to the sender and returns `None`.
+    fn encode(
+        codec: &UdpSessionCodec,
+        peer_addr: SocketAddr,
+        outbound: UdpSessionOutbound,
+    ) -> Option<Self> {
+        match outbound {
+            UdpSessionOutbound::Datagram {
+                payload,
+                completion,
+            } => match codec.encode(&payload) {
+                Ok(datagram) => Some(Self {
+                    datagram: datagram.freeze(),
+                    completion: Some((completion, payload.len())),
+                }),
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        ?peer_addr,
+                        ?codec,
+                        "udp session datagram encode error"
+                    );
+                    let _ = completion.send(Err(err));
+                    None
+                }
+            },
+            UdpSessionOutbound::TunnelPacket(packet) => match codec.encode_tunnel_packet(packet) {
+                Ok(datagram) => Some(Self {
+                    datagram,
+                    completion: None,
+                }),
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
+                    None
+                }
+            },
+        }
+    }
+
+    fn complete(&mut self, result: io::Result<()>) {
+        if let Some((completion, payload_len)) = self.completion.take() {
+            let _ = completion.send(result.map(|()| payload_len));
+        }
+    }
+}
+
+/// Length of the leading run that one segmented send can carry: equal sizes, with
+/// an optional shorter datagram at the end.
+fn segment_run_len(datagrams: &[EncodedUdpDatagram]) -> usize {
+    let segment_size = datagrams[0].datagram.len();
+    let mut total = segment_size;
+    let mut run = 1;
+    for next in &datagrams[1..] {
+        let len = next.datagram.len();
+        if len == 0 || len > segment_size || total + len > MAX_SEGMENTED_SEND_BYTES {
+            break;
+        }
+        total += len;
+        run += 1;
+        if len < segment_size {
+            break;
+        }
+    }
+    run
+}
+
 async fn forward_udp_session_to_socket<S>(
     socket: Arc<S>,
     peer_addr: SocketAddr,
@@ -853,69 +931,91 @@ async fn forward_udp_session_to_socket<S>(
 ) where
     S: VirtualUdpSocket,
 {
-    loop {
-        let Some(outbound) = outgoing.next().await else {
-            break;
-        };
-        let outbound = match outbound {
-            Ok(outbound) => outbound,
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
-                close.close();
+    let mut can_segment = true;
+    let mut batch: Vec<EncodedUdpDatagram> = Vec::new();
+    let mut segments: Vec<bytes::Bytes> = Vec::new();
+    // Everything accepted before a failure is still sent.
+    let mut failed = false;
+    while !failed {
+        let mut received = outgoing.next().await;
+        loop {
+            match received {
+                Some(Ok(outbound)) => {
+                    match EncodedUdpDatagram::encode(&codec, peer_addr, outbound) {
+                        Some(datagram) => batch.push(datagram),
+                        None => failed = true,
+                    }
+                }
+                Some(Err(err)) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
+                    failed = true;
+                }
+                None if batch.is_empty() => return,
+                // The next poll reports the end of the ring again.
+                None => break,
+            }
+            if failed || !can_segment || batch.len() == MAX_SEND_BATCH {
                 break;
             }
-        };
-        let (datagram, completion) = match outbound {
-            UdpSessionOutbound::Datagram {
-                payload,
-                completion,
-            } => {
-                let payload_len = payload.len();
-                let datagram = match codec.encode(&payload) {
-                    Ok(datagram) => datagram.freeze(),
-                    Err(err) => {
-                        tracing::debug!(
-                            ?err,
-                            ?peer_addr,
-                            ?codec,
-                            "udp session datagram encode error"
-                        );
-                        let _ = completion.send(Err(err));
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, Some((completion, payload_len)))
-            }
-            UdpSessionOutbound::TunnelPacket(packet) => {
-                let datagram = match codec.encode_tunnel_packet(packet) {
-                    Ok(datagram) => datagram,
-                    Err(err) => {
-                        tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, None)
-            }
-        };
-        match send_to_with_pinned_source(socket.as_ref(), &datagram, peer_addr, local_src_ip).await
-        {
-            Ok(_) => {
-                if let Some((completion, payload_len)) = completion {
-                    let _ = completion.send(Ok(payload_len));
-                }
-            }
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session send error");
-                if let Some((completion, _)) = completion {
-                    let _ = completion.send(Err(err));
-                }
-                close.close();
+            // Take what is already queued, never wait for more.
+            let Some(next) = outgoing.next().now_or_never() else {
                 break;
+            };
+            received = next;
+        }
+
+        let mut remaining = batch.as_mut_slice();
+        while !remaining.is_empty() {
+            let run = if can_segment {
+                segment_run_len(remaining)
+            } else {
+                1
+            };
+            let (current, rest) = remaining.split_at_mut(run);
+            remaining = rest;
+
+            if run > 1 {
+                segments.extend(current.iter().map(|item| item.datagram.clone()));
+                let meta = UdpSocketSendMeta {
+                    src_ip: local_src_ip,
+                    src_ifindex: None,
+                };
+                let result = socket.send_segments(&segments, peer_addr, meta).await;
+                segments.clear();
+                match result {
+                    Ok(()) => {
+                        for item in current {
+                            item.complete(Ok(()));
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, ?peer_addr, "udp segmented send failed");
+                        can_segment = err.kind() != io::ErrorKind::Unsupported;
+                    }
+                }
+            }
+
+            for item in current {
+                let result = send_to_with_pinned_source(
+                    socket.as_ref(),
+                    &item.datagram,
+                    peer_addr,
+                    local_src_ip,
+                )
+                .await;
+                if let Err(err) = result {
+                    tracing::debug!(?err, ?peer_addr, "udp session send error");
+                    item.complete(Err(err));
+                    close.close();
+                    return;
+                }
+                item.complete(Ok(()));
             }
         }
+        batch.clear();
     }
+    close.close();
 }
 
 async fn close_udp_session_on_shutdown(
@@ -994,6 +1094,142 @@ mod tests {
         cleanup.await;
         assert!(sessions.contains_key(&key));
         assert!(!*replacement.close_rx.borrow());
+    }
+
+    fn encoded(len: usize) -> EncodedUdpDatagram {
+        EncodedUdpDatagram {
+            datagram: vec![0; len].into(),
+            completion: None,
+        }
+    }
+
+    #[test]
+    fn segment_run_ends_after_a_shorter_datagram() {
+        for (sizes, expected) in [
+            (vec![100], 1),
+            (vec![100, 100, 100], 3),
+            (vec![100, 100, 40, 100], 3),
+            (vec![100, 101], 1),
+            (vec![100, 0], 1),
+            (vec![0, 0], 1),
+            (vec![8000; 20], MAX_SEGMENTED_SEND_BYTES / 8000),
+        ] {
+            let batch: Vec<_> = sizes.iter().map(|len| encoded(*len)).collect();
+            assert_eq!(segment_run_len(&batch), expected, "{sizes:?}");
+        }
+    }
+
+    /// Records every Host call as the list of datagrams that it carried.
+    #[derive(Default)]
+    struct BatchSocket {
+        calls: StdMutex<Vec<Vec<BytesMut>>>,
+        segment_attempts: std::sync::atomic::AtomicUsize,
+        segment_error: Option<io::ErrorKind>,
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocket for BatchSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:12000".parse().unwrap())
+        }
+
+        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            self.calls.lock().unwrap().push(vec![data.into()]);
+            Ok(data.len())
+        }
+
+        async fn send_segments(
+            &self,
+            datagrams: &[bytes::Bytes],
+            _addr: SocketAddr,
+            _meta: UdpSocketSendMeta,
+        ) -> io::Result<()> {
+            self.segment_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(kind) = self.segment_error {
+                return Err(kind.into());
+            }
+            let call = datagrams.iter().map(|x| x[..].into()).collect();
+            self.calls.lock().unwrap().push(call);
+            Ok(())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+    }
+
+    /// Sends `payloads` through a session whose ring already holds all of them.
+    async fn forward_queued(socket: BatchSocket, payloads: &[BytesMut]) -> Arc<BatchSocket> {
+        let socket = Arc::new(socket);
+        let mut rings = create_udp_session_rings();
+        let mut completions = Vec::new();
+        for payload in payloads {
+            let (completion, completed) = oneshot::channel();
+            rings
+                .session_send_tx
+                .try_send(UdpSessionOutbound::Datagram {
+                    payload: payload.clone(),
+                    completion,
+                })
+                .ok()
+                .unwrap();
+            completions.push(completed);
+        }
+        drop(rings.session_send_tx);
+        forward_udp_session_to_socket(
+            socket.clone(),
+            "127.0.0.1:12001".parse().unwrap(),
+            None,
+            UdpSessionCodec::Identity,
+            rings.session_send_rx,
+            UdpSessionClose::signal_only(rings.close_tx),
+        )
+        .await;
+        for (completed, payload) in completions.into_iter().zip(payloads) {
+            assert_eq!(completed.await.unwrap().unwrap(), payload.len());
+        }
+        socket
+    }
+
+    fn numbered_payloads(sizes: &[usize]) -> Vec<BytesMut> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(idx, len)| BytesMut::from(vec![idx as u8; *len].as_slice()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn queued_datagrams_share_sends_and_keep_their_order() {
+        let payloads = numbered_payloads(&[50, 100, 100, 100, 30, 100, 200]);
+        let socket = forward_queued(BatchSocket::default(), &payloads).await;
+        let calls = socket.calls.lock().unwrap();
+        assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [1, 4, 1, 1]);
+        assert_eq!(calls.concat(), payloads);
+    }
+
+    #[tokio::test]
+    async fn failed_segmented_send_falls_back_to_single_datagrams() {
+        for (kind, expected_attempts) in [
+            (io::ErrorKind::Unsupported, 1),
+            (io::ErrorKind::ConnectionRefused, 2),
+        ] {
+            // Two groups, so an unsupported Host must not be asked again.
+            let payloads = numbered_payloads(&[100, 100, 60, 100, 100]);
+            let socket = BatchSocket {
+                segment_error: Some(kind),
+                ..Default::default()
+            };
+            let socket = forward_queued(socket, &payloads).await;
+            assert_eq!(socket.calls.lock().unwrap().concat(), payloads);
+            assert_eq!(
+                socket
+                    .segment_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                expected_attempts
+            );
+        }
     }
 
     impl UdpSessionClose {
