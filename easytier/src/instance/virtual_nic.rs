@@ -1140,8 +1140,11 @@ impl NicCtx {
             net_ns: NetNS::new(None),
             ..nic_config
         };
-        // Only an explicitly configured name opts into sharing.
-        let backend = if cfg!(mobile) || !global_ctx.get_flags().dev_name.is_empty() {
+        // Mobile instances always share the platform VPN. Preserve implicit
+        // sharing for existing named TUNs unless the instance opts out.
+        let shared = cfg!(mobile)
+            || (!nic_config.dev_name.is_empty() && !global_ctx.get_flags().dedicated_tun);
+        let backend = if shared {
             NicBackend::Shared(registry.lock().await.create_member(
                 nic_config.dev_name.clone(),
                 nic_config,
