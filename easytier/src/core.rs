@@ -911,26 +911,30 @@ impl NetworkOptions {
         }
 
         for port_forward in self.port_forward.iter() {
-            let example_str = ", example: udp://0.0.0.0:12345/10.126.126.1:12345";
+            let invalid = |reason: &str| {
+                anyhow::anyhow!(
+                    "invalid port forward {port_forward}: {reason}, example: udp://0.0.0.0:12345/10.126.126.1:12345"
+                )
+            };
 
             let bind_addr = format!(
                 "{}:{}",
-                port_forward.host_str().expect("local bind host is missing"),
-                port_forward.port().expect("local bind port is missing")
+                port_forward
+                    .host_str()
+                    .ok_or_else(|| invalid("local bind host is missing"))?,
+                port_forward
+                    .port()
+                    .ok_or_else(|| invalid("local bind port is missing"))?
             )
             .parse()
-            .unwrap_or_else(|_| panic!("failed to parse local bind addr {}", example_str));
+            .map_err(|_| invalid("failed to parse local bind addr"))?;
 
             let dst_addr = port_forward
                 .path_segments()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .next()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .to_string()
+                .and_then(|mut segments| segments.next())
+                .ok_or_else(|| invalid("remote destination addr is missing"))?
                 .parse()
-                .unwrap_or_else(|_| {
-                    panic!("failed to parse remote destination addr {}", example_str)
-                });
+                .map_err(|_| invalid("failed to parse remote destination addr"))?;
 
             let port_forward_item = PortForwardRule {
                 bind_addr,
@@ -1969,6 +1973,26 @@ mod tests {
                 Cli::try_parse_from(["easytier-core", "--dhcp", value]).is_err(),
                 "accepted {value}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_port_forward_is_an_error() {
+        for value in [
+            "tcp://0.0.0.0/10.0.0.1:80",
+            "tcp://localhost:12345/10.0.0.1:80",
+            "tcp://0.0.0.0:12345",
+            "tcp://0.0.0.0:12345/10.0.0.1",
+        ] {
+            let options = NetworkOptions {
+                port_forward: vec![value.parse().unwrap()],
+                ..Default::default()
+            };
+
+            let error = options
+                .merge_into(&TomlConfigLoader::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(value), "{error}");
         }
     }
 
