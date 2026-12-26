@@ -1811,8 +1811,15 @@ impl PeerConn {
         let result = if is_heartbeat(&msg) {
             self.sink.send(msg).await
         } else {
+            let relayed = cfg!(windows)
+                && self.info.as_ref().is_some_and(|remote| {
+                    msg.peer_manager_header().is_some_and(|hdr| {
+                        hdr.from_peer_id.get() != self.my_peer_id
+                            || hdr.to_peer_id.get() != remote.my_peer_id
+                    })
+                });
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.should_yield_after_send() {
+            if result.is_ok() && self.sink.should_yield_after_send(relayed) {
                 // The producer still has work. Yield once to the writer,
                 // but keep the producer runnable on another worker instead
                 // of deferring its wake until the next I/O driver poll.
@@ -2231,20 +2238,24 @@ mod tests {
         }
 
         let (local, _remote) = create_ring_tunnel_pair();
-        let conn = PeerConn::new(
+        let mut conn = PeerConn::new(
             1,
             Arc::new(NoopPeerContext::default()),
             local,
             Arc::new(PeerSessionStore::new()),
         );
+        conn.info = Some(HandshakeRequest {
+            my_peer_id: 2,
+            ..Default::default()
+        });
         let producer = Arc::new(Producer(AtomicBool::new(false)));
         let waker = Waker::from(producer.clone());
         let mut cx = Context::from_waker(&waker);
         for i in 1..=32 {
             let mut packet = ZCPacket::new_with_payload(b"ready");
-            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            packet.fill_peer_manager_hdr(1, 3, PacketType::Data as u8);
             let mut send = std::pin::pin!(conn.send_msg(packet));
-            if i == 16 || i == 32 {
+            if (cfg!(windows) && i == 4) || i == 16 || i == 32 {
                 producer.0.store(false, Ordering::Relaxed);
                 assert!(send.as_mut().poll(&mut cx).is_pending());
                 assert!(producer.0.load(Ordering::Relaxed));
@@ -2253,6 +2264,9 @@ mod tests {
                 send.as_mut().poll(&mut cx),
                 std::task::Poll::Ready(Ok(()))
             ));
+            if i == 4 {
+                assert!(!conn.sink.should_yield_after_send(false));
+            }
         }
     }
 

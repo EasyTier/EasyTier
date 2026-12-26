@@ -31,6 +31,11 @@ where
 {
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// Tells the user what an unsupported scheme needs to work on this host.
+    fn unavailable_reason(&self, _scheme: &str) -> Option<String> {
+        None
+    }
+
     fn create(
         &self,
         request: ExternalListenerRequest,
