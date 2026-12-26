@@ -168,6 +168,53 @@ mod tests {
     use crate::{common::MachineIdOptions, instance::factory::native_instance_manager};
 
     #[tokio::test]
+    async fn config_server_short_link_uses_existing_http_redirect_connector() {
+        use super::*;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let input = format!("http://{}/join/short-token", http.local_addr().unwrap());
+        let endpoint = parse_config_server_endpoint(&input).unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(http.accept().await.unwrap().0);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: tcp://{target_addr}\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        let manager = native_instance_manager();
+        let config = TomlConfigLoader::default();
+        let ctx = Arc::new(GlobalCtx::new(config.clone()));
+        let mut flags = ctx.get_flags();
+        flags.bind_device = false;
+        config.set_flags(flags.clone());
+        ctx.set_flags(flags);
+        let connector = ConfigServerConnector {
+            url: endpoint.connect_url().clone(),
+            connector: runtime_one_shot_manual_connector(ctx, &config, manager.process_runtime())
+                .unwrap(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let _tunnel = connector.connect().await.unwrap();
+            assert!(server.await.unwrap().starts_with("GET /join/short-token "));
+            target.accept().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn test_manager_wait() {
         let manager = Arc::new(native_instance_manager());
         let temp_dir = tempfile::tempdir().unwrap();
