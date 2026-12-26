@@ -161,10 +161,11 @@ impl PeerMap {
 
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
         peer_id == self.my_peer_id
-            || self
-                .peer_map
-                .get(&peer_id)
-                .is_some_and(|peer| peer.announced.load(Ordering::Acquire))
+            || self.peer_map.get(&peer_id).is_some_and(|peer| {
+                // PeerConnAdded can trigger routing before the first PeerAdded.
+                // Only an admitted connection makes a pending peer reachable.
+                peer.announced.load(Ordering::Acquire) || peer.has_live_conns()
+            })
     }
 
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {
@@ -610,6 +611,26 @@ mod tests {
         assert!(peers.is_empty());
         assert!(!peers.has_peer(2));
         assert!(events.0.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_live_adjacency_can_forward_before_peer_added() {
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, Arc::new(PeerEvents::default()), 1);
+        peers.add_route(Arc::new(TestRelayRoute(None))).await;
+        let peer = peers.begin_admission(2);
+        assert!(peers.list_peers_with_conn().await.is_empty());
+        assert!(peers.need_relay_by_foreign_network(2).await.unwrap());
+
+        // Stop after PeerConnAdded, before add_new_peer_conn emits PeerAdded.
+        let (client, _server) = connection_pair().await;
+        peer.add_peer_conn(client).await.unwrap();
+        assert_eq!(peers.list_peers_with_conn().await, [2]);
+        assert_eq!(
+            peers.get_gateway_peer_id(2, NextHopPolicy::LeastHop).await,
+            Some(2)
+        );
+        assert!(!peers.need_relay_by_foreign_network(2).await.unwrap());
     }
 
     #[tokio::test]
