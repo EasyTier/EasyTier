@@ -99,7 +99,7 @@ where
         .resolve_udp_public_addr(local_socket.clone())
         .await?;
     let local_mapped_addr = resolved.mapped_addr;
-    let _local_port_mapping_lease = resolved.port_mapping_lease;
+    let local_port_mapping_lease = resolved.port_mapping_lease;
 
     tracing::debug!(
         ?local_mapped_addr,
@@ -142,7 +142,9 @@ where
                     match result {
                         Ok(socket) => {
                             tracing::info!(?socket, "hole punched");
-                            return Ok(Some(socket));
+                            return Ok(Some(
+                                socket.with_port_mapping_lease(local_port_mapping_lease),
+                            ));
                         }
                         Err(e) => {
                             tracing::error!(?e, "failed to connect with socket");
@@ -605,6 +607,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        connectivity::hole_punch::port_mapping::UdpPortMappingLease,
         proto::common::{NatType, StunInfo},
         socket::udp::VirtualUdpSocket,
     };
@@ -686,7 +689,15 @@ mod tests {
         sockets: std::sync::Mutex<Vec<std::sync::Weak<MockSocket>>>,
         drop_syn_packets: usize,
         required_punch_packets: usize,
+        port_mapping_lease: std::sync::Mutex<Option<Box<dyn UdpPortMappingLease>>>,
     }
+
+    #[derive(Debug)]
+    struct MockPortMappingLease {
+        _alive: Arc<()>,
+    }
+
+    impl UdpPortMappingLease for MockPortMappingLease {}
 
     impl MockRuntime {
         fn new() -> Self {
@@ -697,6 +708,7 @@ mod tests {
                 sockets: std::sync::Mutex::new(Vec::new()),
                 drop_syn_packets: 0,
                 required_punch_packets: 0,
+                port_mapping_lease: std::sync::Mutex::new(None),
             }
         }
     }
@@ -728,7 +740,7 @@ mod tests {
             self.resolve_count.fetch_add(1, Ordering::Relaxed);
             Ok(super::super::UdpResolvedPublicAddr {
                 mapped_addr: SocketAddr::from(([203, 0, 113, 1], 40000)),
-                port_mapping_lease: None,
+                port_mapping_lease: self.port_mapping_lease.lock().unwrap().take(),
             })
         }
 
@@ -912,6 +924,27 @@ mod tests {
             drop(sent);
             drop(result);
         }
+    }
+
+    #[tokio::test]
+    async fn cone_punch_keeps_port_mapping_lease_with_connected_session() {
+        let alive = Arc::new(());
+        let weak = Arc::downgrade(&alive);
+        let runtime = Arc::new(MockRuntime::new());
+        *runtime.port_mapping_lease.lock().unwrap() =
+            Some(Box::new(MockPortMappingLease { _alive: alive }));
+
+        let socket = punch_cone_to_cone(runtime, Arc::new(RecordingSignaling::new(0)), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(weak.upgrade().is_some());
+
+        let (connected, _) = socket.into_connected();
+        assert!(weak.upgrade().is_some());
+
+        drop(connected);
+        assert!(weak.upgrade().is_none());
     }
 
     #[tokio::test]
