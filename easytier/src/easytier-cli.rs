@@ -43,23 +43,28 @@ use easytier::{
                 VpnPortalClientPatch,
             },
             instance::{
-                AclManageRpc, AclManageRpcClientFactory, Connector, ConnectorManageRpc,
-                ConnectorManageRpcClientFactory, CredentialInfo, CredentialManageRpc,
-                CredentialManageRpcClientFactory, DumpRouteRequest, ForeignNetworkEntryPb,
-                GenerateCredentialRequest, GetAclStatsRequest, GetPrometheusStatsRequest,
-                GetStatsRequest, GetVpnPortalInfoRequest, GetWhitelistRequest,
-                GetWhitelistResponse, InstanceIdentifier, ListConnectorRequest,
-                ListCredentialsRequest, ListCredentialsResponse, ListForeignNetworkRequest,
+                AclManageRpc, AclManageRpcClientFactory, BanForeignNetworkRequest, Connector,
+                ConnectorManageRpc, ConnectorManageRpcClientFactory, CredentialInfo,
+                CredentialManageRpc, CredentialManageRpcClientFactory, DumpRouteRequest,
+                ForeignNetworkEntryPb, ForeignNetworkTrafficRpc,
+                ForeignNetworkTrafficRpcClientFactory, GenerateCredentialRequest,
+                GetAclStatsRequest, GetPrometheusStatsRequest, GetStatsRequest,
+                GetVpnPortalInfoRequest, GetWhitelistRequest, GetWhitelistResponse,
+                InstanceIdentifier, ListConnectorRequest, ListCredentialsRequest,
+                ListCredentialsResponse, ListForeignNetworkRequest,
+                ListForeignNetworkTrafficRequest, ListForeignNetworkTrafficResponse,
                 ListGlobalForeignNetworkRequest, ListMappedListenerRequest, ListPeerRequest,
                 ListPeerResponse, ListPortForwardRequest, ListPortForwardResponse,
                 ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest,
                 ListRouteResponse, MappedListener, MappedListenerManageRpc,
                 MappedListenerManageRpcClientFactory, MetricSnapshot, NodeInfo, PeerInfo,
                 PeerManageRpc, PeerManageRpcClientFactory, PortForwardManageRpc,
-                PortForwardManageRpcClientFactory, RevokeCredentialRequest, Route as ApiRoute,
-                ShowNodeInfoRequest, StatsRpc, StatsRpcClientFactory, TcpProxyEntryState,
-                TcpProxyEntryTransportType, TcpProxyRpc, TcpProxyRpcClientFactory,
-                TrustedKeySourcePb, VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
+                PortForwardManageRpcClientFactory, ResetForeignNetworkTrafficRequest,
+                RevokeCredentialRequest, Route as ApiRoute, SetForeignNetworkRateLimitRequest,
+                SetForeignRelayTotalLimitRequest, ShowNodeInfoRequest, StatsRpc,
+                StatsRpcClientFactory, TcpProxyEntryState, TcpProxyEntryTransportType, TcpProxyRpc,
+                TcpProxyRpcClientFactory, TrustedKeySourcePb, UnbanForeignNetworkRequest,
+                VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
                 instance_identifier::{InstanceSelector, Selector},
                 list_global_foreign_network_response, list_peer_route_pair,
             },
@@ -160,6 +165,11 @@ enum SubCommand {
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
+    #[command(
+        about = "show and limit relay traffic of foreign networks (shared node)",
+        visible_alias = "relay"
+    )]
+    RelayTraffic(RelayTrafficArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
 }
@@ -571,6 +581,134 @@ enum CredentialSubCommand {
 }
 
 #[derive(Args, Debug)]
+struct RelayTrafficArgs {
+    #[command(subcommand)]
+    sub_command: Option<RelayTrafficSubCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum RelayTrafficSubCommand {
+    /// List relay traffic of every foreign network served by this node
+    List {
+        #[arg(long, help = "also show networks that are offline")]
+        all: bool,
+    },
+    /// Limit the relay rate of a foreign network, e.g. `limit my-net 2M`
+    Limit {
+        #[arg(help = "foreign network name")]
+        network: String,
+        #[arg(
+            help = "bytes per second, suffixes K/M/G (1024 based) allowed; 0 removes the limit",
+            value_parser = parse_byte_size
+        )]
+        rate: u64,
+    },
+    /// Remove the manual rate limit of a foreign network
+    Unlimit {
+        #[arg(help = "foreign network name")]
+        network: String,
+    },
+    /// Disconnect a foreign network and reject its connections
+    Ban {
+        #[arg(help = "foreign network name")]
+        network: String,
+        #[arg(
+            short,
+            long,
+            help = "ban duration, e.g. 30m, 12h, 7d or seconds; omit to ban until unbanned",
+            value_parser = parse_duration_secs
+        )]
+        duration: Option<u64>,
+        #[arg(short, long, help = "reason shown in the list")]
+        reason: Option<String>,
+    },
+    /// Lift the ban of a foreign network
+    Unban {
+        #[arg(help = "foreign network name")]
+        network: String,
+    },
+    /// Reset traffic counters (and quota restrictions) of one or all networks
+    Reset {
+        #[arg(help = "foreign network name; omit to reset all networks")]
+        network: Option<String>,
+    },
+    /// Limit the relay rate of all foreign networks together, e.g. `total-limit 6M`
+    TotalLimit {
+        #[arg(
+            help = "bytes per second, suffixes K/M/G (1024 based) allowed; 0 removes the limit; \
+                    `config` goes back to --foreign-relay-total-bps-limit",
+            value_parser = parse_total_limit
+        )]
+        rate: TotalLimitArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TotalLimitArg {
+    /// Follow `foreign_relay_total_bps_limit` from the config.
+    Config,
+    /// Bytes per second; 0 removes the limit.
+    Bps(u64),
+}
+
+fn parse_total_limit(value: &str) -> Result<TotalLimitArg, String> {
+    if value.trim().eq_ignore_ascii_case("config") {
+        Ok(TotalLimitArg::Config)
+    } else {
+        parse_byte_size(value).map(TotalLimitArg::Bps)
+    }
+}
+
+fn parse_byte_size(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let upper = value.to_ascii_uppercase();
+    let upper = upper
+        .strip_suffix("IB")
+        .or_else(|| upper.strip_suffix('B'))
+        .unwrap_or(&upper);
+    let (number, multiplier) = match upper.chars().last() {
+        Some('K') => (&upper[..upper.len() - 1], 1024u64),
+        Some('M') => (&upper[..upper.len() - 1], 1024 * 1024),
+        Some('G') => (&upper[..upper.len() - 1], 1024 * 1024 * 1024),
+        _ => (upper, 1),
+    };
+    let number: f64 = number
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size `{value}`, expected e.g. 512K, 2M, 1G"))?;
+    if !number.is_finite() || number < 0.0 {
+        return Err(format!("invalid size `{value}`"));
+    }
+    Ok((number * multiplier as f64) as u64)
+}
+
+fn parse_duration_secs(value: &str) -> Result<u64, String> {
+    let value = value.trim().to_ascii_lowercase();
+    let (number, multiplier) = match value.chars().last() {
+        Some('s') => (&value[..value.len() - 1], 1u64),
+        Some('m') => (&value[..value.len() - 1], 60),
+        Some('h') => (&value[..value.len() - 1], 3600),
+        Some('d') => (&value[..value.len() - 1], 86_400),
+        _ => (value.as_str(), 1),
+    };
+    number
+        .trim()
+        .parse::<u64>()
+        .map(|n| n.saturating_mul(multiplier))
+        .map_err(|_| format!("invalid duration `{value}`, expected e.g. 30m, 12h, 7d"))
+}
+
+fn format_unix_time(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| unix.to_string())
+}
+
+#[derive(Args, Debug)]
 struct ServiceArgs {
     #[arg(short, long, default_value = env!("CARGO_PKG_NAME"), help = "service name")]
     name: String,
@@ -840,6 +978,62 @@ fn peer_cost(route: &ApiRoute, local_peer_id: u32) -> String {
 mod tests {
     use super::*;
     use easytier::proto::api::instance::PeerConnInfo;
+
+    #[test]
+    fn relay_traffic_parses_sizes_and_durations() {
+        assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+        assert_eq!(parse_byte_size("512K").unwrap(), 512 * 1024);
+        assert_eq!(parse_byte_size("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1.5MB").unwrap(), 3 * 512 * 1024);
+        assert_eq!(parse_byte_size("1GiB").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert!(parse_byte_size("abc").is_err());
+        assert!(parse_byte_size("-1M").is_err());
+
+        assert_eq!(parse_duration_secs("90").unwrap(), 90);
+        assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_duration_secs("12h").unwrap(), 43_200);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert!(parse_duration_secs("soon").is_err());
+    }
+
+    #[test]
+    fn relay_traffic_subcommands_parse() {
+        let cli =
+            Cli::try_parse_from(["easytier-cli", "relay-traffic", "limit", "net-a", "2M"]).unwrap();
+        assert!(matches!(
+            cli.sub_command,
+            SubCommand::RelayTraffic(RelayTrafficArgs {
+                sub_command: Some(RelayTrafficSubCommand::Limit { rate, .. })
+            }) if rate == 2 * 1024 * 1024
+        ));
+        let cli =
+            Cli::try_parse_from(["easytier-cli", "relay", "ban", "net-a", "-d", "1h"]).unwrap();
+        assert!(matches!(
+            cli.sub_command,
+            SubCommand::RelayTraffic(RelayTrafficArgs {
+                sub_command: Some(RelayTrafficSubCommand::Ban {
+                    duration: Some(3600),
+                    ..
+                })
+            })
+        ));
+        for (arg, expected) in [
+            ("6M", TotalLimitArg::Bps(6 * 1024 * 1024)),
+            ("0", TotalLimitArg::Bps(0)),
+            ("config", TotalLimitArg::Config),
+            ("CONFIG", TotalLimitArg::Config),
+        ] {
+            let cli = Cli::try_parse_from(["easytier-cli", "relay", "total-limit", arg]).unwrap();
+            assert!(matches!(
+                cli.sub_command,
+                SubCommand::RelayTraffic(RelayTrafficArgs {
+                    sub_command: Some(RelayTrafficSubCommand::TotalLimit { rate })
+                }) if rate == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["easytier-cli", "relay", "total-limit", "lots"]).is_err());
+    }
 
     #[cfg(feature = "websocket")]
     #[test]
@@ -1690,6 +1884,329 @@ impl<'a> CommandHandler<'a> {
             .scoped_client::<CredentialManageRpcClientFactory<BaseController>>("".to_string())
             .await
             .with_context(|| "failed to get credential client")?)
+    }
+
+    async fn get_foreign_traffic_client(
+        &self,
+    ) -> Result<Box<dyn ForeignNetworkTrafficRpc<Controller = BaseController>>, Error> {
+        Ok(self
+            .client
+            .lock()
+            .await
+            .scoped_client::<ForeignNetworkTrafficRpcClientFactory<BaseController>>("".to_string())
+            .await
+            .with_context(|| "failed to get foreign network traffic client")?)
+    }
+
+    async fn fetch_foreign_network_traffic(
+        &self,
+    ) -> Result<ListForeignNetworkTrafficResponse, Error> {
+        Ok(self
+            .get_foreign_traffic_client()
+            .await?
+            .list_foreign_network_traffic(
+                BaseController::default(),
+                ListForeignNetworkTrafficRequest {
+                    instance: Some(self.instance_selector.clone()),
+                },
+            )
+            .await?)
+    }
+
+    async fn handle_relay_traffic_list(&self, show_all: bool) -> Result<(), Error> {
+        let results = self
+            .collect_instance_results(|handler| Box::pin(handler.fetch_foreign_network_traffic()))
+            .await?;
+        let results = results
+            .into_iter()
+            .map(|result| {
+                result.map(|mut response| {
+                    if !show_all {
+                        response.networks.retain(|n| n.online || n.banned);
+                    }
+                    response
+                })
+            })
+            .collect::<Vec<_>>();
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        #[derive(tabled::Tabled, serde::Serialize)]
+        struct RelayTrafficRow {
+            #[tabled(rename = "network")]
+            network: String,
+            #[tabled(rename = "peers")]
+            peers: String,
+            #[tabled(rename = "rate")]
+            rate: String,
+            #[tabled(rename = "peak")]
+            peak: String,
+            #[tabled(rename = "period used")]
+            period: String,
+            #[tabled(rename = "total relayed")]
+            total: String,
+            #[tabled(rename = "dropped")]
+            dropped: String,
+            #[tabled(rename = "limit")]
+            limit: String,
+            #[tabled(rename = "status")]
+            status: String,
+        }
+
+        let rate = |bps: u64| format!("{}/s", format_size(bps, humansize::BINARY));
+        let size = |bytes: u64| format_size(bytes, humansize::BINARY);
+
+        self.print_results(&results, |response| {
+            if let Some(policy) = &response.policy {
+                let quota = policy
+                    .quota_bytes
+                    .map(|q| format!("{} per {}s", size(q), policy.period_secs))
+                    .unwrap_or_else(|| "unlimited".to_string());
+                let exceeded = match (policy.quota_bytes, policy.exceeded_bps) {
+                    (None, _) => String::new(),
+                    (Some(_), Some(bps)) => format!(", then throttle to {}", rate(bps)),
+                    (Some(_), None) => ", then ban until period ends".to_string(),
+                };
+                let global = policy
+                    .global_relay_bps_limit
+                    .map(|bps| format!(", global per-network limit {}", rate(bps)))
+                    .unwrap_or_default();
+                let blacklist = if policy.blacklist.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(", blacklist: {}", policy.blacklist)
+                };
+                println!("quota: {quota}{exceeded}{global}{blacklist}");
+                let total_limit = match policy.total_relay_bps_limit {
+                    Some(bps) => format!(
+                        "{} of {}{}",
+                        rate(policy.total_current_bps),
+                        rate(bps),
+                        if policy.total_relay_limit_overridden {
+                            " (runtime override)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => format!(
+                        "{} (unlimited{})",
+                        rate(policy.total_current_bps),
+                        if policy.total_relay_limit_overridden {
+                            ", runtime override"
+                        } else {
+                            ""
+                        }
+                    ),
+                };
+                println!(
+                    "total relay: {total_limit}, dropped by total limit: {}",
+                    size(policy.total_dropped_bytes)
+                );
+            }
+            if response.networks.is_empty() {
+                println!("No foreign network traffic yet");
+                return Ok(());
+            }
+            let rows = response
+                .networks
+                .iter()
+                .map(|n| {
+                    let mut limits = Vec::new();
+                    if let Some(bps) = n.manual_limit_bps {
+                        limits.push(format!("manual {}", rate(bps)));
+                    }
+                    if let Some(bps) = n.quota_limit_bps {
+                        limits.push(format!("quota {}", rate(bps)));
+                    }
+                    let status = if n.banned {
+                        let until = n
+                            .ban_until_unix
+                            .map(|t| format!(" until {}", format_unix_time(t)))
+                            .unwrap_or_default();
+                        format!(
+                            "BANNED{}{}{}",
+                            if n.ban_by_quota { " (quota)" } else { "" },
+                            until,
+                            if n.ban_reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", n.ban_reason)
+                            }
+                        )
+                    } else if n.online {
+                        "online".to_string()
+                    } else {
+                        format!(
+                            "offline, last active {}",
+                            format_unix_time(n.last_active_unix)
+                        )
+                    };
+                    RelayTrafficRow {
+                        network: n.network_name.clone(),
+                        peers: n.peer_count.to_string(),
+                        rate: rate(n.current_bps),
+                        peak: rate(n.peak_bps),
+                        period: match n.quota_bytes {
+                            Some(quota) if quota > 0 => format!(
+                                "{} / {} ({:.0}%)",
+                                size(n.period_bytes),
+                                size(quota),
+                                n.period_bytes as f64 * 100.0 / quota as f64
+                            ),
+                            _ => size(n.period_bytes),
+                        },
+                        total: format!("{} ({} pkts)", size(n.relayed_bytes), n.relayed_packets),
+                        dropped: size(n.dropped_bytes),
+                        limit: if limits.is_empty() {
+                            "-".to_string()
+                        } else {
+                            limits.join(", ")
+                        },
+                        status,
+                    }
+                })
+                .collect::<Vec<_>>();
+            print_output(
+                &rows,
+                self.output_format,
+                &["status"],
+                &["peak", "dropped", "total relayed"],
+                self.no_trunc,
+            )
+        })
+    }
+
+    async fn handle_relay_traffic_control(
+        &self,
+        command: &RelayTrafficSubCommand,
+    ) -> Result<(), Error> {
+        let client = self.get_foreign_traffic_client().await?;
+        let instance = Some(self.instance_selector.clone());
+        let ctrl = BaseController::default;
+        let message = match command {
+            RelayTrafficSubCommand::List { .. } => unreachable!(),
+            RelayTrafficSubCommand::Limit { network, rate } => {
+                client
+                    .set_foreign_network_rate_limit(
+                        ctrl(),
+                        SetForeignNetworkRateLimitRequest {
+                            instance,
+                            network_name: network.clone(),
+                            bps_limit: *rate,
+                        },
+                    )
+                    .await?;
+                if *rate == 0 {
+                    format!("removed relay rate limit of network {network}")
+                } else {
+                    format!(
+                        "relay rate of network {network} limited to {}/s",
+                        format_size(*rate, humansize::BINARY)
+                    )
+                }
+            }
+            RelayTrafficSubCommand::Unlimit { network } => {
+                client
+                    .set_foreign_network_rate_limit(
+                        ctrl(),
+                        SetForeignNetworkRateLimitRequest {
+                            instance,
+                            network_name: network.clone(),
+                            bps_limit: 0,
+                        },
+                    )
+                    .await?;
+                format!("removed relay rate limit of network {network}")
+            }
+            RelayTrafficSubCommand::Ban {
+                network,
+                duration,
+                reason,
+            } => {
+                let response = client
+                    .ban_foreign_network(
+                        ctrl(),
+                        BanForeignNetworkRequest {
+                            instance,
+                            network_name: network.clone(),
+                            duration_secs: duration.unwrap_or_default(),
+                            reason: reason.clone().unwrap_or_default(),
+                        },
+                    )
+                    .await?;
+                format!(
+                    "network {network} banned{}, {} peer(s) disconnected",
+                    duration
+                        .map(|d| format!(" for {d}s"))
+                        .unwrap_or_else(|| " until unbanned".to_string()),
+                    response.affected
+                )
+            }
+            RelayTrafficSubCommand::Unban { network } => {
+                let response = client
+                    .unban_foreign_network(
+                        ctrl(),
+                        UnbanForeignNetworkRequest {
+                            instance,
+                            network_name: network.clone(),
+                        },
+                    )
+                    .await?;
+                if response.affected > 0 {
+                    format!("network {network} unbanned")
+                } else {
+                    format!("network {network} was not banned")
+                }
+            }
+            RelayTrafficSubCommand::Reset { network } => {
+                let response = client
+                    .reset_foreign_network_traffic(
+                        ctrl(),
+                        ResetForeignNetworkTrafficRequest {
+                            instance,
+                            network_name: network.clone().unwrap_or_default(),
+                        },
+                    )
+                    .await?;
+                format!("reset traffic counters of {} network(s)", response.affected)
+            }
+            RelayTrafficSubCommand::TotalLimit { rate } => {
+                let (use_config, bps_limit) = match *rate {
+                    TotalLimitArg::Config => (true, 0),
+                    TotalLimitArg::Bps(bps) => (false, bps),
+                };
+                client
+                    .set_foreign_relay_total_limit(
+                        ctrl(),
+                        SetForeignRelayTotalLimitRequest {
+                            instance,
+                            use_config,
+                            bps_limit,
+                        },
+                    )
+                    .await?;
+                match *rate {
+                    TotalLimitArg::Config => {
+                        "total relay rate limit follows the config again".to_string()
+                    }
+                    TotalLimitArg::Bps(0) => {
+                        "removed total relay rate limit (until restart)".to_string()
+                    }
+                    TotalLimitArg::Bps(bps) => format!(
+                        "total relay rate of all foreign networks limited to {}/s (until restart)",
+                        format_size(bps, humansize::BINARY)
+                    ),
+                }
+            }
+        };
+        if *self.output_format == OutputFormat::Json {
+            println!("{}", serde_json::json!({ "message": message }));
+        } else {
+            println!("{message}");
+        }
+        Ok(())
     }
 
     async fn list_peers(&self) -> Result<ListPeerResponse, Error> {
@@ -4364,6 +4881,13 @@ async fn main() -> Result<(), Error> {
             CredentialSubCommand::Peers => {
                 handler.handle_credential_peers().await?;
             }
+        },
+        SubCommand::RelayTraffic(args) => match &args.sub_command {
+            Some(RelayTrafficSubCommand::List { all }) => {
+                handler.handle_relay_traffic_list(*all).await?;
+            }
+            None => handler.handle_relay_traffic_list(false).await?,
+            Some(command) => handler.handle_relay_traffic_control(command).await?,
         },
         SubCommand::GenAutocomplete { shell } => {
             let mut cmd = Cli::command();
