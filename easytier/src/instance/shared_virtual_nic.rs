@@ -725,6 +725,29 @@ impl SharedVirtualNicMember {
         .await
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+    pub(super) async fn restore_proxy_routes(&self, index: u32, routes: &BTreeSet<cidr::Ipv4Cidr>) {
+        // Re-adding a claim alone is a no-op: the in-memory delta is empty.
+        // Serialize with claim updates and preserve the effective source hint.
+        let shared = self.shared_nic.lock().await;
+        if !shared.is_valid()
+            || !shared
+                .is_current_member_registration(self.member_id, self.registration.registration_id)
+        {
+            return;
+        }
+        let Some(claims) = shared.ifcfg.member_claims.get(&self.member_id) else {
+            return;
+        };
+        let nic = shared.nic.lock().await;
+        for &cidr in routes {
+            let route = SharedIpv4Route::new(cidr.first_address(), cidr.network_length(), None);
+            if claims.ipv4_routes.contains(&route) {
+                nic.restore_proxy_route(index, cidr, shared.ifcfg.ipv4_route_source_hint(&route));
+            }
+        }
+    }
+
     pub async fn add_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error> {
         self.add_route_with_cost(address, cidr, None).await
     }

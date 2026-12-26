@@ -785,6 +785,30 @@ impl VirtualNic {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+    pub(super) fn restore_proxy_route(
+        &self,
+        index: u32,
+        cidr: cidr::Ipv4Cidr,
+        source_hint: Option<Ipv4Addr>,
+    ) {
+        // Never replace an existing route or resolve a reused name to a new device.
+        let result = self.config.net_ns.run(|| {
+            IfConfiger::add_ipv4_route_at_index(
+                index,
+                cidr.first_address(),
+                cidr.network_length(),
+                None,
+                source_hint,
+            )
+        });
+        match result {
+            Ok(()) => tracing::debug!(%cidr, index, "restored IPv4 proxy route"),
+            Err(Error::IOError(e)) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(err) => tracing::warn!(%cidr, index, ?err, "failed to restore IPv4 proxy route"),
+        }
+    }
+
     pub async fn remove_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error> {
         let _g = self.config.net_ns.guard();
         self.ifcfg
@@ -1423,6 +1447,23 @@ impl NicCtx {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+    async fn restore_proxy_routes(
+        backend: &NicBackend,
+        index: u32,
+        routes: &BTreeSet<cidr::Ipv4Cidr>,
+    ) {
+        match backend {
+            NicBackend::Dedicated(nic) => {
+                let nic = nic.lock().await;
+                for &cidr in routes {
+                    nic.restore_proxy_route(index, cidr, None);
+                }
+            }
+            NicBackend::Shared(member) => member.restore_proxy_routes(index, routes).await,
+        }
+    }
+
     async fn run_proxy_cidrs_route_updater(&mut self) -> Result<(), Error> {
         let packet_plane = self.packet_plane.clone();
         let global_ctx = self.global_ctx.clone();
@@ -1430,6 +1471,18 @@ impl NicCtx {
         let mut event_receiver = global_ctx.subscribe();
 
         let mut cur_proxy_cidrs = BTreeSet::<cidr::Ipv4Cidr>::new();
+
+        // Subscribe before the initial install. A Linux link cycle can flush
+        // routes without changing the advertised CIDRs or sending RTM_DELROUTE.
+        #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+        let mut monitor = {
+            let name = self.tun_ifname().await?;
+            global_ctx
+                .net_ns
+                .run(|| IfConfiger::watch_tun(&name))
+                .inspect_err(|err| tracing::warn!(?err, "cannot monitor TUN link and addresses"))
+                .ok()
+        };
 
         // Initial sync: get current proxy_cidrs state and apply routes
         let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
@@ -1446,7 +1499,27 @@ impl NicCtx {
 
         self.tasks.spawn(async move {
             loop {
-                let should_sync = match event_receiver.recv().await {
+                #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+                let event = if let Some(tun) = &monitor {
+                    tokio::select! {
+                        event = event_receiver.recv() => event,
+                        result = tun.next_recovery_event() => {
+                            match result {
+                                Ok(index) => Self::restore_proxy_routes(&backend, index, &cur_proxy_cidrs).await,
+                                Err(err) => {
+                                    tracing::warn!(?err, "TUN link and address monitor stopped");
+                                    monitor = None;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    event_receiver.recv().await
+                };
+                #[cfg(not(all(target_os = "linux", feature = "linux-netlink", not(mobile))))]
+                let event = event_receiver.recv().await;
+                let should_sync = match event {
                     Ok(GlobalCtxEvent::ProxyCidrsUpdated(_, _)) => true,
                     Ok(_) => false,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
