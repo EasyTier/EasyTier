@@ -219,6 +219,7 @@ pub struct OspfRouteTable {
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
+    proxy_cidr_revision: AtomicU64,
     cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
     next_hop_map_version: AtomicVersion,
 }
@@ -233,6 +234,7 @@ impl OspfRouteTable {
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
+            proxy_cidr_revision: AtomicU64::new(0),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
         }
@@ -689,6 +691,8 @@ impl OspfRouteTable {
         }
 
         self.cidr_peer_id_map.store(Arc::new(new_cidr_prefix_trie));
+        // Peer metadata can change before the IPv4 index is ready.
+        self.proxy_cidr_revision.fetch_add(1, Ordering::Release);
         self.cidr_v6_peer_id_map
             .store(Arc::new(new_cidr_v6_prefix_trie));
         tracing::trace!(
@@ -4371,6 +4375,13 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    pub(crate) fn proxy_cidr_revision(&self) -> u64 {
+        self.service_impl
+            .route_table
+            .proxy_cidr_revision
+            .load(Ordering::Acquire)
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
@@ -5171,6 +5182,87 @@ mod tests {
             peer_id,
             connected_peers: connected_peers.into_iter().collect(),
         }
+    }
+
+    #[cfg(feature = "proxy-cidr-monitor")]
+    #[tokio::test]
+    async fn proxy_cidr_revision_tracks_index_publication() {
+        use crate::{
+            events::{CoreEvent, CoreEventSink},
+            gateway::proxy::cidr_monitor::ProxyCidrMonitorRuntime,
+            peers::peer_manager::PeerManagerCore,
+        };
+
+        struct Events(tokio::sync::mpsc::UnboundedSender<CoreEvent>);
+        impl CoreEventSink for Events {
+            fn emit(&self, event: CoreEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+
+        let (manager, route, config) = PeerManagerCore::for_cidr_monitor_test();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = ProxyCidrMonitorRuntime::new(true, Arc::new(Events(tx)));
+        let published = &monitor.published.as_ref().unwrap().routes;
+        let mut next = async || {
+            let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let CoreEvent::ProxyCidrsUpdated { added, removed } = event else {
+                panic!("unexpected monitor event");
+            };
+            (added, removed)
+        };
+
+        // Withdraw a manual route after TUN preparation but before the
+        // first sample. The empty delta must still wake the consumer.
+        let prefix: Ipv4Cidr = "192.0.2.0/24".parse().unwrap();
+        let mut initial = (*config.snapshot()).clone();
+        initial.services.manual_routes = Some(BTreeSet::from([prefix]));
+        config.replace(initial.clone());
+        monitor.prepare(&config.snapshot());
+        assert!(published.load().contains(&prefix));
+        initial.services.manual_routes = None;
+        config.replace(initial);
+
+        // Sample between the peer timestamp change and the index swap.
+        // No further timestamp or configuration change will trigger a refresh.
+        let service = &route.service_impl;
+        let before = route.proxy_cidr_revision();
+        service.update_peer_info_last_update();
+        let timestamp = service.get_peer_info_last_update();
+        monitor.start(&manager, config).await;
+        assert_eq!(next().await, (vec![], vec![]));
+        assert!(published.load().is_empty());
+        assert_eq!(route.proxy_cidr_revision(), before);
+
+        let me = manager.my_peer_id();
+        let other = if me == 1 { 2 } else { 1 };
+        let mut owner = peer(other);
+        owner.info.proxy_cidrs.push(prefix.to_string());
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(me), owner],
+            conn_map: vec![connected(me, [other]), connected(other, [me])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        service
+            .route_table
+            .build_from_snapshot(me, &snapshot, &DefaultRouteCostCalculator);
+        assert_eq!(next().await, (vec![prefix], vec![]));
+        assert_eq!(**published.load(), BTreeSet::from([prefix]));
+
+        snapshot.version += 1;
+        snapshot.peer_infos[1].info.proxy_cidrs.clear();
+        snapshot.peer_infos[1].info.version += 1;
+        service
+            .route_table
+            .build_from_snapshot(me, &snapshot, &DefaultRouteCostCalculator);
+        assert_eq!(next().await, (vec![], vec![prefix]));
+        assert!(published.load().is_empty());
+        assert_eq!(service.get_peer_info_last_update(), timestamp);
+        monitor.stop().await;
     }
 
     #[test]

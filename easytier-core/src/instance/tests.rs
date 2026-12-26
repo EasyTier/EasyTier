@@ -1623,6 +1623,45 @@ virtual_ip = "10.82.0.2/24"
         assert!(shutdown_requested.load(Ordering::Acquire));
     }
 
+    #[cfg(feature = "proxy-cidr-monitor")]
+    #[tokio::test]
+    async fn tun_prepare_uses_latest_manual_routes() {
+        use std::collections::BTreeSet;
+
+        struct CheckRoutes(BTreeSet<cidr::Ipv4Cidr>);
+
+        #[async_trait]
+        impl InstanceRuntimeHost for CheckRoutes {
+            async fn prepare(
+                &self,
+                plane: Arc<CorePacketPlane>,
+            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
+                let diff = plane.published_proxy_cidr_diff(&BTreeSet::new()).unwrap();
+                assert_eq!(diff.current, self.0);
+                Ok(None)
+            }
+
+            async fn shutdown(&self) {}
+        }
+
+        let replacement = BTreeSet::from(["198.51.100.0/24".parse().unwrap()]);
+        for routes in [Some(BTreeSet::new()), Some(replacement), None] {
+            let mut config = test_config("prepare-routes");
+            config.connectivity.runtime.manual_routes =
+                Some(BTreeSet::from(["192.0.2.0/24".parse().unwrap()]));
+            let mut updated = runtime_snapshot(&config);
+            updated.services.manual_routes = routes.clone();
+            let (sink, _rx) = tokio::sync::mpsc::channel(16);
+            let mut host = adapters(None, Arc::new(sink));
+            host.proxy_cidr_monitor_enabled = true;
+            host.instance_runtime = Arc::new(CheckRoutes(routes.unwrap_or_default()));
+            let instance = CoreInstance::new(config, host).unwrap();
+            instance.update_runtime_config(updated).await.unwrap();
+            instance.start().await.unwrap();
+            instance.stop().await;
+        }
+    }
+
     #[tokio::test]
     async fn host_prepare_failure_runs_unified_cleanup() {
         #[derive(Default)]

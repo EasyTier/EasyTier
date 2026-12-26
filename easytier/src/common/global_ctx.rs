@@ -79,6 +79,14 @@ pub enum GlobalCtxEvent {
 pub type EventBus = tokio::sync::broadcast::Sender<GlobalCtxEvent>;
 pub type EventBusSubscriber = tokio::sync::broadcast::Receiver<GlobalCtxEvent>;
 
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct ProxyRouteUpdate {
+    pub added: Vec<cidr::Ipv4Cidr>,
+    pub removed: Vec<cidr::Ipv4Cidr>,
+    pub error: Option<std::io::ErrorKind>,
+}
+
 pub struct GlobalCtx {
     pub inst_name: String,
     pub id: uuid::Uuid,
@@ -87,6 +95,14 @@ pub struct GlobalCtx {
     pub network: NetworkIdentity,
 
     event_bus: EventBus,
+    #[cfg(test)]
+    pub(crate) route_gate: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) recovery_complete: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) static_ipv4_gate: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) proxy_route_updates: tokio::sync::broadcast::Sender<ProxyRouteUpdate>,
 
     cached_ipv4: AtomicCell<Option<cidr::Ipv4Inet>>,
     cached_ipv6: AtomicCell<Option<cidr::Ipv6Inet>>,
@@ -202,6 +218,14 @@ impl GlobalCtx {
             network,
 
             event_bus,
+            #[cfg(test)]
+            route_gate: Default::default(),
+            #[cfg(test)]
+            recovery_complete: Default::default(),
+            #[cfg(test)]
+            static_ipv4_gate: Default::default(),
+            #[cfg(test)]
+            proxy_route_updates: tokio::sync::broadcast::channel(16).0,
             cached_ipv4: AtomicCell::new(ipv4),
             cached_ipv6: AtomicCell::new(ipv6),
             hostname: Mutex::new(hostname),

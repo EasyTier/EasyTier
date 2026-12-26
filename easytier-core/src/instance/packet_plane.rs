@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use crate::{
     config::runtime::CoreRuntimeConfigStore,
     gateway::magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource},
-    gateway::proxy::cidr_monitor::{ProxyCidrDiff, collect_proxy_cidr_diff},
+    gateway::proxy::cidr_monitor::{
+        ProxyCidrDiff, PublishedProxyCidrs, collect_proxy_cidr_diff, diff_proxy_cidrs,
+    },
     host::packet::HostPacket,
     peers::peer_manager::PeerManagerCore,
 };
@@ -26,19 +28,19 @@ use super::packet_io::parse_ip_packet;
 pub struct CorePacketPlane {
     peer_manager: Arc<PeerManagerCore>,
     runtime_config: CoreRuntimeConfigStore,
-    proxy_cidr_monitor_available: bool,
+    published_proxy_cidrs: Option<Arc<PublishedProxyCidrs>>,
 }
 
 impl CorePacketPlane {
     pub(super) fn new(
         peer_manager: Arc<PeerManagerCore>,
         runtime_config: CoreRuntimeConfigStore,
-        proxy_cidr_monitor_available: bool,
+        published_proxy_cidrs: Option<Arc<PublishedProxyCidrs>>,
     ) -> Self {
         Self {
             peer_manager,
             runtime_config,
-            proxy_cidr_monitor_available,
+            published_proxy_cidrs,
         }
     }
 
@@ -62,13 +64,33 @@ impl CorePacketPlane {
             .map_err(Into::into)
     }
 
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn pause_proxy_cidr_sampling(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.published_proxy_cidrs
+            .as_ref()
+            .expect("proxy CIDR monitor disabled")
+            .sample_gate
+            .clone()
+            .lock_owned()
+            .await
+    }
+
+    /// Diff against the monitor's latest published set, including manual routes
+    /// before the first sample. This never samples the live peer table.
+    pub fn published_proxy_cidr_diff(
+        &self,
+        previous: &BTreeSet<cidr::Ipv4Cidr>,
+    ) -> Option<ProxyCidrDiff> {
+        let current = self.published_proxy_cidrs.as_ref()?.routes.load_full();
+        Some(diff_proxy_cidrs(previous, (*current).clone()))
+    }
+
     pub async fn proxy_cidr_diff(
         &self,
         previous: &BTreeSet<cidr::Ipv4Cidr>,
     ) -> Option<ProxyCidrDiff> {
-        if !self.proxy_cidr_monitor_available {
-            return None;
-        }
+        self.published_proxy_cidrs.as_ref()?;
         Some(
             collect_proxy_cidr_diff(self.peer_manager.as_ref(), &self.runtime_config, previous)
                 .await,
