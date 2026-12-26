@@ -228,9 +228,12 @@ impl Peer {
             *binding = Some(conn_pubkey);
         }
 
-        conn.start_recv_loop(self.packet_recv_chan.clone()).await;
+        let start_recv = conn.prepare_recv_loop();
         conn.start_pingpong();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        // A queued request can trigger an immediate reply on another worker.
+        // Let the receiver run only once send_msg can select this connection.
+        let _ = start_recv.send(self.packet_recv_chan.clone());
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -453,11 +456,7 @@ mod tests {
         .into()
     }
 
-    async fn add_connection(
-        peer: &Peer,
-        recv: PacketRecvChan,
-        rtt: Option<u32>,
-    ) -> (PeerConnId, PeerConn) {
+    async fn connection_pair() -> (PeerConn, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
         let context = Arc::new(NoopPeerContext::default());
@@ -469,6 +468,15 @@ mod tests {
         );
         left.unwrap();
         right.unwrap();
+        (client, server)
+    }
+
+    async fn add_connection(
+        peer: &Peer,
+        recv: PacketRecvChan,
+        rtt: Option<u32>,
+    ) -> (PeerConnId, PeerConn) {
+        let (client, mut server) = connection_pair().await;
         server.start_recv_loop(recv).await;
         if let Some(rtt) = rtt {
             client.record_latency_for_test(rtt);
@@ -481,6 +489,80 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_request_can_be_answered_during_admission() {
+        // Queue a request before admission so another worker can answer it
+        // as soon as the receive loop starts.
+        for _ in 0..256 {
+            let (tx, mut requests) = create_packet_recv_chan();
+            let peer = Arc::new(Peer::new(2, tx, Arc::new(NoopPeerContext::default())));
+            let (client, mut server) = connection_pair().await;
+            let (tx, mut replies) = create_packet_recv_chan();
+            server.start_recv_loop(tx).await;
+            let mut request = ZCPacket::new_with_payload(b"request");
+            request.fill_peer_manager_hdr(2, 1, PacketType::RpcReq as u8);
+            server.send_msg(request).await.unwrap();
+
+            let responder = peer.clone();
+            let reply = tokio::spawn(async move {
+                assert_eq!(requests.recv().await.unwrap().payload(), b"request");
+                let mut response = ZCPacket::new_with_payload(b"reply");
+                response.fill_peer_manager_hdr(1, 2, PacketType::RpcResp as u8);
+                responder.send_msg(response).await
+            });
+            peer.add_peer_conn(client).await.unwrap();
+            crate::foundation::time::timeout(Duration::from_secs(2), async {
+                reply.await.unwrap().unwrap();
+                assert_eq!(replies.recv().await.unwrap().payload(), b"reply");
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_connection_does_not_run_or_replace_live_connection() {
+        let peer = new_peer();
+        let (tx, _rx) = create_packet_recv_chan();
+        let (id, _server) = add_connection(&peer, tx, None).await;
+        let (client, _other) = connection_pair().await;
+        let notify = client.get_close_notifier();
+        *peer.connection_binding.write() = Some(vec![1; 32]);
+        assert!(matches!(
+            peer.add_peer_conn(client).await,
+            Err(Error::SecretKeyError(_))
+        ));
+        assert!(notify.is_closed());
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), id);
+        assert_eq!(peer.conns.len(), 1);
+        assert_eq!(peer.get_peer_public_key(), Some(vec![1; 32]));
+        let old = peer.select_conn().unwrap().get_close_notifier();
+        let mut waiter = old.get_waiter().await.unwrap();
+        drop(peer);
+        // The cleanup task may still hold the cached connection.
+        crate::foundation::time::timeout(Duration::from_secs(1), waiter.recv())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(old.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cancelled_receive_start_closes_the_connection() {
+        let (mut client, _server) = connection_pair().await;
+        let notify = client.get_close_notifier();
+        let mut waiter = notify.get_waiter().await.unwrap();
+        drop(client.prepare_recv_loop());
+        assert!(
+            crate::foundation::time::timeout(Duration::from_secs(1), waiter.recv())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(client.is_closed());
     }
 
     #[tokio::test]

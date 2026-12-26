@@ -1668,9 +1668,13 @@ impl PeerConn {
     }
 
     pub async fn start_recv_loop(&mut self, packet_recv_chan: PacketRecvChan) {
-        let mut stream = self.recv.lock().await.take().unwrap();
+        let _ = self.prepare_recv_loop().send(packet_recv_chan);
+    }
+
+    pub(super) fn prepare_recv_loop(&mut self) -> tokio::sync::oneshot::Sender<PacketRecvChan> {
+        let mut stream = self.recv.get_mut().take().unwrap();
         let sink = self.sink.clone();
-        let sender = packet_recv_chan.clone();
+        let (start, ready) = tokio::sync::oneshot::channel();
         let close_event_notifier = self.close_event_notifier.clone();
         let ctrl_sender = self.ctrl_resp_sender.clone();
         let conn_info_for_instrument = self.get_conn_info();
@@ -1693,6 +1697,10 @@ impl PeerConn {
 
         self.tasks.spawn(
             async move {
+                let Ok(sender) = ready.await else {
+                    close_event_notifier.notify_close();
+                    return Ok(());
+                };
                 tracing::info!("start recving peer conn packet");
                 let mut task_ret = Ok(());
                 while let Some(ret) = stream.next().await {
@@ -1750,6 +1758,7 @@ impl PeerConn {
                 tracing::info_span!("peer conn recv loop", conn_info = ?conn_info_for_instrument),
             ),
         );
+        start
     }
 
     pub fn start_pingpong(&mut self) {
