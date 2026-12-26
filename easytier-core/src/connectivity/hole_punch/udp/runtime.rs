@@ -48,6 +48,16 @@ impl UdpPunchSocket {
         }
     }
 
+    pub(crate) fn with_port_mapping_lease(
+        mut self,
+        lease: Option<Box<dyn UdpPortMappingLease>>,
+    ) -> Self {
+        if let Some(lease) = lease {
+            self.lifetime_guard = Box::new((self.lifetime_guard, lease));
+        }
+        self
+    }
+
     pub(crate) fn into_connected(self) -> (ConnectedUdpSession, url::Url) {
         (
             ConnectedUdpSession::new(self.session, self.lifetime_guard),
