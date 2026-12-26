@@ -21,6 +21,8 @@ pub mod filter;
 pub mod framed;
 pub mod host_tunnel;
 pub mod mpsc;
+#[cfg(feature = "quic-proxy")]
+pub mod quic;
 pub mod ring;
 pub(crate) mod secure_datagram;
 pub mod stats;
