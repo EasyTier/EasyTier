@@ -30,7 +30,10 @@ use super::traits::{
     TcpProxyStream,
 };
 #[cfg(feature = "proxy-smoltcp-stack")]
-use crate::gateway::smoltcp::{SmolTcpStack, output_dst_ip};
+use crate::{
+    gateway::smoltcp::{SmolTcpStack, output_dst_ip},
+    packet::ZCPacketType,
+};
 
 fn spawn_tcp_proxy_task(
     lifecycle: &AtomicU64,
@@ -318,15 +321,22 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         let peer_manager = self.peer_manager.clone();
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
             while let Some(data) = output_rx.recv().await {
-                tracing::trace!(?data, "receive from smoltcp stack and send to peer manager");
-                let dst = match output_dst_ip(&data) {
+                let packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
+                tracing::trace!(
+                    payload_len = packet.payload_len(),
+                    "receive from smoltcp stack and send to peer manager"
+                );
+                let dst = match output_dst_ip(packet.payload()) {
                     Ok(dst) => dst,
                     Err(err) => {
-                        tracing::error!(?err, ?data, "invalid smoltcp output packet");
+                        tracing::error!(
+                            ?err,
+                            payload_len = packet.payload_len(),
+                            "invalid smoltcp output packet"
+                        );
                         continue;
                     }
                 };
-                let packet = ZCPacket::new_with_payload(&data);
                 if let Err(err) = peer_manager.send_msg_by_ip(packet, dst, false).await {
                     tracing::error!(?err, "send to peer failed in smoltcp sender");
                 }
