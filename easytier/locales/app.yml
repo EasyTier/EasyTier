@@ -220,6 +220,9 @@ core_clap:
   enable_udp_fec_quic:
     en: "include QUIC proxy traffic in UDP forward error correction when either peer enables UDP FEC"
     zh-CN: "任一端启用 UDP 前向纠错时，将 QUIC 代理流量纳入纠错"
+  ospf_sync_merge_window_ms:
+    en: "fixed OSPF update window for idle established sessions in ms (0 disables it, default 0, capped at 200)"
+    zh-CN: "OSPF 已建立的空闲会话收到更新通知后的合并窗口，单位为毫秒。默认值 0 表示关闭，上限为 200"
   relay_all_peer_rpc:
     en: "relay all peer rpc packets, even if the peer is not in the relay network whitelist. this can help peers not in relay network whitelist to establish p2p connection."
     zh-CN: "转发所有对等节点的RPC数据包，即使对等节点不在转发网络白名单中。这可以帮助白名单外网络中的对等节点建立P2P连接。"

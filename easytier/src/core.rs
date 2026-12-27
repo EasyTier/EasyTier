@@ -2028,6 +2028,8 @@ enabled = true
     #[test]
     fn test_cli_flags_from_schema_preserves_presence() {
         assert_eq!(parse_flags(&["easytier"]).unwrap(), FlagsPatch::default());
+        let timing = parse_flags(&["easytier", "--ospf-sync-merge-window-ms", "0"]).unwrap();
+        assert_eq!(timing.ospf_sync_merge_window_ms, Some(0));
         let patch = parse_flags(&[
             "easytier",
             "--disable-encryption",

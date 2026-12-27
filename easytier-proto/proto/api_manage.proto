@@ -116,6 +116,7 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+  optional uint32 ospf_sync_merge_window_ms = 81;
 }
 
 message ManagedCredentialConfig {
