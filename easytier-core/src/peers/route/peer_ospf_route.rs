@@ -2397,6 +2397,13 @@ impl Drop for SyncRouteSession {
     }
 }
 
+enum SyncOutcome {
+    Idle,
+    Synced,
+    Stale,
+    Failed,
+}
+
 struct PeerRouteServiceImpl {
     my_peer_id: PeerId,
     my_peer_route_id: u64,
@@ -3505,10 +3512,9 @@ impl PeerRouteServiceImpl {
         dst_peer_id: PeerId,
         peer_rpc: Arc<PeerRpcManager>,
         sync_as_initiator: bool,
-    ) -> bool {
+    ) -> SyncOutcome {
         let Some(session) = self.get_session(dst_peer_id) else {
-            // if session not exist, exit the sync loop.
-            return true;
+            return SyncOutcome::Idle;
         };
 
         let _session_lock = session.lock.lock();
@@ -3527,7 +3533,7 @@ impl PeerRouteServiceImpl {
             && !session.need_sync_initiator_info.load(Ordering::Relaxed)
             && !(sync_as_initiator && session.we_are_initiator.load(Ordering::Relaxed))
         {
-            return true;
+            return SyncOutcome::Idle;
         }
 
         tracing::debug!(
@@ -3571,7 +3577,7 @@ impl PeerRouteServiceImpl {
             Ok(raw_request) => raw_request,
             Err(error) => {
                 tracing::error!(?error, "failed to encode raw OSPF route request");
-                return false;
+                return SyncOutcome::Failed;
             }
         };
         ctrl.set_raw_input(raw_request.into());
@@ -3598,7 +3604,11 @@ impl PeerRouteServiceImpl {
                 ?request_snapshot,
                 "discard stale route sync response"
             );
-            return false;
+            // A session change must not mask an RPC failure or timeout.
+            return match ret {
+                Ok(resp) if resp.error.is_none() => SyncOutcome::Stale,
+                _ => SyncOutcome::Failed,
+            };
         }
 
         match ret.as_ref() {
@@ -3656,10 +3666,11 @@ impl PeerRouteServiceImpl {
                     }
                     session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                     self.request_missing_peer_infos(&session, resp);
+                    return SyncOutcome::Synced;
                 }
             }
         }
-        false
+        SyncOutcome::Failed
     }
 
     fn update_peer_info_last_update(&self) {
@@ -3817,26 +3828,35 @@ impl RouteSessionManager {
                     false
                 };
 
-                if service_impl
+                let outcome = service_impl
                     .sync_route_with_peer(dst_peer_id, peer_rpc.clone(), sync_as_initiator)
-                    .await
-                {
-                    if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
-                        last_clean_dst_saved_map = Instant::now();
-                        service_impl.clean_dst_saved_map(dst_peer_id);
+                    .await;
+                let delay_ms = match outcome {
+                    SyncOutcome::Idle => {
+                        if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
+                            last_clean_dst_saved_map = Instant::now();
+                            service_impl.clean_dst_saved_map(dst_peer_id);
+                        }
+                        retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
+                        break;
                     }
-                    // Successful sync: decay backoff towards base so the next
-                    // real failure still starts at a reasonable level, but
-                    // don't fully reset to avoid 50ms bursts during flapping.
-                    retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
-                    break;
-                }
+                    SyncOutcome::Synced => {
+                        // Recheck for updates queued while the RPC was in flight.
+                        retry_delay_ms = RETRY_BASE_MS;
+                        RETRY_BASE_MS
+                    }
+                    SyncOutcome::Stale => retry_delay_ms,
+                    SyncOutcome::Failed => {
+                        let delay = retry_delay_ms;
+                        retry_delay_ms = (delay * 2).min(RETRY_MAX_MS);
+                        delay
+                    }
+                };
 
                 drop(service_impl);
                 drop(peer_rpc);
 
-                crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-                retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
+                crate::foundation::time::sleep(Duration::from_millis(delay_ms)).await;
             }
 
             sync_now = sync_now.resubscribe();
@@ -4960,6 +4980,89 @@ mod tests {
         async fn recv(&self) -> anyhow::Result<ZCPacket> {
             std::future::pending().await
         }
+    }
+
+    struct SyncLoopback {
+        tx: tokio::sync::mpsc::UnboundedSender<ZCPacket>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ZCPacket>>,
+        requests: Arc<Mutex<Vec<tokio::time::Instant>>>,
+        session: Arc<SyncRouteSession>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerRpcManagerTransport for SyncLoopback {
+        fn my_peer_id(&self) -> PeerId {
+            1
+        }
+
+        async fn send(&self, msg: ZCPacket, dst: PeerId) -> anyhow::Result<()> {
+            let mut requests = self.requests.lock();
+            if dst == 2 {
+                requests.push(tokio::time::Instant::now());
+            } else {
+                let attempt = requests.len();
+                if attempt == 1 || attempt == 3 {
+                    // Invalidate the snapshot while the request is in flight.
+                    self.session.update_initiator_flag(false);
+                }
+                if attempt < 7 {
+                    // Queue another update without waking the session task.
+                    self.session.update_initiator_flag(true);
+                }
+                if attempt <= 2 {
+                    return Ok(()); // Lose the first two replies.
+                }
+            }
+            self.tx.send(msg).unwrap();
+            Ok(())
+        }
+
+        async fn recv(&self) -> anyhow::Result<ZCPacket> {
+            Ok(self.rx.lock().await.recv().await.unwrap())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_failed_route_syncs_increase_backoff() {
+        let service = Arc::new(test_service_impl(1));
+        let session = service.get_or_create_session(2);
+        session.update_initiator_flag(true);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = Arc::new(PeerRpcManager::new(SyncLoopback {
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            requests: requests.clone(),
+            session: session.clone(),
+        }));
+        let remote = Arc::new(test_service_impl(2));
+        *remote.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 2,
+            peers: Default::default(),
+            peer_identity_types: Default::default(),
+            list_peers_calls: Default::default(),
+            get_peer_identity_type_calls: Default::default(),
+        }));
+        let receiver = remote.get_or_create_session(1);
+        let responder = RouteSessionManager::new(remote.clone(), rpc.clone());
+        rpc.rpc_server().registry().register(
+            OspfRouteRpcServer::new(Arc::new(responder)),
+            &service.context.network_name(),
+        );
+        rpc.run();
+        let manager = RouteSessionManager::new(service.clone(), rpc.clone());
+        manager.start_session_task(&session);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        rpc.stop().await;
+        let gaps: Vec<_> = requests
+            .lock()
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_millis())
+            .collect();
+        // Two timeouts, a stale reply, then successful follow-ups.
+        assert_eq!(gaps, [3050, 3100, 200, 50, 50, 50]);
+        assert_eq!(receiver.rpc_rx_count.load(Ordering::Relaxed), 7);
+        assert_eq!(session.rpc_tx_count.load(Ordering::Relaxed), 4);
     }
 
     struct TestPublicIpv6Runtime;
