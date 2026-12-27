@@ -572,6 +572,7 @@ impl PeerConn {
             PeerConnectionOrigin::Manual
             | PeerConnectionOrigin::Direct
             | PeerConnectionOrigin::Listener
+            | PeerConnectionOrigin::OverlayRing
             | PeerConnectionOrigin::UdpHolePunch
             | PeerConnectionOrigin::Attached => Duration::from_secs(32),
         }
@@ -1058,9 +1059,11 @@ impl PeerConn {
         );
 
         let algo = self.context.flags().encryption_algorithm.clone();
-        if self.is_attached() && network.network_name != remote_network_name {
+        if (self.is_attached() || self.context.feature_flags().overlay_owner_peer_id.is_some())
+            && network.network_name != remote_network_name
+        {
             return Err(Error::SecretKeyError(
-                "attached peer outside local network".to_owned(),
+                "peer outside local network".to_owned(),
             ));
         }
         let root_key = RootContext {
@@ -1569,7 +1572,9 @@ impl PeerConn {
 
             self.info = Some(handshake_rsp);
             self.is_client = Some(false);
-        } else if hdr.packet_type == PacketType::HandShake as u8 {
+        } else if hdr.packet_type == PacketType::HandShake as u8
+            && self.context.feature_flags().overlay_owner_peer_id.is_none()
+        {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             self.peer_session_store
                 .reject_downgrade(&SessionKey::new(rsp.network_name.clone(), rsp.my_peer_id))?;
@@ -1679,9 +1684,12 @@ impl PeerConn {
 
         let is_foreign_network =
             conn_info_for_instrument.network_name != self.context.network_identity().network_name;
-        let recv_limiter = self
-            .context
-            .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
+        let recv_limiter = if self.origin == PeerConnectionOrigin::OverlayRing {
+            None
+        } else {
+            self.context
+                .connection_recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network)
+        };
 
         self.tasks.spawn(
             async move {
@@ -1803,11 +1811,28 @@ impl PeerConn {
         let result = if is_heartbeat(&msg) {
             self.sink.send(msg).await
         } else {
+            let relayed = cfg!(windows)
+                && self.info.as_ref().is_some_and(|remote| {
+                    msg.peer_manager_header().is_some_and(|hdr| {
+                        hdr.from_peer_id.get() != self.my_peer_id
+                            || hdr.to_peer_id.get() != remote.my_peer_id
+                    })
+                });
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.should_yield_after_send() {
-                // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
-                tokio::task::yield_now().await;
+            if result.is_ok() && self.sink.should_yield_after_send(relayed) {
+                // The producer still has work. Yield once to the writer,
+                // but keep the producer runnable on another worker instead
+                // of deferring its wake until the next I/O driver poll.
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        return std::task::Poll::Ready(());
+                    }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                })
+                .await;
             }
             result
         };
@@ -2201,6 +2226,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_producer_requeues_itself_without_waiting_for_io() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct Producer(AtomicBool);
+        impl Wake for Producer {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (local, _remote) = create_ring_tunnel_pair();
+        let mut conn = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            local,
+            Arc::new(PeerSessionStore::new()),
+        );
+        conn.info = Some(HandshakeRequest {
+            my_peer_id: 2,
+            ..Default::default()
+        });
+        let producer = Arc::new(Producer(AtomicBool::new(false)));
+        let waker = Waker::from(producer.clone());
+        let mut cx = Context::from_waker(&waker);
+        for i in 1..=32 {
+            let mut packet = ZCPacket::new_with_payload(b"ready");
+            packet.fill_peer_manager_hdr(1, 3, PacketType::Data as u8);
+            let mut send = std::pin::pin!(conn.send_msg(packet));
+            if (cfg!(windows) && i == 4) || i == 16 || i == 32 {
+                producer.0.store(false, Ordering::Relaxed);
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                assert!(producer.0.load(Ordering::Relaxed));
+            }
+            assert!(matches!(
+                send.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            if i == 4 {
+                assert!(!conn.sink.should_yield_after_send(false));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
         use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
 
@@ -2449,6 +2519,7 @@ mod tests {
             (PeerConnectionOrigin::TcpHolePunch, true, 1),
             (PeerConnectionOrigin::UdpHolePunch, true, 32),
             (PeerConnectionOrigin::Attached, false, 32),
+            (PeerConnectionOrigin::OverlayRing, false, 32),
         ] {
             // Admission determines the policy even when the transport is a ring.
             let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();

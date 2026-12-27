@@ -401,8 +401,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 "nat dst port {} is in running listeners, ignore it",
                 entry.real_dst().port()
             );
-            entry.set_state(TcpNatEntryState::Closed);
-            service.engine.remove_entry(entry.id());
+            Self::close_client_after_connect_failure(&service, src_stream, entry).await;
             return;
         }
 
@@ -420,8 +419,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
         let Ok(dst_stream) = service.connector.connect(ctx.src, socket_dst).await else {
             tracing::error!("connect to dst failed: {:?}", entry);
-            entry.set_state(TcpNatEntryState::Closed);
-            service.engine.remove_entry(entry.id());
+            Self::close_client_after_connect_failure(&service, src_stream, entry).await;
             return;
         };
         let mut dst_stream: Box<dyn TcpProxyStream> = Box::new(dst_stream);
@@ -434,9 +432,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         let ret = copy_bidirectional(src_stream.as_mut(), dst_stream.as_mut()).await;
         tracing::info!(nat_entry = ?entry, ret = ?ret, "nat tcp connection closed");
 
-        entry.set_state(TcpNatEntryState::ClosingSrc);
-        let ret = timeout(Duration::from_secs(10), src_stream.shutdown()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "src tcp stream shutdown");
+        Self::shutdown_src_stream(&entry, &mut src_stream).await;
 
         entry.set_state(TcpNatEntryState::ClosingDst);
         let ret = timeout(Duration::from_secs(10), dst_stream.shutdown()).await;
@@ -444,6 +440,31 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
         drop(src_stream);
         drop(dst_stream);
+
+        entry.set_state(TcpNatEntryState::Closed);
+        crate::foundation::time::sleep(Duration::from_secs(10)).await;
+        service.engine.remove_entry(entry.id());
+    }
+
+    async fn shutdown_src_stream(entry: &TcpNatEntry, src_stream: &mut Box<dyn TcpProxyStream>) {
+        entry.set_state(TcpNatEntryState::ClosingSrc);
+        let ret = timeout(Duration::from_secs(10), src_stream.shutdown()).await;
+        tracing::info!(nat_entry = ?entry, ret = ?ret, "src tcp stream shutdown");
+    }
+
+    /// Closes a client stream whose destination connection failed (or was
+    /// denied) after the proxy had already accepted the client connection.
+    /// The client has completed its handshake against the proxy, so the NAT
+    /// mapping has to stay in place until the orderly shutdown is sent and the
+    /// stream is dropped, then is removed after the same delay as the normal
+    /// close path.
+    async fn close_client_after_connect_failure(
+        service: &Arc<Self>,
+        mut src_stream: Box<dyn TcpProxyStream>,
+        entry: Arc<TcpNatEntry>,
+    ) {
+        Self::shutdown_src_stream(&entry, &mut src_stream).await;
+        drop(src_stream);
 
         entry.set_state(TcpNatEntryState::Closed);
         crate::foundation::time::sleep(Duration::from_secs(10)).await;
@@ -567,8 +588,25 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
-    use tokio::io::AsyncReadExt;
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
+    use std::{
+        net::{IpAddr, SocketAddr, SocketAddrV4},
+        pin::Pin,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+    use crate::{
+        config::peers::PeerRuntimeSnapshot,
+        gateway::proxy::{
+            cidr_table::{ProxyCidrRule, ProxyCidrSnapshot},
+            traits::{ProxyRuntimeInfo, ProxyRuntimeSnapshot},
+        },
+        host::testkit::TestHost,
+        packet::PacketType,
+        peers::peer_manager::PortablePeerManagerConfig,
+    };
 
     async fn response_after_half_close(source_closes_first: bool, request_size: usize) {
         // Small buffers force the relay to make progress in both directions;
@@ -674,5 +712,504 @@ mod tests {
         let mut current = std::mem::take(&mut *tasks.lock());
         current.shutdown().await;
         assert!(current_dropped.load(Ordering::Acquire));
+    }
+
+    struct TestRuntime {
+        deny: AtomicBool,
+        connect_calls: AtomicUsize,
+    }
+
+    impl Default for TestRuntime {
+        fn default() -> Self {
+            Self {
+                deny: AtomicBool::new(false),
+                connect_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ProxyRuntimeInfo for TestRuntime {
+        fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot {
+            ProxyRuntimeSnapshot {
+                local_inet: Some("10.144.144.204/24".parse().unwrap()),
+                virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+                ..Default::default()
+            }
+        }
+
+        fn is_ip_local_virtual_ip(&self, _ip: &IpAddr) -> bool {
+            false
+        }
+    }
+
+    impl TcpProxyRuntime for TestRuntime {
+        fn should_deny_tcp_proxy(&self, _dst: SocketAddr) -> bool {
+            self.deny.load(Ordering::Acquire)
+        }
+
+        fn record_tcp_proxy_connect(&self, _ctx: TcpProxyConnectContext, _socket_dst: SocketAddr) {
+            self.connect_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct GatedFailConnector {
+        attempts: AtomicUsize,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl GatedFailConnector {
+        fn new() -> Self {
+            Self {
+                attempts: AtomicUsize::new(0),
+                gate: tokio::sync::Semaphore::new(0),
+            }
+        }
+
+        fn release(&self) {
+            self.gate.add_permits(1);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TcpProxyDestinationConnector for GatedFailConnector {
+        type DstStream = tokio::io::DuplexStream;
+
+        async fn connect(
+            &self,
+            _src: SocketAddr,
+            _dst: SocketAddr,
+        ) -> anyhow::Result<Self::DstStream> {
+            self.attempts.fetch_add(1, Ordering::AcqRel);
+            self.gate
+                .acquire()
+                .await
+                .expect("destination connect gate closed")
+                .forget();
+            anyhow::bail!("test destination connect failed")
+        }
+
+        fn proxy_mode(&self) -> TcpProxyMode {
+            TcpProxyMode::Tcp
+        }
+    }
+
+    type TestProxyService = TcpProxyService<TestRuntime, TestHost, GatedFailConnector>;
+
+    fn test_service(
+        runtime: Arc<TestRuntime>,
+        connector: Arc<GatedFailConnector>,
+    ) -> Arc<TestProxyService> {
+        let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        TcpProxyService::new_with_socket_context(
+            peer_manager,
+            runtime,
+            Arc::new(TestHost::default()),
+            connector,
+            Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+                rules: vec![ProxyCidrRule {
+                    cidr: "127.0.0.0/24".parse().unwrap(),
+                    mapped_cidr: Some("10.10.10.0/24".parse().unwrap()),
+                }],
+            })),
+            SocketContext::default(),
+        )
+    }
+
+    fn syn_packet(src: SocketAddrV4, dst: SocketAddrV4) -> ZCPacket {
+        let mut raw = vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN];
+        {
+            let mut ipv4 = Ipv4Packet::new_unchecked(&mut raw);
+            ipv4.set_version(4);
+            ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+            ipv4.set_total_len(
+                (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN) as u16,
+            );
+            ipv4.set_hop_limit(64);
+            ipv4.set_next_header(IpProtocol::Tcp);
+            ipv4.set_src_addr(*src.ip());
+            ipv4.set_dst_addr(*dst.ip());
+            ipv4.fill_checksum();
+        }
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut raw[smoltcp::wire::IPV4_HEADER_LEN..]);
+            tcp.set_src_port(src.port());
+            tcp.set_dst_port(dst.port());
+            tcp.set_header_len(smoltcp::wire::TCP_HEADER_LEN as u8);
+            tcp.set_syn(true);
+            tcp.fill_checksum(&IpAddress::Ipv4(*src.ip()), &IpAddress::Ipv4(*dst.ip()));
+        }
+
+        let mut packet = ZCPacket::new_with_payload(&raw);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        packet
+    }
+
+    fn packet_src(packet: &ZCPacket) -> SocketAddrV4 {
+        let ipv4 = Ipv4Packet::new_checked(packet.payload()).unwrap();
+        let tcp = TcpPacket::new_checked(ipv4.payload()).unwrap();
+        SocketAddrV4::new(ipv4.src_addr(), tcp.src_port())
+    }
+
+    fn accepted_entry(service: &TestProxyService) -> Arc<TcpNatEntry> {
+        let mut packet = syn_packet(
+            "10.144.144.206:50000".parse().unwrap(),
+            "10.10.10.42:80".parse().unwrap(),
+        );
+        let local_inet = "10.144.144.204/24".parse().unwrap();
+        let ctx = TcpProxyPeerContext {
+            local_inet: Some(local_inet),
+            virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+            local_port: 8899,
+            enable_exit_node: false,
+            no_tun: false,
+            smoltcp_enabled: false,
+        };
+        assert!(matches!(
+            service
+                .engine
+                .try_handle_peer_packet(TcpProxyMode::Tcp, &mut packet, ctx),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        ));
+        let translated_src = SocketAddr::V4(packet_src(&packet));
+        let entry = service
+            .engine
+            .accept_connection(translated_src, Some(local_inet))
+            .unwrap();
+        assert_eq!(entry.state(), TcpNatEntryState::ConnectingDst);
+        entry
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition was not reached");
+    }
+
+    struct TrackedClientStream {
+        inner: tokio::io::DuplexStream,
+        entry: Arc<TcpNatEntry>,
+        shutdown_calls: Arc<AtomicUsize>,
+        state_at_shutdown: Arc<std::sync::Mutex<Option<TcpNatEntryState>>>,
+    }
+
+    impl AsyncRead for TrackedClientStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TrackedClientStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            *self.state_at_shutdown.lock().unwrap() = Some(self.entry.state());
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_failure_gives_client_eof_and_keeps_mapping_until_delayed_removal() {
+        let runtime = Arc::new(TestRuntime::default());
+        let connector = Arc::new(GatedFailConnector::new());
+        let service = test_service(runtime, connector.clone());
+        let entry = accepted_entry(&service);
+        let (mut client, src) = tokio::io::duplex(64);
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let state_at_shutdown = Arc::new(std::sync::Mutex::new(None));
+        let src = TrackedClientStream {
+            inner: src,
+            entry: entry.clone(),
+            shutdown_calls: shutdown_calls.clone(),
+            state_at_shutdown: state_at_shutdown.clone(),
+        };
+
+        let task = tokio::spawn(TestProxyService::connect_to_nat_dst(
+            service.clone(),
+            Box::new(src),
+            entry.clone(),
+        ));
+
+        wait_until(|| connector.attempts.load(Ordering::Acquire) == 1).await;
+
+        // The proxy's userspace TCP stack has already accepted the client
+        // handshake, so this first write is accepted while the destination
+        // connect is still pending.
+        client.write_all(b"request").await.unwrap();
+        assert_eq!(entry.state(), TcpNatEntryState::ConnectingDst);
+
+        connector.release();
+        wait_until(|| shutdown_calls.load(Ordering::Acquire) >= 1).await;
+        assert_eq!(
+            *state_at_shutdown.lock().unwrap(),
+            Some(TcpNatEntryState::ClosingSrc)
+        );
+        assert!(
+            service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+
+        // The orderly shutdown reaches the client promptly, without keepalive.
+        let mut read_buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(1), client.read(&mut read_buf))
+            .await
+            .expect("client must observe EOF promptly");
+        assert_eq!(read.unwrap(), 0);
+
+        wait_until(|| entry.state() == TcpNatEntryState::Closed).await;
+        assert!(
+            service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+        assert!(
+            service
+                .engine
+                .list_entries()
+                .iter()
+                .any(|snapshot| snapshot.state == TcpNatEntryState::Closed)
+        );
+        assert!(!task.is_finished());
+
+        // Removal is delayed like the normal close path: still present at 9s.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(
+            service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+        assert!(service.engine.list_entries().is_empty());
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_destination_also_closes_client_before_delayed_removal() {
+        let runtime = Arc::new(TestRuntime {
+            deny: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let connector = Arc::new(GatedFailConnector::new());
+        let service = test_service(runtime, connector.clone());
+        let entry = accepted_entry(&service);
+        let (mut client, src) = tokio::io::duplex(64);
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let state_at_shutdown = Arc::new(std::sync::Mutex::new(None));
+        let src = TrackedClientStream {
+            inner: src,
+            entry: entry.clone(),
+            shutdown_calls: shutdown_calls.clone(),
+            state_at_shutdown: state_at_shutdown.clone(),
+        };
+
+        let task = tokio::spawn(TestProxyService::connect_to_nat_dst(
+            service.clone(),
+            Box::new(src),
+            entry.clone(),
+        ));
+
+        wait_until(|| shutdown_calls.load(Ordering::Acquire) >= 1).await;
+        assert_eq!(connector.attempts.load(Ordering::Acquire), 0);
+        assert_eq!(
+            *state_at_shutdown.lock().unwrap(),
+            Some(TcpNatEntryState::ClosingSrc)
+        );
+        assert!(
+            service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+
+        let mut read_buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(1), client.read(&mut read_buf))
+            .await
+            .expect("client must observe EOF promptly");
+        assert_eq!(read.unwrap(), 0);
+
+        wait_until(|| entry.state() == TcpNatEntryState::Closed).await;
+        assert!(
+            service
+                .engine
+                .is_tcp_proxy_flow(entry.src(), entry.mapped_dst())
+        );
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(service.engine.list_entries().is_empty());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kernel_socket_client_sees_prompt_close_after_connect_failure() {
+        let runtime = Arc::new(TestRuntime::default());
+        let connector = Arc::new(GatedFailConnector::new());
+        let service = test_service(runtime, connector.clone());
+        let entry = accepted_entry(&service);
+
+        // A host TCP connection whose handshake has already completed stands
+        // in for the kernel-backed proxy listener.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut client = client.unwrap();
+        let (src, _) = accepted.unwrap();
+
+        let task = tokio::spawn(TestProxyService::connect_to_nat_dst(
+            service.clone(),
+            Box::new(src),
+            entry.clone(),
+        ));
+        wait_until(|| connector.attempts.load(Ordering::Acquire) == 1).await;
+        client.write_all(b"request").await.unwrap();
+        connector.release();
+
+        let mut read_buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(2), client.read(&mut read_buf))
+            .await
+            .expect("kernel socket client must observe EOF/reset promptly");
+        match read {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected EOF or reset, got {other:?}"),
+        }
+
+        task.abort();
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    #[tokio::test]
+    async fn smoltcp_client_receives_fin_after_connect_failure() {
+        use crate::gateway::smoltcp::{
+            Net, NetConfig,
+            test_utils::{TcpPackets, recv_tcp_for_port},
+        };
+        use smoltcp::{
+            iface::Config,
+            phy::{DeviceCapabilities, Medium},
+            wire::{HardwareAddress, Ipv4Address, TcpControl},
+        };
+
+        let runtime = Arc::new(TestRuntime::default());
+        let connector = Arc::new(GatedFailConnector::new());
+        let service = test_service(runtime, connector.clone());
+        let entry = accepted_entry(&service);
+
+        let mut capabilities = DeviceCapabilities::default();
+        capabilities.max_transmission_unit = 1280;
+        capabilities.medium = Medium::Ip;
+        let (device, ingress, mut egress) =
+            crate::gateway::smoltcp::channel_device::ChannelDevice::new(capabilities);
+        let net = Net::new(
+            device,
+            NetConfig::new(
+                Config::new(HardwareAddress::Ip),
+                "10.126.126.1/24".parse().unwrap(),
+                Vec::new(),
+                None,
+            ),
+        );
+        let mut listener = net
+            .tcp_bind("10.126.126.1:34569".parse().unwrap())
+            .await
+            .unwrap();
+        let packets = TcpPackets::new("10.126.126.1".parse().unwrap(), 34569);
+        let client_ip = Ipv4Address::new(10, 126, 126, 2);
+        let client_port = 40000;
+        let client_seq = 1000;
+
+        ingress
+            .send(Ok(packets.syn(client_ip, client_port, client_seq)))
+            .await
+            .unwrap();
+        let syn_ack = recv_tcp_for_port(&mut egress, client_port).await;
+        assert_eq!(syn_ack.control, TcpControl::Syn);
+        ingress
+            .send(Ok(packets.ack(
+                client_ip,
+                client_port,
+                smoltcp::wire::TcpSeqNumber(client_seq + 1),
+                syn_ack.sequence + 1,
+            )))
+            .await
+            .unwrap();
+        let (src, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let task = tokio::spawn(TestProxyService::connect_to_nat_dst(
+            service.clone(),
+            Box::new(src),
+            entry.clone(),
+        ));
+        wait_until(|| connector.attempts.load(Ordering::Acquire) == 1).await;
+
+        // Send the client's first write and wait until smoltcp acknowledged it
+        // while the destination connect is still pending.
+        let data_seq = client_seq + 1;
+        let payload = b"request";
+        ingress
+            .send(Ok(packets.data(
+                client_ip,
+                client_port,
+                data_seq,
+                syn_ack.sequence.0 + 1,
+                payload,
+            )))
+            .await
+            .unwrap();
+        let ack = recv_tcp_for_port(&mut egress, client_port).await;
+        assert_eq!(ack.control, TcpControl::None);
+        assert_eq!(
+            ack.ack_number,
+            Some(smoltcp::wire::TcpSeqNumber(data_seq + payload.len() as i32))
+        );
+        assert_eq!(connector.attempts.load(Ordering::Acquire), 1);
+        assert_eq!(entry.state(), TcpNatEntryState::ConnectingDst);
+
+        connector.release();
+        let fin = recv_tcp_for_port(&mut egress, client_port).await;
+        assert_eq!(fin.control, TcpControl::Fin);
+        assert_eq!(entry.state(), TcpNatEntryState::ClosingSrc);
+
+        task.abort();
     }
 }

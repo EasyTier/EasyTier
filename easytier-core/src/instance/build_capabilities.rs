@@ -28,6 +28,26 @@ fn validate_snapshot(
     peer: &PeerRuntimeSnapshot,
 ) -> anyhow::Result<()> {
     let core = &peer.runtime.core;
+    let has_derp_peer = peer
+        .pinned_peers
+        .iter()
+        .any(|(url, _)| url.scheme() == "derp");
+    if has_derp_peer {
+        require(cfg!(feature = "derp"), true, "DERP discovery")?;
+        crate::tunnel::encrypt::validate_algorithm(&peer.flags.encryption_algorithm)?;
+        let identity = &peer.runtime.network_identity;
+        crate::config::validate_derp_settings(
+            &identity.network_name,
+            identity.network_secret.as_deref(),
+        )?;
+        anyhow::ensure!(
+            peer.runtime
+                .secure_mode
+                .as_ref()
+                .is_some_and(|config| config.enabled),
+            "DERP requires secure mode"
+        );
+    }
     require(DHCP_IPV4_AVAILABLE, runtime.dhcp_ipv4, "DHCP IPv4")?;
     require(DHCP_IPV6_AVAILABLE, runtime.dhcp_ipv6, "DHCP IPv6")?;
     require(
@@ -79,6 +99,16 @@ impl CoreInstanceConfig {
     /// Check that this build supports the services requested by the configuration.
     pub fn validate_build_capabilities(&self) -> anyhow::Result<()> {
         validate_snapshot(&self.connectivity.runtime, &self.peer.snapshot)?;
+        anyhow::ensure!(
+            !self
+                .peer
+                .snapshot
+                .pinned_peers
+                .iter()
+                .any(|(url, _)| url.scheme() == "derp")
+                || self.connectivity.startup_plan.connectivity == super::CoreConnectivityMode::Full,
+            "DERP discovery requires full connectivity"
+        );
         let flags = &self.peer.snapshot.flags;
         if flags.enable_encryption {
             crate::tunnel::encrypt::validate_algorithm(&flags.encryption_algorithm)?;

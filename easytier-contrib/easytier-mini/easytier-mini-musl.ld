@@ -9,6 +9,7 @@ SECTIONS
   {
     *(EXCLUDE_FILE (*crtbegin.o *crtend.o) .eh_frame)
     *(.eh_frame_hdr)
+    *(.pdr)
   }
 }
 INSERT AFTER .data;

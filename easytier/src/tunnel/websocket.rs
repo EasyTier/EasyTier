@@ -2,7 +2,8 @@ use super::FromUrl;
 use crate::tunnel::common::bind;
 use crate::{proto::common::TunnelInfo, socket::tcp::RuntimeTcpSocket};
 use anyhow::Context as _;
-use bytes::BytesMut;
+use base64::Engine as _;
+use bytes::{Bytes, BytesMut};
 use cidr::IpCidr;
 use easytier_core::{
     packet::{ZCPacket, ZCPacketType},
@@ -11,21 +12,30 @@ use easytier_core::{
 };
 use forwarded_header_value::ForwardedHeaderValue;
 use futures::{Sink, StreamExt};
+use http_body_util::Empty;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version, body::Body as _, header};
+use hyper_util::rt::TokioIo;
 use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
-use tokio_util::either::Either;
-use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, ServerBuilder};
+use tokio_util::{either::Either, task::AbortOnDropHandle};
+use tokio_websockets::{ClientBuilder, Message, ServerBuilder};
 use zerocopy::AsBytes as _;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const WS_HANDSHAKE_MAX_HEADERS: usize = 128;
+const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 static TRUSTED_PROXIES: LazyLock<Vec<IpCidr>> = LazyLock::new(|| {
     [
@@ -51,6 +61,238 @@ fn trusted_proxy_contains(ip: IpAddr) -> bool {
 
 fn websocket_error(error: impl std::fmt::Display) -> TunnelError {
     TunnelError::ProtocolError(format!("websocket error: {error}"))
+}
+
+fn compute_websocket_accept(key: &[u8]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key);
+    ctx.update(WS_GUID);
+    base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref())
+}
+
+fn header_contains_token(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case(expected))
+}
+
+fn join_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut joined = String::new();
+    for value in headers.get_all(name) {
+        let value = value.to_str().ok()?;
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(value);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn extract_forwarded_ip(headers: &HeaderMap, peer_ip: IpAddr) -> Option<IpAddr> {
+    if !trusted_proxy_contains(peer_ip) {
+        return None;
+    }
+    join_header_values(headers, "Forwarded")
+        .and_then(|value| ForwardedHeaderValue::from_forwarded(&value).ok())
+        .or_else(|| {
+            join_header_values(headers, "X-Forwarded-For")
+                .and_then(|value| ForwardedHeaderValue::from_x_forwarded_for(&value).ok())
+        })
+        .and_then(|forwarded| forwarded.remotest_forwarded_for_ip())
+}
+
+fn validate_server_upgrade_request(
+    req: &Request<hyper::body::Incoming>,
+) -> Result<String, &'static str> {
+    if req.method() != Method::GET {
+        return Err("upgrade request method must be GET");
+    }
+    if req.version() != Version::HTTP_11 {
+        return Err("upgrade request must use HTTP/1.1");
+    }
+    if !req.body().is_end_stream() {
+        return Err("upgrade request must not have a body");
+    }
+    if !header_contains_token(req.headers(), header::UPGRADE, "websocket") {
+        return Err("missing or invalid Upgrade header");
+    }
+    if !header_contains_token(req.headers(), header::CONNECTION, "upgrade")
+        || header_contains_token(req.headers(), header::CONNECTION, "close")
+    {
+        return Err("missing or invalid Connection header");
+    }
+    let version_ok = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == "13");
+    if !version_ok {
+        return Err("unsupported Sec-WebSocket-Version");
+    }
+    let key = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .map(|value| value.as_bytes().trim_ascii())
+        .filter(|key| !key.is_empty())
+        .ok_or("missing Sec-WebSocket-Key header")?;
+    Ok(compute_websocket_accept(key))
+}
+
+enum ServerUpgradeOutcome {
+    Upgraded {
+        forwarded_ip: Option<IpAddr>,
+        on_upgrade: hyper::upgrade::OnUpgrade,
+    },
+    Rejected(&'static str),
+}
+
+async fn accept_websocket_upgrade<S>(
+    stream: S,
+    peer_ip: IpAddr,
+) -> Result<(Option<IpAddr>, TokioIo<hyper::upgrade::Upgraded>), TunnelError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let outcome: Arc<StdMutex<Option<ServerUpgradeOutcome>>> = Arc::new(StdMutex::new(None));
+    let service_outcome = outcome.clone();
+
+    let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
+        let service_outcome = service_outcome.clone();
+        async move {
+            let response = match validate_server_upgrade_request(&req) {
+                Ok(accept_key) => {
+                    let forwarded_ip = extract_forwarded_ip(req.headers(), peer_ip);
+                    let on_upgrade = hyper::upgrade::on(&mut req);
+                    *service_outcome.lock().unwrap() = Some(ServerUpgradeOutcome::Upgraded {
+                        forwarded_ip,
+                        on_upgrade,
+                    });
+                    Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::CONNECTION, "Upgrade")
+                        .header(header::SEC_WEBSOCKET_ACCEPT, accept_key)
+                        .body(Empty::<Bytes>::new())
+                        .expect("101 upgrade response should be valid")
+                }
+                Err(reason) => {
+                    *service_outcome.lock().unwrap() = Some(ServerUpgradeOutcome::Rejected(reason));
+                    Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header(header::CONNECTION, "close")
+                        .body(Empty::<Bytes>::new())
+                        .expect("400 response should be valid")
+                }
+            };
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.max_headers(WS_HANDSHAKE_MAX_HEADERS);
+
+    builder
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await
+        .map_err(websocket_error)?;
+
+    let outcome = outcome.lock().unwrap().take();
+    match outcome {
+        Some(ServerUpgradeOutcome::Upgraded {
+            forwarded_ip,
+            on_upgrade,
+        }) => {
+            let upgraded = on_upgrade.await.map_err(websocket_error)?;
+            Ok((forwarded_ip, TokioIo::new(upgraded)))
+        }
+        Some(ServerUpgradeOutcome::Rejected(reason)) => Err(websocket_error(reason)),
+        None => Err(websocket_error("connection closed before upgrade request")),
+    }
+}
+
+async fn connect_websocket_upgrade<S>(
+    stream: S,
+    remote_url: &url::Url,
+) -> Result<TokioIo<hyper::upgrade::Upgraded>, TunnelError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let request_target = match remote_url.query() {
+        Some(query) => format!("{}?{query}", remote_url.path()),
+        None => remote_url.path().to_owned(),
+    };
+    let host_header = &remote_url[url::Position::BeforeHost..url::Position::AfterPort];
+    if host_header.is_empty() {
+        return Err(websocket_error("missing host in remote url"));
+    }
+
+    let key_bytes: [u8; 16] = rand::random();
+    let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+    let expected_accept = compute_websocket_accept(key.as_bytes());
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(request_target)
+        .header(header::HOST, host_header)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Empty::<Bytes>::new())
+        .map_err(websocket_error)?;
+
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.max_headers(WS_HANDSHAKE_MAX_HEADERS);
+    let (mut sender, connection) = builder
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(websocket_error)?;
+    let connection_task = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
+
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(websocket_error)?;
+    drop(sender);
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(websocket_error(format!(
+            "unexpected upgrade status: {}",
+            response.status()
+        )));
+    }
+    if !header_contains_token(response.headers(), header::UPGRADE, "websocket") {
+        return Err(websocket_error(
+            "missing or invalid Upgrade response header",
+        ));
+    }
+    if !header_contains_token(response.headers(), header::CONNECTION, "upgrade") {
+        return Err(websocket_error(
+            "missing or invalid Connection response header",
+        ));
+    }
+
+    let accept_valid = response
+        .headers()
+        .get(header::SEC_WEBSOCKET_ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == expected_accept);
+    if !accept_valid {
+        return Err(websocket_error("invalid Sec-WebSocket-Accept header"));
+    }
+
+    let upgraded = hyper::upgrade::on(response)
+        .await
+        .map_err(websocket_error)?;
+    connection_task
+        .await
+        .map_err(websocket_error)?
+        .map_err(websocket_error)?;
+
+    Ok(TokioIo::new(upgraded))
 }
 
 fn is_wss(url: &url::Url) -> Result<bool, TunnelError> {
@@ -233,28 +475,10 @@ where
         Either::Right(stream)
     };
 
-    let (request, stream) = ServerBuilder::new()
-        .limits(Limits::unlimited())
-        .max_headers(128)
-        .accept(stream)
-        .await
-        .map_err(websocket_error)?;
+    let (forwarded_ip, upgraded) = accept_websocket_upgrade(stream, peer_addr.ip()).await?;
+    let stream = ServerBuilder::new().serve(upgraded);
 
-    if trusted_proxy_contains(peer_addr.ip())
-        && let Some(forwarded) = request
-            .headers()
-            .get("Forwarded")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| ForwardedHeaderValue::from_forwarded(value).ok())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get("X-Forwarded-For")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| ForwardedHeaderValue::from_x_forwarded_for(value).ok())
-            })
-        && let Some(ip) = forwarded.remotest_forwarded_for_ip()
-    {
+    if let Some(ip) = forwarded_ip {
         remote_url
             .set_ip_host(ip)
             .map_err(|_| TunnelError::InvalidAddr(format!("invalid forwarded ip {ip}")))?;
@@ -389,19 +613,18 @@ where
         ),
     };
 
-    let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
-        .max_headers(128);
-    let stream: MaybeTlsStream<S> = if is_wss {
+    let stream = if is_wss {
         let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
         let sni = remote_url.domain().unwrap_or("localhost").to_owned();
         let server_name = rustls::pki_types::ServerName::try_from(sni)
             .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_owned()))?;
-        MaybeTlsStream::Rustls(tls.connect(server_name, stream).await?)
+        Either::Left(tls.connect(server_name, stream).await?)
     } else {
-        MaybeTlsStream::Plain(stream)
+        Either::Right(stream)
     };
 
-    let (client, _) = client.connect_on(stream).await.map_err(websocket_error)?;
+    let upgraded = connect_websocket_upgrade(stream, &remote_url).await?;
+    let client = ClientBuilder::new().take_over(upgraded);
     let (write, read) = client.split();
     Ok(Box::new(TunnelWrapper::new(
         read.filter_map(map_from_ws_message),
@@ -489,6 +712,14 @@ pub mod tests {
         "Forwarded: for=\"[2409:8a21:0:1::e87b]\"\r\nX-Forwarded-For: 203.0.113.5",
         "2409:8a21:0:1::e87b"
     )]
+    #[case::forwarded_unknown_then_ip_single_line(
+        "Forwarded: for=unknown, for=203.0.113.5",
+        "203.0.113.5"
+    )]
+    #[case::forwarded_unknown_then_ip_multi_line(
+        "Forwarded: for=unknown\r\nForwarded: for=203.0.113.5",
+        "203.0.113.5"
+    )]
     #[case::invalid_forwarded_falls_back(
         "Forwarded: for=invalid\r\nX-Forwarded-For: 2409:8a21:0:1::e87b",
         "2409:8a21:0:1::e87b"
@@ -544,5 +775,396 @@ pub mod tests {
             .map(|(_, v)| v.into_owned())
             .unwrap();
         assert_eq!(proxy_addr, peer_addr.to_string());
+    }
+
+    #[test]
+    fn rfc6455_accept_key_matches_test_vector() {
+        assert_eq!(
+            compute_websocket_accept(b"dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::angle_bracket_path("GET /<script> HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")]
+    #[case::quote_in_query("GET /?a=\"test\" HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")]
+    #[case::plain_http_without_upgrade("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")]
+    #[case::connection_close_upgrade(
+        "GET / HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Upgrade: websocket\r\n\
+         Connection: close, Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n"
+    )]
+    #[case::upgrade_with_body(
+        "GET / HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Content-Length: 5\r\n\
+         \r\n\
+         hello"
+    )]
+    #[tokio::test]
+    async fn ws_server_rejects_invalid_requests_without_panicking(#[case] raw_request: &str) {
+        let mut listener = WsTunnelListener::new("ws://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let listener_addr =
+            SocketAddr::from(([127, 0, 0, 1], listener.local_url().port().unwrap()));
+        let server_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let mut bad_stream = tokio::net::TcpStream::connect(listener_addr).await.unwrap();
+        bad_stream.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = timeout(Duration::from_secs(1), bad_stream.read(&mut buf))
+            .await
+            .expect("server should reply 400 promptly without keep-alive stall")
+            .unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "unexpected response: {response:?}"
+        );
+        drop(bad_stream);
+
+        let remote_url: url::Url = format!("ws://{listener_addr}/").parse().unwrap();
+        let client_socket = tokio::net::TcpStream::connect(listener_addr).await.unwrap();
+        let client_tunnel = timeout(
+            Duration::from_secs(3),
+            upgrade_connected(RuntimeTcpSocket::new(client_socket), remote_url),
+        )
+        .await
+        .expect("valid client should still connect after rejected request")
+        .unwrap();
+        let server_tunnel = timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("server should remain alive and accept subsequent client")
+            .unwrap();
+
+        let (mut server_rx, _) = server_tunnel.split();
+        let (_, mut client_tx) = client_tunnel.split();
+        client_tx
+            .send(ZCPacket::new_with_payload(b"still-alive"))
+            .await
+            .unwrap();
+        let received = timeout(Duration::from_secs(3), server_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.payload(), b"still-alive");
+    }
+
+    #[tokio::test]
+    async fn ws_server_handshake_respects_max_headers_limit() {
+        let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let local_url: url::Url = format!("ws://{addr}/").parse().unwrap();
+
+        // 100 custom headers + 5 standard WS headers = 105 (above 64, within 128)
+        let extra_ok: String = (0..100).map(|i| format!("X-Test-{i}: v\r\n")).collect();
+        let ok_request = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: keep-alive, Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             {extra_ok}\r\n"
+        );
+
+        let local_url_clone = local_url.clone();
+        let server_ok = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.unwrap();
+            let tunnel = upgrade_accepted(RuntimeTcpSocket::new(stream), local_url_clone)
+                .await
+                .unwrap();
+            (tcp_listener, tunnel)
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(ok_request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = client.read(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        let response_lower = response.to_ascii_lowercase();
+        assert!(response.contains("101 Switching Protocols"));
+        assert!(
+            response_lower.contains("upgrade: websocket\r\n"),
+            "missing Upgrade header in response: {response:?}"
+        );
+        assert!(
+            response_lower.contains("connection: upgrade\r\n"),
+            "missing Connection: Upgrade header in response: {response:?}"
+        );
+        assert!(
+            !response_lower.contains("connection: close"),
+            "101 response must not send Connection: close: {response:?}"
+        );
+        let (tcp_listener, _tunnel) = server_ok.await.unwrap();
+
+        // 130 custom headers > 128 -> rejected without panic
+        let extra_too_many: String = (0..130).map(|i| format!("X-Test-{i}: v\r\n")).collect();
+        let bad_request = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             {extra_too_many}\r\n"
+        );
+        let server_bad = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.unwrap();
+            upgrade_accepted(RuntimeTcpSocket::new(stream), local_url).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(bad_request.as_bytes()).await.unwrap();
+        assert!(server_bad.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn ws_client_handshake_respects_max_headers_and_rejects_non_101_promptly() {
+        let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let remote_url: url::Url = format!("ws://{addr}/relay?k=1").parse().unwrap();
+
+        // 1) Server returns 101 with 100 extra headers (> 25 upstream default, <= 128)
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let n = stream.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_text.starts_with("GET /relay?k=1 HTTP/1.1\r\n"));
+            let key = req_text
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| val.trim().to_owned())
+                })
+                .expect("client must send Sec-WebSocket-Key");
+            let accept = compute_websocket_accept(key.as_bytes());
+            let extra_headers: String = (0..100).map(|i| format!("X-Resp-{i}: v\r\n")).collect();
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 {extra_headers}\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            (tcp_listener, stream)
+        });
+
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _tunnel = timeout(
+            Duration::from_secs(3),
+            upgrade_connected(RuntimeTcpSocket::new(socket), remote_url.clone()),
+        )
+        .await
+        .unwrap()
+        .expect("client should accept 101 response with >64 and <=128 headers");
+        let (tcp_listener, _server_stream) = server_task.await.unwrap();
+
+        // 2) Server returns non-101 with keep-alive + body and holds socket open
+        let server_reject = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let _ = stream.read(&mut req_buf).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\n\
+                      Connection: keep-alive\r\n\
+                      Content-Length: 5\r\n\
+                      \r\n\
+                      hello",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err = timeout(
+            Duration::from_secs(1),
+            upgrade_connected(RuntimeTcpSocket::new(socket), remote_url),
+        )
+        .await
+        .expect("client should fail promptly on non-101 without waiting for keep-alive");
+        assert!(err.is_err());
+        server_reject.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_preserves_pipelined_first_frame() {
+        // Server side: client sends HTTP upgrade + masked binary frame in a single write
+        let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let local_url: url::Url = format!("ws://{addr}/").parse().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.unwrap();
+            upgrade_accepted(RuntimeTcpSocket::new(stream), local_url)
+                .await
+                .unwrap()
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut combined = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        )
+        .into_bytes();
+        let wire_ping = ZCPacket::new_with_payload(b"ping").tunnel_payload_bytes();
+        // FIN=1, opcode=binary(2), MASK=1, len=wire_ping.len(), mask=[0,0,0,0]
+        combined.extend_from_slice(&[0x82, 0x80 | (wire_ping.len() as u8), 0, 0, 0, 0]);
+        combined.extend_from_slice(&wire_ping);
+        client.write_all(&combined).await.unwrap();
+
+        let tunnel = timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut rx, _) = tunnel.split();
+        let packet = timeout(Duration::from_secs(3), rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.payload(), b"ping");
+
+        // Client side: server sends 101 + unmasked binary frame in a single write
+        let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let remote_url: url::Url = format!("ws://{addr}/").parse().unwrap();
+
+        let mock_server = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let n = stream.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req_text
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| val.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_websocket_accept(key.as_bytes());
+            let mut combined = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 \r\n"
+            )
+            .into_bytes();
+            let wire_pong = ZCPacket::new_with_payload(b"pong").tunnel_payload_bytes();
+            // FIN=1, opcode=binary(2), MASK=0, len=wire_pong.len()
+            combined.extend_from_slice(&[0x82, wire_pong.len() as u8]);
+            combined.extend_from_slice(&wire_pong);
+            stream.write_all(&combined).await.unwrap();
+            stream
+        });
+
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tunnel = timeout(
+            Duration::from_secs(3),
+            upgrade_connected(RuntimeTcpSocket::new(socket), remote_url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (mut rx, _) = tunnel.split();
+        let packet = timeout(Duration::from_secs(3), rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.payload(), b"pong");
+        let _keep_alive = mock_server.await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::ws_v4("ws", "127.0.0.1", "/tunnel/path?token=1")]
+    #[case::wss_v4("wss", "127.0.0.1", "/tunnel/path?token=1")]
+    #[case::ws_v6("ws", "[::1]", "/ws")]
+    #[tokio::test]
+    async fn ws_and_wss_roundtrip(#[case] scheme: &str, #[case] host: &str, #[case] path: &str) {
+        let bind_addr = if host == "[::1]" {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let tcp_listener = TcpListener::bind(bind_addr).await.unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let url: url::Url = format!("{scheme}://{host}:{port}{path}").parse().unwrap();
+
+        let server_url = url.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.unwrap();
+            upgrade_accepted(RuntimeTcpSocket::new(stream), server_url)
+                .await
+                .unwrap()
+        });
+
+        let socket = tokio::net::TcpStream::connect(tcp_listener_addr(host, port))
+            .await
+            .unwrap();
+        let client_tunnel = timeout(
+            Duration::from_secs(5),
+            upgrade_connected(RuntimeTcpSocket::new(socket), url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let server_tunnel = timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (mut server_rx, mut server_tx) = server_tunnel.split();
+        let (mut client_rx, mut client_tx) = client_tunnel.split();
+
+        client_tx
+            .send(ZCPacket::new_with_payload(b"hello-server"))
+            .await
+            .unwrap();
+        let from_client = timeout(Duration::from_secs(3), server_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_client.payload(), b"hello-server");
+
+        server_tx
+            .send(ZCPacket::new_with_payload(b"hello-client"))
+            .await
+            .unwrap();
+        let from_server = timeout(Duration::from_secs(3), client_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_server.payload(), b"hello-client");
+    }
+
+    fn tcp_listener_addr(host: &str, port: u16) -> SocketAddr {
+        let ip: IpAddr = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .unwrap();
+        SocketAddr::new(ip, port)
     }
 }

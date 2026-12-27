@@ -7,9 +7,27 @@ initial_nodes: 初始节点
 initial_nodes_help: |
   EasyTier 不分服务端/客户端。
   • 填“初始节点” = 插上网线，直接加入已有网络。
-  • 留空 = 节点独立启动，等别人来连，或你后续手动连。
+  • 留空 = 节点独立启动，等待其他节点连接。
+  • 填写 derp:// 初始节点 = 通过 DERP 发现节点并中继连接。
   • 无论直接还是间接连通（通过其他节点搭桥），都能组网互通。
   初始节点可以用自己的，也可以用别人分享的。
+derp_map:
+  add: 添加 DERP map
+  purpose: DERP 可用于节点发现，并在直连失败时提供中继连接。
+  services: EasyTier 支持兼容 Tailscale DERP 协议的中继服务。你可以自行部署 DERP 服务，或使用允许第三方客户端接入的服务。
+  source: 输入 DERP map 的公网 HTTPS 地址，或粘贴 JSON 内容。
+  local_source: 输入 DERP map 的 HTTP(S) 地址，或粘贴 JSON 内容。
+  help: 导入时会将可用节点添加到初始节点列表，后续不会自动刷新。使用 DERP 需要开启安全模式，且不支持临时凭据。
+  confirm: 添加节点
+  success: 已添加 {added} 个 DERP 节点（跳过 {skipped} 个重复项）
+  invalid_source: 请输入不含凭据和片段标识的公网 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  invalid_local_source: 请输入不含用户名、密码和片段标识（#）的 HTTP 或 HTTPS 地址，或粘贴 map 的 JSON 内容。
+  non_public_address: 服务器解析到非公网 IP 地址，无法下载 DERP map。请检查服务器的 DNS 设置，或直接粘贴 map 的 JSON 内容。
+  fetch_failed: 拉取 DERP map 失败，请检查该地址能否直接返回 map。
+  timeout: 拉取 DERP map 超时，请重试。
+  too_large: DERP map 超过 1 MiB 大小限制。
+  invalid_map: DERP map 格式无效，请检查 JSON 和节点信息。
+  no_nodes: 此 map 中没有可用的 DERP 节点。
 initial_node_placeholder: 例如：node.example.com
 virtual_ipv4: 虚拟IPv4地址
 virtual_ipv4_dhcp: DHCP
@@ -249,6 +267,15 @@ disable_udp_hole_punching_help: 禁用UDP打洞功能
 enable_udp_broadcast_relay: UDP 广播中继
 enable_udp_broadcast_relay_help: "仅 Windows：捕获物理网卡上的本机 UDP 广播包并转发给 EasyTier 对等节点，帮助局域网游戏发现房间。需要管理员权限。"
 
+enable_udp_fec: 启用 UDP 前向纠错（FEC）
+enable_udp_fec_help: 双方都支持 FEC 时，只需一端开启即可在 UDP 连接上双向纠错。
+
+enable_udp_fec_kcp: 对 KCP 代理流量启用 FEC
+enable_udp_fec_kcp_help: 任一端启用 UDP 前向纠错时，将 KCP 代理流量纳入纠错范围。
+
+enable_udp_fec_quic: 对 QUIC 代理流量启用 FEC
+enable_udp_fec_quic_help: 任一端启用 UDP 前向纠错时，将 QUIC 代理流量纳入纠错范围。
+
 disable_upnp: 禁用 UPnP
 disable_upnp_help: 禁用符合条件监听器的运行时 UPnP/NAT-PMP 端口映射；自动端口映射默认开启。
 
@@ -303,6 +330,9 @@ mapped_listeners_help: |
   例如：tcp://123.123.123.123:11223，可以指定多个。
 
 status:
+  overlay: 逻辑中继
+  overlay_peers: 逻辑中继节点
+  overlay_owner: 所属设备 Peer ID
   version: 内核版本
   local: 本机
   server: 服务器
@@ -472,6 +502,7 @@ web:
   device_management:
     edit_network: 编辑网络
     export_config: 导出配置
+    config_exported: 配置已导出
     delete_network: 删除网络
     network: 网络
     select_network: 选择网络
@@ -532,6 +563,7 @@ web:
     add_temporary_member: 添加为临时节点
     add_temporary_hint: 临时节点使用专属凭证接入，不会收到网络密钥；凭证到期或被吊销后自动断开
     add_temporary_needs_secure: 需要先在网络设置中开启安全模式才能添加临时节点
+    add_temporary_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭据，无法添加临时节点
     expires_at: 到期
     locate_credential: 查看凭证
     no_candidate_devices: 暂无可添加的设备
@@ -563,6 +595,7 @@ web:
     proxy_cidr_invalid: 无法识别的地址，请输入 IPv4 地址或 CIDR（如 192.168.1.0/24）
     tab_credentials: 临时凭证
     credentials_hint: 凭证用于临时设备短期接入本网络，到期自动失效
+    credentials_derp_unsupported: 含 DERP 初始节点的网络不支持临时凭证，请先吊销已有凭证再使用 DERP
     generate_credential: 生成凭证
     credential_id: 凭证 ID
     credential_secret: 凭证密钥

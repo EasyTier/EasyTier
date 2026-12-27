@@ -31,6 +31,56 @@ use tokio_util::task::AbortOnDropHandle;
 
 use dashmap::DashMap;
 
+/// Explains why FakeTCP does not work on this host, or returns `None` if it
+/// does.
+pub(crate) fn unavailable_reason() -> Option<&'static str> {
+    #[cfg(windows)]
+    if !netfilter::npcap::is_available() {
+        return Some(
+            "FakeTCP on Windows needs the Npcap driver. \
+             Install it from https://npcap.com/#download and restart EasyTier.",
+        );
+    }
+
+    None
+}
+
+/// Keeps the kernel's side of the connection quiet while the value lives.
+///
+/// The kernel sends no data itself, so every ACK for tunnel data looks invalid
+/// to it, and it answers with an ACK of its own. Windows does not limit these
+/// answers. Two Windows hosts would exchange tens of thousands per second, even
+/// while the tunnel is idle.
+#[cfg(windows)]
+async fn silence_kernel(socket: &mut stack::Socket) -> Option<netfilter::wfp::InboundBlock> {
+    let (SocketAddr::V4(local_addr), SocketAddr::V4(remote_addr)) =
+        (socket.local_addr(), socket.remote_addr())
+    else {
+        return None;
+    };
+
+    let block = tokio::task::spawn_blocking(move || {
+        netfilter::wfp::InboundBlock::new(local_addr, remote_addr)
+    })
+    .await
+    .map_err(io::Error::other)
+    .flatten();
+    match block {
+        Ok(block) => {
+            socket.take_over_acks();
+            Some(block)
+        }
+        Err(error) => {
+            tracing::warn!(?error, "failed to hide FakeTCP segments from the kernel");
+            None
+        }
+    }
+}
+
+/// Linux and macOS limit how often the kernel answers unexpected ACKs.
+#[cfg(not(windows))]
+async fn silence_kernel(_socket: &mut stack::Socket) {}
+
 struct IpToIfNameCache {
     ip_to_ifname: DashMap<IpAddr, (String, Option<MacAddr>)>,
 }
@@ -347,9 +397,26 @@ struct AcceptResult {
 impl FakeTcpSocketListener {
     pub(crate) async fn accept_socket(&mut self) -> Result<FakeTcpSocket, TunnelError> {
         tracing::debug!("FakeTcpSocketListener waiting for accept");
-        let (res, stack, socket) = loop {
+        // TODO: segments that arrive before the tuple is registered below are
+        // lost. A fast peer sends its first one right after the handshake, so
+        // its connection attempt then times out and has to be repeated.
+        let (res, stack, mut socket) = loop {
             let res = self.do_accept().await?;
-            let stack = self.get_stack(&res).await?;
+            let stack = match self.get_stack(&res).await {
+                Ok(stack) => stack,
+                // Not every interface can be captured, for example loopback
+                // on Windows. That must not take the listener down.
+                Err(error) => {
+                    tracing::warn!(
+                        target: "CORE::INSTANCE::CONNECTION",
+                        %error,
+                        interface_name = res.interface_name,
+                        remote_addr = %res.remote_addr,
+                        "cannot capture FakeTCP segments, dropping the accepted connection"
+                    );
+                    continue;
+                }
+            };
             let socket = stack.try_alloc_established_socket(
                 res.local_addr,
                 res.remote_addr,
@@ -373,10 +440,12 @@ impl FakeTcpSocketListener {
         );
 
         let transport_label = faketcp_transport_label(stack.driver_type());
+        let kernel_guard = silence_kernel(&mut socket).await;
         Ok(FakeTcpSocket::new(
             socket,
             transport_label,
-            (build_os_socket_reader_task(res.socket), stack),
+            // The kernel has to see the peer again when its socket closes.
+            (kernel_guard, build_os_socket_reader_task(res.socket), stack),
         ))
     }
 
@@ -459,7 +528,7 @@ async fn connect_socket_with_cache(
     let stack = stack::Stack::new(tun, mac);
     let transport_label = faketcp_transport_label(stack.driver_type());
 
-    let socket = stack
+    let mut socket = stack
         .try_alloc_established_socket(local_addr, remote_addr, stack::State::SynSent)
         .ok_or(TunnelError::InternalError(
             "FakeTCP stack closed while allocating socket".into(),
@@ -479,10 +548,11 @@ async fn connect_socket_with_cache(
 
     tracing::info!(local_addr = ?socket.local_addr(), "FakeTCP socket connected");
 
+    let kernel_guard = silence_kernel(&mut socket).await;
     Ok(FakeTcpSocket::new(
         socket,
         transport_label,
-        (build_os_socket_reader_task(os_stream), stack),
+        (kernel_guard, build_os_socket_reader_task(os_stream), stack),
     ))
 }
 
@@ -502,6 +572,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "loopback traffic does not pass an Npcap adapter")]
     async fn faketcp_socket_pingpong() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             #[cfg(target_family = "unix")]

@@ -1514,9 +1514,18 @@ pub async fn quic_proxy() {
     drop_insts(insts).await;
 }
 
+fn subnet_queue_time() -> tokio::time::Instant {
+    use nix::time::{ClockId, clock_gettime};
+    use std::sync::OnceLock;
+
+    static EPOCH: OnceLock<tokio::time::Instant> = OnceLock::new();
+    let cpu_time = clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).unwrap();
+    *EPOCH.get_or_init(tokio::time::Instant::now) + Duration::from(cpu_time)
+}
+
 #[rstest::rstest]
 #[serial_test::serial]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 pub async fn subnet_proxy_three_node_test(
     #[values(true, false)] no_tun: bool,
     #[values(true, false)] relay_by_public_server: bool,
@@ -1527,6 +1536,11 @@ pub async fn subnet_proxy_three_node_test(
     #[values(true, false)] dst_enable_kcp_proxy: bool,
     #[values(true, false)] dst_enable_quic_proxy: bool,
 ) {
+    // All three peers run on this thread. A preemption longer than the 50 ms
+    // queue age floor can drop the only UDP request or reply before it is sent.
+    // Measure queue age in thread CPU time. All I/O deadlines still use wall
+    // time and both payloads must round-trip in a single attempt.
+    let _queue_clock = easytier_core::tunnel::mpsc::use_queue_clock_for_test(subnet_queue_time);
     let network = prepare_linux_namespaces();
     let insts = init_three_node_ex(
         &network,
@@ -5670,7 +5684,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     // DHCP can temporarily assign the same IPv4 address to multiple peers.
     // Wait for conflict resolution and route propagation in both directions
     // before opening connections; IPv6 readiness alone does not imply this.
-    wait_for_condition(
+    wait_for_condition_named(
         || async {
             let ipv4_addresses = insts
                 .iter()
@@ -5687,7 +5701,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
             {
                 return false;
             }
-            for inst in &insts {
+            for (inst, address) in insts.iter().zip(&addresses) {
                 let routes = inst.get_core_instance().route_snapshots().await;
                 if routes.len() != insts.len() - 1 {
                     return false;
@@ -5704,10 +5718,24 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
                         return false;
                     }
                 }
+
+                // Linux can still mark an advertised TUN address tentative.
+                // Connecting then can pin the veth source for every SYN retry.
+                let ip = address.address();
+                match inst
+                    .get_global_ctx()
+                    .net_ns
+                    .run(|| std::net::UdpSocket::bind((ip, 0)))
+                {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => return false,
+                    Err(err) => panic!("failed to bind DHCPv6 address {ip}: {err}"),
+                }
             }
             true
         },
         Duration::from_secs(15),
+        "distinct addresses, matching peer routes and usable DHCPv6 addresses",
     )
     .await;
     for (index, inst) in insts.iter().enumerate() {

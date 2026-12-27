@@ -82,6 +82,33 @@ impl TcpPackets {
         self.control(src_addr, src_port, TcpControl::Fin, sequence, ack_number)
     }
 
+    pub(crate) fn data(
+        &self,
+        src_addr: Ipv4Address,
+        src_port: u16,
+        sequence: i32,
+        ack_number: i32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        self.packet(
+            src_addr,
+            TcpRepr {
+                src_port,
+                dst_port: self.local_port,
+                control: TcpControl::None,
+                seq_number: TcpSeqNumber(sequence),
+                ack_number: Some(TcpSeqNumber(ack_number)),
+                window_len: u16::MAX,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload,
+            },
+        )
+    }
+
     fn control(
         &self,
         src_addr: Ipv4Address,

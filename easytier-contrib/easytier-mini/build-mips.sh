@@ -11,6 +11,7 @@ if [ "${EASYTIER_MINI_MIPS_RUSTC_WRAPPER:-}" = "1" ]; then
         case "$mini_rustc_arg" in
             mips-unknown-linux-musl|mipsel-unknown-linux-musl)
                 exec "$mini_rustc" "$@" \
+                    -C "link-arg=-B$EASYTIER_MINI_MIPS_GCC_LD" \
                     -Zunstable-options \
                     -Cpanic=immediate-abort
                 ;;
@@ -27,7 +28,13 @@ cd "$mini_repo_dir"
 build_mips_target() {
     mini_target=$1
     mini_toolchain=$2
+    mini_gcc_ld="$(rustc --print target-libdir)/../bin/gcc-ld"
+    mini_mips_flags="-C relocation-model=static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
+
     PATH="$mini_repo_dir/musl_gcc/$mini_toolchain/bin:$PATH" \
+        EASYTIER_MINI_MIPS_GCC_LD="$mini_gcc_ld" \
+        CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$mini_mips_flags" \
+        CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$mini_mips_flags" \
         EASYTIER_MINI_MIPS_RUSTC_WRAPPER=1 \
         RUSTC_BOOTSTRAP=1 \
         RUSTC_WRAPPER="$mini_script_dir/build-mips.sh" \

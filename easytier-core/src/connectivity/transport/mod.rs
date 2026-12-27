@@ -1,12 +1,11 @@
-use std::future::Future;
-
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt};
 use url::Url;
 
 mod tcp;
 mod udp;
 
 pub(crate) use tcp::connect_tcp;
+pub(super) use udp::udp_candidates;
 pub use udp::{ConnectedUdpSession, UdpSessionMode, connect_udp};
 
 /// A host-created non-IP byte stream with host-provided endpoint metadata.
@@ -55,10 +54,9 @@ pub enum ConnectedTransport<TcpSocket> {
     ByteStream(ConnectedByteStream<TcpSocket>),
 }
 
-async fn first_success<F, T>(mut futures: FuturesUnordered<F>) -> anyhow::Result<T>
-where
-    F: Future<Output = anyhow::Result<T>> + Send,
-{
+pub(super) async fn first_success<T>(
+    mut futures: impl Stream<Item = anyhow::Result<T>> + Unpin,
+) -> anyhow::Result<T> {
     let mut last_error = None;
     while let Some(result) = futures.next().await {
         match result {

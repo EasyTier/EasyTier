@@ -22,7 +22,9 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use easytier_core::config::{
+    DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config, validate_derp_config,
+};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -199,6 +201,13 @@ struct NetworkOptions {
         help = t!("core_clap.ipv4").to_string()
     )]
     ipv4: Option<String>,
+
+    #[arg(
+        long = "derp-map",
+        env = "ET_DERP_MAP",
+        help = t!("core_clap.derp_map").to_string()
+    )]
+    derp_map: Option<String>,
 
     #[arg(
         long,
@@ -643,6 +652,19 @@ impl Cli {
 }
 
 impl NetworkOptions {
+    async fn expand_derp_map(&mut self) -> anyhow::Result<()> {
+        let Some(source) = self.derp_map.take() else {
+            return Ok(());
+        };
+        self.peers.extend(
+            crate::derp_map::load(&source)
+                .await?
+                .into_iter()
+                .map(|peer| peer.to_string()),
+        );
+        Ok(())
+    }
+
     fn parse_vpn_portal_listener(value: &str) -> anyhow::Result<SocketAddr> {
         let url: url::Url = value
             .parse()
@@ -922,26 +944,30 @@ impl NetworkOptions {
         }
 
         for port_forward in self.port_forward.iter() {
-            let example_str = ", example: udp://0.0.0.0:12345/10.126.126.1:12345";
+            let invalid = |reason: &str| {
+                anyhow::anyhow!(
+                    "invalid port forward {port_forward}: {reason}, example: udp://0.0.0.0:12345/10.126.126.1:12345"
+                )
+            };
 
             let bind_addr = format!(
                 "{}:{}",
-                port_forward.host_str().expect("local bind host is missing"),
-                port_forward.port().expect("local bind port is missing")
+                port_forward
+                    .host_str()
+                    .ok_or_else(|| invalid("local bind host is missing"))?,
+                port_forward
+                    .port()
+                    .ok_or_else(|| invalid("local bind port is missing"))?
             )
             .parse()
-            .unwrap_or_else(|_| panic!("failed to parse local bind addr {}", example_str));
+            .map_err(|_| invalid("failed to parse local bind addr"))?;
 
             let dst_addr = port_forward
                 .path_segments()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .next()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .to_string()
+                .and_then(|mut segments| segments.next())
+                .ok_or_else(|| invalid("remote destination addr is missing"))?
                 .parse()
-                .unwrap_or_else(|_| {
-                    panic!("failed to parse remote destination addr {}", example_str)
-                });
+                .map_err(|_| invalid("failed to parse remote destination addr"))?;
 
             let port_forward_item = PortForwardRule {
                 bind_addr,
@@ -959,6 +985,27 @@ impl NetworkOptions {
             cfg.set_credential_file(Some(credential_file.clone()));
         }
 
+        let mut flags = self.flags.clone();
+        #[allow(deprecated)]
+        if flags.tld_dns_zone.is_none() {
+            flags.tld_dns_zone = self.tld_dns_zone.clone();
+        }
+        cfg.patch_flags(flags);
+        let has_derp_peer = cfg
+            .get_peers()
+            .iter()
+            .any(|peer| peer.uri.scheme() == "derp");
+        if has_derp_peer {
+            anyhow::ensure!(
+                self.credential.is_none(),
+                "DERP does not support --credential"
+            );
+            anyhow::ensure!(
+                self.secure_mode != Some(false),
+                "DERP cannot be used with --secure-mode=false"
+            );
+        }
+
         if let Some(ref credential_secret) = self.credential {
             // --credential implies --secure-mode and sets the credential private key
             let c = SecureModeConfig {
@@ -967,8 +1014,10 @@ impl NetworkOptions {
                 local_public_key: None,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
+        } else if self.secure_mode == Some(true)
+            || (has_derp_peer
+                && (self.local_private_key.is_some() || self.local_public_key.is_some())
+                && cfg.get_secure_mode().is_none_or(|mode| mode.enabled))
         {
             // CLI key options replace the file's [secure_mode] keypair as a unit;
             // without them the keys already loaded from the config file win.
@@ -982,19 +1031,14 @@ impl NetworkOptions {
                         .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
                 };
             let c = SecureModeConfig {
-                enabled: secure_mode,
+                enabled: true,
                 local_private_key,
                 local_public_key,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
 
-        let mut flags = self.flags.clone();
-        #[allow(deprecated)]
-        if flags.tld_dns_zone.is_none() {
-            flags.tld_dns_zone = self.tld_dns_zone.clone();
-        }
-        cfg.patch_flags(flags);
+        validate_derp_config(cfg)?;
         #[cfg(not(feature = "tun"))]
         cfg.patch_flags(FlagsPatch {
             no_tun: Some(true),
@@ -1337,10 +1381,12 @@ async fn run_main(
 }
 
 async fn run_with_manager(
-    cli: Cli,
+    mut cli: Cli,
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    cli.network_options.expand_derp_map().await?;
+
     let explicit_config_file_count = cli.explicit_config_file_count();
     let dir_files = cli.config_dir_files()?;
     #[cfg(unix)]
@@ -1990,6 +2036,26 @@ mod tests {
     }
 
     #[test]
+    fn invalid_port_forward_is_an_error() {
+        for value in [
+            "tcp://0.0.0.0/10.0.0.1:80",
+            "tcp://localhost:12345/10.0.0.1:80",
+            "tcp://0.0.0.0:12345",
+            "tcp://0.0.0.0:12345/10.0.0.1",
+        ] {
+            let options = NetworkOptions {
+                port_forward: vec![value.parse().unwrap()],
+                ..Default::default()
+            };
+
+            let error = options
+                .merge_into(&TomlConfigLoader::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(value), "{error}");
+        }
+    }
+
+    #[test]
     fn test_network_options_merge_preserves_credential_identity() {
         let cfg = TomlConfigLoader::new_from_str(
             r#"
@@ -2238,6 +2304,35 @@ socket_mark = 42
         assert_eq!(flags.socket_mark, Some(0));
         #[cfg(not(feature = "tun"))]
         assert!(flags.no_tun);
+    }
+
+    #[test]
+    fn derp_cli_accepts_peer_and_rejects_old_flags() {
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier",
+                "--peers=derp://example.org",
+                "--network-name=private-mesh",
+                "--network-secret=MeshSecret123456",
+            ])
+            .unwrap();
+        let mut options = Cli::from_arg_matches(&matches).unwrap().network_options;
+        options.flags = flags_from(&matches).unwrap();
+        let config = TomlConfigLoader::default();
+        options.merge_into(&config).unwrap();
+        assert_eq!(config.get_peers().len(), 1);
+        assert_eq!(
+            config.get_peers()[0].uri,
+            "derp://example.org".parse().unwrap()
+        );
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+
+        assert!(
+            cli_command()
+                .try_get_matches_from(["easytier", "--enable-derp"])
+                .is_err()
+        );
     }
 
     #[test]

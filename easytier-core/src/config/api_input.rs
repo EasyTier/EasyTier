@@ -582,6 +582,7 @@ impl NetworkConfigExt for NetworkConfig {
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
         });
+        super::validate_derp_config(&cfg)?;
         Ok(cfg)
     }
 

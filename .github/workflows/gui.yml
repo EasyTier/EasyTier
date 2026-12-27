@@ -168,7 +168,7 @@ jobs:
               aarch64*) ARCH_DIR=arm64 ;;
           esac
           if [[ -n "$ARCH_DIR" ]]; then
-              find "./easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./easytier-gui/src-tauri/ \;
+              find "./easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f -name "*.dll" -exec cp {} ./easytier-gui/src-tauri/ \;
           fi
 
       - name: Validate macOS signing secrets

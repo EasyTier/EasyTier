@@ -816,6 +816,26 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
     builder.build().with(Style::rounded()).to_string()
 }
 
+fn overlay_owner(route: &ApiRoute) -> Option<u32> {
+    route.feature_flag.as_ref()?.overlay_owner_peer_id
+}
+
+fn route_display_name(route: &ApiRoute) -> String {
+    if route.hostname.is_empty() && overlay_owner(route).is_some() {
+        format!("overlay-{}", route.peer_id)
+    } else {
+        route.hostname.clone()
+    }
+}
+
+fn peer_cost(route: &ApiRoute, local_peer_id: u32) -> String {
+    if route.cost == 1 && overlay_owner(route) == Some(local_peer_id) {
+        "ring".to_owned()
+    } else {
+        cost_to_str(route.cost)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,6 +961,28 @@ records = [
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn overlay_labels_distinguish_local_ring_from_remote_routes() {
+        let mut route = ApiRoute {
+            peer_id: 42,
+            cost: 1,
+            ..Default::default()
+        };
+        assert_eq!(route_display_name(&route), "");
+        assert_eq!(peer_cost(&route, 7), "p2p");
+
+        route
+            .feature_flag
+            .get_or_insert_default()
+            .overlay_owner_peer_id = Some(7);
+        assert_eq!(route_display_name(&route), "overlay-42");
+        assert_eq!(peer_cost(&route, 7), "ring");
+        route.cost = 2;
+        assert_eq!(peer_cost(&route, 8), "relay(2)");
+        route.hostname = "named".into();
+        assert_eq!(route_display_name(&route), "named");
     }
 
     fn credential_route(peer_id: u32, ipv4: &str) -> ApiRoute {
@@ -2055,8 +2097,8 @@ impl<'a> CommandHandler<'a> {
             version: String,
         }
 
-        impl From<PeerRoutePair> for PeerTableItem {
-            fn from(p: PeerRoutePair) -> Self {
+        impl PeerTableItem {
+            fn from_pair(p: &PeerRoutePair, local_peer_id: u32) -> Self {
                 let route = p.route.clone().unwrap_or_default();
                 let lat_ms = if route.cost == 1 {
                     p.get_latency_ms().unwrap_or(0.0)
@@ -2070,8 +2112,8 @@ impl<'a> CommandHandler<'a> {
                         .map(|ip: easytier::proto::common::Ipv4Inet| ip.address.unwrap_or_default())
                         .map(|ip| ip.to_string())
                         .unwrap_or_default(),
-                    hostname: route.hostname.clone(),
-                    cost: cost_to_str(route.cost),
+                    hostname: route_display_name(&route),
+                    cost: peer_cost(&route, local_peer_id),
                     lat_ms: format!("{:.2}", lat_ms),
                     loss_rate: format!("{:.1}%", p.get_loss_rate().unwrap_or(0.0) * 100.0),
                     rx_bytes: format_size(p.get_rx_bytes().unwrap_or(0), humansize::DECIMAL),
@@ -2116,7 +2158,11 @@ impl<'a> CommandHandler<'a> {
         let build_items = |data: &PeerListData| {
             let mut items = Vec::with_capacity(data.peer_routes.len() + 1);
             items.push(PeerTableItem::from(data.node_info.clone()));
-            items.extend(data.peer_routes.iter().cloned().map(Into::into));
+            items.extend(
+                data.peer_routes
+                    .iter()
+                    .map(|pair| PeerTableItem::from_pair(pair, data.node_info.peer_id)),
+            );
             items.sort_by(|a, b| {
                 use std::net::{IpAddr, Ipv4Addr};
 
@@ -2489,7 +2535,7 @@ impl<'a> CommandHandler<'a> {
                 let route = p.route.clone().unwrap_or_default();
                 items.push(RouteTableItem {
                     ipv4: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
-                    hostname: route.hostname.clone(),
+                    hostname: route_display_name(&route),
                     proxy_cidrs: route.proxy_cidrs.clone().join(","),
                     next_hop_ipv4: if route.cost == 1 {
                         "DIRECT".to_string()
@@ -2505,7 +2551,11 @@ impl<'a> CommandHandler<'a> {
                     next_hop_hostname: if route.cost == 1 {
                         "DIRECT".to_string()
                     } else {
-                        next_hop_pair.route.clone().unwrap_or_default().hostname
+                        next_hop_pair
+                            .route
+                            .as_ref()
+                            .map(route_display_name)
+                            .unwrap_or_default()
                     },
                     next_hop_lat: next_hop_pair.get_latency_ms().unwrap_or(0.0),
                     path_len: route.cost,
@@ -2525,7 +2575,8 @@ impl<'a> CommandHandler<'a> {
                         "DIRECT".to_string()
                     } else {
                         next_hop_pair_latency_first
-                            .map(|pair| pair.route.clone().unwrap_or_default().hostname)
+                            .and_then(|pair| pair.route.as_ref())
+                            .map(route_display_name)
                             .unwrap_or_default()
                     },
                     path_latency_lat_first: route.path_latency_latency_first.unwrap_or_default(),

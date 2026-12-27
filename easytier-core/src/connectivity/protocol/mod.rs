@@ -63,12 +63,26 @@ pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     }
 }
 
+/// The stage at which a UDP candidate wins interface selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UdpInterfaceSelection {
+    /// Select the first open session and upgrade it once.
+    #[default]
+    Session,
+    /// Upgrade each candidate and select the first established tunnel.
+    Tunnel,
+}
+
 #[async_trait]
 pub trait ClientProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
     fn supports_scheme(&self, scheme: &str) -> bool;
 
     fn connect_timeout(&self, _scheme: &str) -> Option<Duration> {
         None
+    }
+
+    fn udp_interface_selection(&self, _scheme: &str) -> UdpInterfaceSelection {
+        UdpInterfaceSelection::Session
     }
 
     async fn upgrade_client(
@@ -207,6 +221,17 @@ where
             .as_ref()
             .filter(|external| external.supports_scheme(scheme))
             .and_then(|external| external.connect_timeout(scheme))
+    }
+
+    fn udp_interface_selection(&self, scheme: &str) -> UdpInterfaceSelection {
+        if scheme == "udp" {
+            return UdpInterfaceSelection::Session;
+        }
+        self.external
+            .as_ref()
+            .filter(|external| external.supports_scheme(scheme))
+            .map(|external| external.udp_interface_selection(scheme))
+            .unwrap_or_default()
     }
 
     async fn upgrade_client(

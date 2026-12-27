@@ -47,7 +47,9 @@ impl ForeignNetworkClient {
     }
 
     pub async fn list_public_peers(&self) -> Vec<PeerId> {
-        self.peer_map.list_peers()
+        // A reconnect can reuse the map entry before periodic cleanup.
+        // OSPF needs to see the adjacency disappear with the last connection.
+        self.peer_map.list_peers_with_conn().await
     }
 
     pub fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {

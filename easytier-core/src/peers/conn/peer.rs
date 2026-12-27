@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -53,6 +53,8 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
 
 pub struct Peer {
     pub peer_node_id: PeerId,
+    pub(super) pending_admissions: AtomicUsize,
+    pub(super) announced: AtomicBool,
     conns: ConnMap,
     context: ArcPeerContext,
 
@@ -172,6 +174,8 @@ impl Peer {
 
         Peer {
             peer_node_id,
+            pending_admissions: AtomicUsize::new(0),
+            announced: AtomicBool::new(false),
             conns,
             packet_recv_chan,
             context,
@@ -341,7 +345,7 @@ impl Peer {
         if !has_key {
             return Err(Error::NotFound);
         }
-        self.close_event_sender.send(*conn_id).await.unwrap();
+        let _ = self.close_event_sender.send(*conn_id).await;
         Ok(())
     }
 
@@ -751,5 +755,29 @@ mod tests {
                 old
             );
         }
+    }
+
+    #[tokio::test]
+    async fn close_peer_conn_after_shutdown_does_not_panic_and_unknown_returns_not_found() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (conn_id, _server) = add_connection(&peer, sender, Some(1_000)).await;
+
+        let unknown = PeerConnId::new_v4();
+        assert!(matches!(
+            peer.close_peer_conn(&unknown).await,
+            Err(Error::NotFound)
+        ));
+
+        peer.shutdown_notifier.notify_one();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while !peer.close_event_sender.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        peer.close_peer_conn(&conn_id).await.unwrap();
     }
 }
