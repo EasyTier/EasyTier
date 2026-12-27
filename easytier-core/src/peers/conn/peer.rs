@@ -67,7 +67,8 @@ pub struct Peer {
     shutdown_notifier: Arc<tokio::sync::Notify>,
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
-    default_conn_update_lock: Arc<Mutex<()>>,
+    // Serialize connection set changes with the lifetime of a public adjacency.
+    public_adjacency: Arc<Mutex<Option<Arc<()>>>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -90,7 +91,7 @@ impl Peer {
         let connection_binding = Arc::new(RwLock::new(None));
         let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
-        let default_conn_update_lock = Arc::new(Mutex::new(()));
+        let public_adjacency = Arc::new(Mutex::new(None));
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
 
@@ -98,7 +99,7 @@ impl Peer {
         let shutdown_notifier_copy = shutdown_notifier.clone();
         let context_copy = context.clone();
         let default_conn_copy = default_conn.clone();
-        let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let public_adjacency_copy = public_adjacency.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -115,9 +116,12 @@ impl Peer {
                             );
 
                             let removed_conn = {
-                                let _update_guard = default_conn_update_lock_copy.lock();
+                                let mut adjacency = public_adjacency_copy.lock();
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
+                                    if adjacency.is_some() && !conns_copy.iter().any(|c| !c.is_closed()) {
+                                        *adjacency = None;
+                                    }
                                     let cached_conn = default_conn_copy.load();
                                     if cached_conn
                                         .as_ref()
@@ -185,7 +189,7 @@ impl Peer {
 
             shutdown_notifier,
             default_conn,
-            default_conn_update_lock,
+            public_adjacency,
             flow_bindings,
             data_active,
             peer_identity_type,
@@ -230,7 +234,14 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        {
+            let mut adjacency = self.public_adjacency.lock();
+            // A closed connection can still be queued for removal.
+            if adjacency.is_some() && !self.has_live_conns() {
+                *adjacency = None;
+            }
+            self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -248,8 +259,20 @@ impl Peer {
         Ok(())
     }
 
+    pub(crate) fn public_adjacency(&self) -> std::sync::Weak<()> {
+        let mut adjacency = self.public_adjacency.lock();
+        if !self.has_live_conns() {
+            return std::sync::Weak::new();
+        }
+        Arc::downgrade(adjacency.get_or_insert_with(|| Arc::new(())))
+    }
+
+    pub(super) fn invalidate_public_adjacency(&self) {
+        *self.public_adjacency.lock() = None;
+    }
+
     fn select_conn(&self) -> Option<ArcPeerConn> {
-        let _update_guard = self.default_conn_update_lock.lock();
+        let _update_guard = self.public_adjacency.lock();
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
         {

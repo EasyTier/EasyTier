@@ -2034,6 +2034,7 @@ const INITIATOR_SESSION_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Debug)]
 #[allow(dead_code)]
 struct SyncRouteSession {
+    public_adjacency: Option<Weak<()>>,
     my_peer_id: PeerId,
     dst_peer_id: PeerId,
     dst_saved_peer_info_versions: DashMap<PeerId, VersionAndTouchTime>,
@@ -2077,8 +2078,15 @@ struct SyncRouteSession {
 }
 
 impl SyncRouteSession {
+    fn disconnected(&self) -> bool {
+        self.public_adjacency
+            .as_ref()
+            .is_some_and(|a| a.strong_count() == 0)
+    }
+
     fn new(my_peer_id: PeerId, dst_peer_id: PeerId) -> Self {
         SyncRouteSession {
+            public_adjacency: None,
             my_peer_id,
             dst_peer_id,
             dst_saved_peer_info_versions: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -2536,10 +2544,23 @@ impl PeerRouteServiceImpl {
             .unwrap_or(false)
     }
 
+    #[cfg(test)]
     fn get_or_create_session(&self, dst_peer_id: PeerId) -> Arc<SyncRouteSession> {
+        self.create_session(dst_peer_id, None)
+    }
+
+    fn create_session(
+        &self,
+        dst_peer_id: PeerId,
+        public_adjacency: Option<Weak<()>>,
+    ) -> Arc<SyncRouteSession> {
         self.sessions
             .entry(dst_peer_id)
-            .or_insert_with(|| Arc::new(SyncRouteSession::new(self.my_peer_id, dst_peer_id)))
+            .or_insert_with(|| {
+                let mut session = SyncRouteSession::new(self.my_peer_id, dst_peer_id);
+                session.public_adjacency = public_adjacency;
+                Arc::new(session)
+            })
             .value()
             .clone()
     }
@@ -2549,12 +2570,14 @@ impl PeerRouteServiceImpl {
     }
 
     fn is_current_session(&self, dst_peer_id: PeerId, expected: &Arc<SyncRouteSession>) -> bool {
-        self.sessions
-            .get(&dst_peer_id)
-            .is_some_and(|current| Arc::ptr_eq(current.value(), expected))
+        !expected.disconnected()
+            && self
+                .sessions
+                .get(&dst_peer_id)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), expected))
     }
 
-    // Must be called with the expected session lock held. remove_session
+    // Must be called with the expected session lock held. Session removal
     // takes the same lock before changing the map, so this check remains
     // valid until the caller finishes committing the RPC result.
     fn sync_request_is_current_locked(
@@ -2567,13 +2590,10 @@ impl PeerRouteServiceImpl {
             && expected.request_is_current_locked(snapshot)
     }
 
-    fn remove_session(&self, dst_peer_id: PeerId) {
-        let Some(session) = self.get_session(dst_peer_id) else {
-            return;
-        };
-        let _session_lock = session.lock.lock();
-        self.sessions
-            .remove_if(&dst_peer_id, |_, current| Arc::ptr_eq(current, &session));
+    fn remove_session_locked(&self, session: &Arc<SyncRouteSession>) {
+        self.sessions.remove_if(&session.dst_peer_id, |_, current| {
+            Arc::ptr_eq(current, session)
+        });
         shrink_dashmap(&self.sessions, None);
     }
 
@@ -3519,6 +3539,9 @@ impl PeerRouteServiceImpl {
 
         let _session_lock = session.lock.lock();
 
+        if session.disconnected() {
+            return SyncOutcome::Idle;
+        }
         let my_peer_id = self.my_peer_id;
 
         let next_last_sync_succ_timestamp =
@@ -3871,15 +3894,6 @@ impl RouteSessionManager {
         }
     }
 
-    fn stop_session(&self, peer_id: PeerId) -> Result<(), Error> {
-        tracing::warn!(?peer_id, "stop ospf sync session");
-        let Some(service_impl) = self.service_impl.upgrade() else {
-            return Err(Error::Stopped);
-        };
-        service_impl.remove_session(peer_id);
-        Ok(())
-    }
-
     fn start_session_task(&self, session: &SyncRouteSession) {
         if !session.task.is_running() {
             session.task.set_task(tokio::spawn(Self::session_task(
@@ -3891,7 +3905,7 @@ impl RouteSessionManager {
         }
     }
 
-    fn get_or_start_session(&self, peer_id: PeerId) -> Result<Arc<SyncRouteSession>, Error> {
+    async fn get_or_start_session(&self, peer_id: PeerId) -> Result<Arc<SyncRouteSession>, Error> {
         let Some(service_impl) = self.service_impl.upgrade() else {
             return Err(Error::Stopped);
         };
@@ -3901,7 +3915,12 @@ impl RouteSessionManager {
 
         tracing::info!(?service_impl.my_peer_id, ?peer_id, "start ospf sync session");
 
-        let session = service_impl.get_or_create_session(peer_id);
+        let interface = service_impl.interface.lock().await;
+        let adjacency = interface.as_ref().and_then(|i| i.public_adjacency(peer_id));
+        if adjacency.as_ref().is_some_and(|a| a.strong_count() == 0) {
+            return Err(Error::Stopped);
+        }
+        let session = service_impl.create_session(peer_id, adjacency);
         self.start_session_task(&session);
         Ok(session)
     }
@@ -3920,11 +3939,18 @@ impl RouteSessionManager {
             let peers = &interface_snapshot.peers;
             let session_peers = self.list_session_peer_set();
             for peer_id in session_peers.iter() {
-                if !peers.contains(peer_id) {
+                let Some(session) = service_impl.get_session(*peer_id) else {
+                    continue;
+                };
+                // A live public adjacency may already be newer than this snapshot.
+                if session.disconnected()
+                    || (session.public_adjacency.is_none() && !peers.contains(peer_id))
+                {
+                    let _guard = session.lock.lock();
                     if Some(*peer_id) == cur_dst_peer_id_to_initiate {
                         cur_dst_peer_id_to_initiate = None;
                     }
-                    let _ = self.stop_session(*peer_id);
+                    service_impl.remove_session_locked(&session);
                 }
             }
 
@@ -3991,7 +4017,13 @@ impl RouteSessionManager {
                 new_initiator_dst = Some(*initiator_candidates.first().unwrap());
             }
 
-            if new_initiator_dst != cur_dst_peer_id_to_initiate {
+            if new_initiator_dst != cur_dst_peer_id_to_initiate
+                || new_initiator_dst.is_some_and(|id| {
+                    service_impl
+                        .get_session(id)
+                        .is_none_or(|s| !s.we_are_initiator.load(Ordering::Relaxed))
+                })
+            {
                 tracing::warn!(
                     "new_initiator: {:?}, prev: {:?}, my_id: {:?}",
                     new_initiator_dst,
@@ -4007,8 +4039,10 @@ impl RouteSessionManager {
 
                 cur_dst_peer_id_to_initiate = new_initiator_dst;
                 // update initiator flag for new session
-                let Ok(session) = self.get_or_start_session(new_initiator_dst.unwrap()) else {
+                let Ok(session) = self.get_or_start_session(new_initiator_dst.unwrap()).await
+                else {
                     tracing::warn!("get_or_start_session failed");
+                    next_sleep_ms = 1000;
                     continue;
                 };
                 session.update_initiator_flag(true);
@@ -4018,6 +4052,7 @@ impl RouteSessionManager {
             // clear sessions that are neither dst_initiator or we_are_initiator.
             for peer_id in session_peers.iter() {
                 if let Some(session) = service_impl.get_session(*peer_id) {
+                    let _guard = session.lock.lock();
                     if (session.dst_is_initiator.load(Ordering::Relaxed)
                         || session.we_are_initiator.load(Ordering::Relaxed)
                         || session.need_sync_initiator_info.load(Ordering::Relaxed))
@@ -4025,7 +4060,7 @@ impl RouteSessionManager {
                     {
                         continue;
                     }
-                    let _ = self.stop_session(*peer_id);
+                    service_impl.remove_session_locked(&session);
                 }
             }
 
@@ -4119,10 +4154,18 @@ impl RouteSessionManager {
         }
 
         let my_peer_id = service_impl.my_peer_id;
-        let session = if let Some(session) = service_impl.get_session(from_peer_id) {
+        let existing = service_impl.get_session(from_peer_id).filter(|session| {
+            if !session.disconnected() {
+                return true;
+            }
+            let _guard = session.lock.lock();
+            service_impl.remove_session_locked(session);
+            false
+        });
+        let session = if let Some(session) = existing {
             session
         } else if is_initiator {
-            self.get_or_start_session(from_peer_id)?
+            self.get_or_start_session(from_peer_id).await?
         } else {
             tracing::debug!(
                 ?from_peer_id,
@@ -6238,7 +6281,10 @@ mod tests {
             old_session.request_snapshot_locked()
         };
 
-        service_impl.remove_session(2);
+        {
+            let _guard = old_session.lock.lock();
+            service_impl.remove_session_locked(&old_session);
+        }
         let new_session = service_impl.get_or_create_session(2);
         let _old_session_lock = old_session.lock.lock();
 
@@ -6318,6 +6364,137 @@ mod tests {
 
         assert!(!session.clear_stale_dst_initiator());
         assert!(session.dst_is_initiator.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn public_fast_rejoin_acknowledges_new_initiator() {
+        check_public_fast_rejoin(true).await;
+    }
+
+    #[tokio::test]
+    async fn public_fast_rejoin_before_maintenance() {
+        check_public_fast_rejoin(false).await;
+    }
+
+    async fn check_public_fast_rejoin(maintain_first: bool) {
+        use crate::peers::{
+            conn::peer_map::{
+                PeerMap,
+                tests::{close_last_connection, connection_pair},
+            },
+            create_packet_recv_chan,
+            foreign_network::client::ForeignNetworkClient,
+            peer_manager::test_public_interface,
+        };
+        let context = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
+        let client = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));
+        let rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
+        let route = PeerRoute::new(1, context, Arc::new(TestPublicIpv6Runtime), rpc.clone());
+        let service = &route.service_impl;
+        *service.interface.lock().await = Some(test_public_interface(&peers, &client));
+        let (a, _sa) = connection_pair().await;
+        let (other, _other_server) = connection_pair().await;
+        let other_id = other.get_conn_id();
+        let id = a.get_conn_id();
+        let (first, second) =
+            tokio::join!(client.add_new_peer_conn(a), client.add_new_peer_conn(other));
+        first.unwrap();
+        second.unwrap();
+        let peer = client.get_peer_map().get_peer_by_id(2).unwrap();
+        let sync = |id, initiator| {
+            route
+                .session_mgr
+                .do_sync_route_info(2, id, initiator, None, None, None, None)
+        };
+        sync(10, true).await.unwrap();
+        let old = service.get_session(2).unwrap();
+        peer.close_peer_conn(&other_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.get_directly_connections().contains(&other_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
+        assert!(matches!(sync(20, true).await, Err(Error::Stopped)));
+        sync(10, true).await.unwrap();
+        assert!(service.is_current_session(2, &old));
+        let snapshot = {
+            let _guard = old.lock.lock();
+            old.request_snapshot_locked()
+        };
+        let before = service.interface_peer_snapshot().await;
+        assert_eq!(before.peers, BTreeSet::from([2]));
+        let (b, _sb) = connection_pair().await;
+        // Suspend an old request between session lookup and admission.
+        let interface = service.interface.lock().await;
+        service.mark_interface_peers_dirty();
+        let mut delayed = std::pin::pin!(sync(10, true));
+        tokio::select! {
+            biased;
+            _ = &mut delayed => panic!("request did not wait for the interface"),
+            _ = std::future::ready(()) => {}
+        }
+        close_last_connection(&peer, id).await;
+        service.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
+        client.add_new_peer_conn(b).await.unwrap();
+        service.handle_peer_context_event(&PeerContextEvent::PeerConnAdded);
+        drop(interface);
+        assert!(matches!(delayed.await, Err(Error::Stopped)));
+        {
+            let _guard = old.lock.lock();
+            assert!(!service.sync_request_is_current_locked(2, &old, snapshot));
+        }
+        let early_ack = if maintain_first {
+            None
+        } else {
+            Some(sync(20, true).await.unwrap())
+        };
+        // Run maintenance only after both events have been delivered.
+        service.mark_interface_peers_dirty();
+        let generation = service.interface_peers_generation.load(Ordering::Acquire);
+        let maintenance = route.session_mgr.maintain_sessions(service.clone());
+        tokio::select! {
+            _ = maintenance => panic!("maintenance exited"),
+            result = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::task::yield_now().await;
+                    if service.cached_interface_peer_snapshot.lock().unwrap().generation
+                        == generation { break; }
+                }
+            }) => result.unwrap(),
+        }
+        assert_eq!(service.interface_peer_snapshot().await.peers, before.peers);
+        let ack = match early_ack {
+            Some(ack) => ack,
+            None => sync(20, true).await.expect("first sync after fast rejoin"),
+        };
+        let new = service.get_session(2).unwrap();
+        assert_eq!(ack.session_id, new.my_session_id.load(Ordering::Relaxed));
+        assert!(ack.error.is_none());
+        assert!(!Arc::ptr_eq(&old, &new));
+        {
+            let _guard = old.lock.lock();
+            service.remove_session_locked(&old);
+            assert!(!service.sync_request_is_current_locked(2, &old, snapshot));
+        }
+        for role in [true, false] {
+            assert!(matches!(sync(10, role).await, Err(Error::Stopped)));
+        }
+        assert_eq!(new.dst_session_id.load(Ordering::Relaxed), 20);
+        sync(20, false).await.unwrap();
+        assert!(!new.dst_is_initiator.load(Ordering::Relaxed));
+        sync(30, true).await.unwrap();
+        assert!(service.is_current_session(2, &new));
+        assert_eq!(new.dst_session_id.load(Ordering::Relaxed), 30);
+        client.get_peer_map().close_peer(2).await.unwrap();
+        assert!(!service.is_current_session(2, &new));
+        assert!(matches!(sync(40, true).await, Err(Error::Stopped)));
+        assert!(service.get_session(2).is_none());
+        route.stop().await;
     }
 
     #[tokio::test]
@@ -6608,7 +6785,7 @@ mod tests {
 
         assert!(!stop_task.is_finished());
         assert!(matches!(
-            route.session_mgr.get_or_start_session(3),
+            route.session_mgr.get_or_start_session(3).await,
             Err(Error::Stopped)
         ));
 

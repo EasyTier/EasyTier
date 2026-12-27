@@ -58,6 +58,11 @@ pub type ForeignNetworkRouteInfoMap =
 
 #[async_trait::async_trait]
 pub trait RouteInterface {
+    /// A public session must not outlive the last live connection, even
+    /// when two consecutive peer snapshots contain the same peer ID.
+    fn public_adjacency(&self, _peer_id: PeerId) -> Option<std::sync::Weak<()>> {
+        None
+    }
     async fn list_peers(&self) -> Vec<PeerId>;
     fn my_peer_id(&self) -> PeerId;
     fn need_periodic_requery_peers(&self) -> bool {

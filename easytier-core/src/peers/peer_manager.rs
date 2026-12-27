@@ -3487,6 +3487,19 @@ pub(crate) async fn try_handle_foreign_network_packet(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_public_interface(
+    peers: &Arc<PeerMap>,
+    client: &Arc<ForeignNetworkClient>,
+) -> super::route::RouteInterfaceBox {
+    Box::new(PeerManagerRouteInterface {
+        my_peer_id: peers.my_peer_id(),
+        peers: Arc::downgrade(peers),
+        foreign_network_client: Arc::downgrade(client),
+        foreign_network_manager: Weak::new(),
+    })
+}
+
 struct PeerManagerRouteInterface {
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
@@ -3496,6 +3509,24 @@ struct PeerManagerRouteInterface {
 
 #[async_trait::async_trait]
 impl RouteInterface for PeerManagerRouteInterface {
+    fn public_adjacency(&self, peer_id: PeerId) -> Option<Weak<()>> {
+        // Only live same-network peers can use an untracked session.
+        if self
+            .peers
+            .upgrade()
+            .and_then(|peers| peers.get_peer_by_id(peer_id))
+            .is_some_and(|peer| peer.has_live_conns())
+        {
+            return None;
+        }
+        Some(
+            self.foreign_network_client
+                .upgrade()
+                .map(|client| client.get_peer_map().public_adjacency(peer_id))
+                .unwrap_or_default(),
+        )
+    }
+
     async fn list_peers(&self) -> Vec<PeerId> {
         let Some(foreign_client) = self.foreign_network_client.upgrade() else {
             return vec![];
