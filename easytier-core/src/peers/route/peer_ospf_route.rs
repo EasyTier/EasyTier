@@ -3909,6 +3909,7 @@ impl RouteSessionManager {
     async fn maintain_sessions(&self, service_impl: Arc<PeerRouteServiceImpl>) -> bool {
         let mut cur_dst_peer_id_to_initiate = None;
         let mut next_sleep_ms = 0;
+        let mut session_peers = Vec::new();
         loop {
             let mut recv = self.sync_now_broadcast.subscribe();
             select! {
@@ -3918,7 +3919,11 @@ impl RouteSessionManager {
 
             let interface_snapshot = service_impl.interface_peer_snapshot().await;
             let peers = &interface_snapshot.peers;
-            let session_peers = self.list_session_peer_set();
+            // DashMap keys are unique. Preserve the old sorted traversal without
+            // holding shard locks while stopping sessions or checking liveness.
+            session_peers.clear();
+            session_peers.extend(service_impl.sessions.iter().map(|entry| *entry.key()));
+            session_peers.sort_unstable();
             for peer_id in session_peers.iter() {
                 if !peers.contains(peer_id) {
                     if Some(*peer_id) == cur_dst_peer_id_to_initiate {
@@ -4039,14 +4044,6 @@ impl RouteSessionManager {
         };
 
         service_impl.list_session_peers()
-    }
-
-    fn list_session_peer_set(&self) -> BTreeSet<PeerId> {
-        let Some(service_impl) = self.service_impl.upgrade() else {
-            return BTreeSet::new();
-        };
-
-        service_impl.list_session_peers().into_iter().collect()
     }
 
     fn dump_sessions(&self) -> Result<String, Error> {
