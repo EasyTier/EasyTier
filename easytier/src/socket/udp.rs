@@ -50,6 +50,8 @@ pub struct RuntimeUdpSocket {
     receive_buffer: parking_lot::Mutex<bytes::BytesMut>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     session_receiver: udp_src::CoalescingReceiver,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    segmentation_supported: std::sync::OnceLock<bool>,
 }
 
 impl RuntimeUdpSocket {
@@ -69,6 +71,8 @@ impl RuntimeUdpSocket {
             receive_buffer: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             session_receiver: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            segmentation_supported: Default::default(),
         }
     }
 
@@ -125,7 +129,14 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         addr: SocketAddr,
         meta: UdpSocketSendMeta,
     ) -> std::io::Result<()> {
-        udp_src::send_segments(&self.socket, datagrams, addr, meta.src_ip).await
+        udp_src::send_segments(
+            &self.socket,
+            &self.segmentation_supported,
+            datagrams,
+            addr,
+            meta.src_ip,
+        )
+        .await
     }
 
     async fn recv_from_with_meta(

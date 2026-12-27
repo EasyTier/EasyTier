@@ -199,7 +199,7 @@ impl CoalescingState {
             }
         };
         let segment_size = received.segment_size.unwrap_or(received.len);
-        if received.truncated || segment_size > max_datagram_size {
+        if received.truncated {
             tracing::debug!(max_datagram_size, "dropping oversized udp session datagram");
             return Ok(());
         }
@@ -209,13 +209,18 @@ impl CoalescingState {
         let mut payload = buffer.split();
         loop {
             let rest = payload.split_off(segment_size.min(payload.len()));
-            self.pending.push_back(UdpSocketDatagram {
-                payload,
-                remote_addr: received.remote_addr,
-                meta: UdpSocketRecvMeta {
-                    dst_ip: received.dst_ip,
-                },
-            });
+            // Only the last segment may be shorter, so it can fit when others do not.
+            if payload.len() > max_datagram_size {
+                tracing::debug!(max_datagram_size, "dropping oversized udp session datagram");
+            } else {
+                self.pending.push_back(UdpSocketDatagram {
+                    payload,
+                    remote_addr: received.remote_addr,
+                    meta: UdpSocketRecvMeta {
+                        dst_ip: received.dst_ip,
+                    },
+                });
+            }
             if rest.is_empty() {
                 return Ok(());
             }
@@ -247,19 +252,48 @@ fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
     }
 }
 
+/// Whether the kernel knows `UDP_SEGMENT` (Linux 4.18).
+///
+/// Older kernels may ignore the control message and send the whole group as one
+/// datagram, so a successful send proves nothing.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn segmentation_supported(socket: &UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+
+    use nix::libc;
+
+    let mut segment_size: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&segment_size) as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            &mut segment_size as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    ret == 0
+}
+
 /// Sends equally sized datagrams (the last may be shorter) with UDP GSO.
 ///
 /// Fails with [`io::ErrorKind::Unsupported`] if the kernel, the device or the
-/// route cannot segment them. Nothing is sent in that case.
+/// route cannot segment them. Nothing is sent in that case. `supported` caches
+/// whether the kernel can, and belongs to `socket`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) async fn send_segments(
     socket: &UdpSocket,
+    supported: &std::sync::OnceLock<bool>,
     datagrams: &[Bytes],
     dst_addr: SocketAddr,
     src_ip: Option<IpAddr>,
 ) -> io::Result<()> {
     use nix::libc;
 
+    if !*supported.get_or_init(|| segmentation_supported(socket)) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let ret = socket
         .async_io(tokio::io::Interest::WRITABLE, || {
             loop {
@@ -271,7 +305,7 @@ pub(crate) async fn send_segments(
         })
         .await;
     ret.map_err(|err| match err.raw_os_error() {
-        // EINVAL: old kernel, or a segment exceeds the route MTU.
+        // EINVAL: too many segments, or one exceeds the route MTU.
         // EIO: the device cannot checksum the segments.
         Some(libc::EINVAL | libc::EIO | libc::EMSGSIZE | libc::ENOPROTOOPT | libc::EOPNOTSUPP) => {
             io::Error::new(io::ErrorKind::Unsupported, err)
@@ -958,88 +992,5 @@ async fn ipv4_source_selection_preserves_explicit_bind() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    const MAX_SIZE: usize = 2000;
-
-    async fn receive(
-        receiver: &CoalescingReceiver,
-        socket: &UdpSocket,
-        buffer: &parking_lot::Mutex<BytesMut>,
-    ) -> UdpSocketDatagram {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            receiver.recv(socket, buffer, MAX_SIZE),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-    }
-
-    async fn segmented_datagrams_roundtrip(bind_addr: &str, src_ip: Option<IpAddr>) {
-        let sender = UdpSocket::bind(bind_addr).await.unwrap();
-        let socket = UdpSocket::bind(bind_addr).await.unwrap();
-        enable_recv_pktinfo(&socket).unwrap();
-        let addr = socket.local_addr().unwrap();
-        let receiver = CoalescingReceiver::default();
-        let buffer = Default::default();
-
-        // Long enough to receive both before and after coalescing starts.
-        let rounds = CoalescingReceiver::ENABLE_AFTER as usize / 4;
-        for round in 0..rounds {
-            let mut datagrams: Vec<Bytes> = (0..8)
-                .map(|idx| vec![(round + idx) as u8; 1000].into())
-                .collect();
-            datagrams.push(vec![round as u8; 10].into());
-            send_segments(&sender, &datagrams, addr, src_ip)
-                .await
-                .unwrap();
-            for expected in datagrams {
-                let datagram = receive(&receiver, &socket, &buffer).await;
-                assert_eq!(datagram.payload, expected);
-                assert_eq!(datagram.remote_addr, sender.local_addr().unwrap());
-                assert_eq!(datagram.meta.dst_ip, Some(addr.ip()));
-            }
-        }
-        assert!(receiver.0.lock().coalescing);
-
-        // The size limit also holds with the larger receive buffer.
-        sender.send_to(&[1; MAX_SIZE + 1], addr).await.unwrap();
-        sender.send_to(&[2; MAX_SIZE], addr).await.unwrap();
-        sender.send_to(&[], addr).await.unwrap();
-        assert_eq!(
-            receive(&receiver, &socket, &buffer).await.payload,
-            [2; MAX_SIZE].as_slice()
-        );
-        assert!(
-            receive(&receiver, &socket, &buffer)
-                .await
-                .payload
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn segmented_datagrams_roundtrip_v4() {
-        segmented_datagrams_roundtrip("127.0.0.1:0", None).await;
-        segmented_datagrams_roundtrip("127.0.0.1:0", Some("127.0.0.1".parse().unwrap())).await;
-    }
-
-    #[tokio::test]
-    async fn segmented_datagrams_roundtrip_v6() {
-        segmented_datagrams_roundtrip("[::1]:0", None).await;
-        segmented_datagrams_roundtrip("[::1]:0", Some("::1".parse().unwrap())).await;
-    }
-
-    #[tokio::test]
-    async fn rejected_segments_are_reported_as_unsupported() {
-        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // More segments than any kernel accepts.
-        let datagrams = vec![Bytes::from_static(&[0; 10]); 1000];
-        let err = send_segments(&sender, &datagrams, sender.local_addr().unwrap(), None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    }
-}
+#[path = "offload_tests.rs"]
+mod offload_tests;
