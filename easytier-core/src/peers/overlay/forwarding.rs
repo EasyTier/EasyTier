@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use super::Node;
 use crate::{
-    foundation::stats::{LabelSet, LabelType, MetricName},
+    foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName},
     packet::{PacketType, ZCPacket},
     peers::{
         PacketRecvChanReceiver, PeerConnectionOrigin, PeerPacketIngress,
@@ -12,6 +12,7 @@ use crate::{
         peer_manager::{advance_forward_counter, get_next_hop_policy, is_relay_data_zc_packet},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
+        util::try_enqueue_peer_rpc_packet,
     },
 };
 
@@ -19,7 +20,7 @@ pub(super) async fn run(
     node: Arc<Node>,
     mut receiver: PacketRecvChanReceiver,
     relay: Arc<RelayPeerMap>,
-    rpc: UnboundedSender<ZCPacket>,
+    rpc: Sender<ZCPacket>,
 ) {
     let owner = node.owner.get_peer_map();
     let labels =
@@ -27,7 +28,11 @@ pub(super) async fn run(
     let forwarded = node
         .context
         .stats_manager()
-        .get_counter(MetricName::TrafficPacketsForwarded, labels);
+        .get_counter(MetricName::TrafficPacketsForwarded, labels.clone());
+    let rpc_queue_drops = node
+        .context
+        .stats_manager()
+        .get_counter(MetricName::PeerRpcPacketQueueDrops, labels);
     while let Ok(envelope) = recv_packet_envelope_from_chan(&mut receiver).await {
         let (mut packet, ingress) = envelope.into_parts();
         let Some(header) = packet.peer_manager_header() else {
@@ -36,7 +41,7 @@ pub(super) async fn run(
         let destination = header.to_peer_id.get();
         if destination == node.id {
             for packet in packet.into_batch() {
-                handle_local(packet, &relay, &rpc).await;
+                handle_local(packet, &relay, &rpc, &rpc_queue_drops).await;
             }
             continue;
         }
@@ -77,7 +82,8 @@ pub(super) async fn run(
 async fn handle_local(
     mut packet: ZCPacket,
     relay: &Arc<RelayPeerMap>,
-    rpc: &UnboundedSender<ZCPacket>,
+    rpc: &Sender<ZCPacket>,
+    rpc_queue_drops: &CounterHandle,
 ) {
     let Some(header) = packet.peer_manager_header() else {
         return;
@@ -96,5 +102,5 @@ async fn handle_local(
     if header.is_encrypted() && !matches!(relay.decrypt_if_needed(&mut packet).await, Ok(true)) {
         return;
     }
-    let _ = rpc.send(packet);
+    try_enqueue_peer_rpc_packet(rpc, packet, rpc_queue_drops, "overlay_peer_rpc");
 }

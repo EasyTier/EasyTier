@@ -15,7 +15,7 @@ use quanta::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
     Mutex, RwLock,
-    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    mpsc::{self, Receiver, Sender},
 };
 use tokio::task::JoinSet;
 use url::Url;
@@ -78,7 +78,7 @@ use super::{
         InstanceLabelKind, LogicalTrafficMetrics, TrafficKind, TrafficMetricRecorder,
         route_peer_info_instance_id, traffic_kind,
     },
-    util::shrink_dashmap,
+    util::{PEER_RPC_PACKET_QUEUE_CAPACITY, shrink_dashmap, try_enqueue_peer_rpc_packet},
 };
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
@@ -115,8 +115,8 @@ pub(super) struct RpcTransport {
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
 
-    packet_recv: Mutex<UnboundedReceiver<ZCPacket>>,
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    packet_recv: Mutex<Receiver<ZCPacket>>,
+    peer_rpc_tspt_sender: Sender<ZCPacket>,
 
     encryptor: Arc<dyn Encryptor>,
     is_secure_mode_enabled: bool,
@@ -129,7 +129,8 @@ impl RpcTransport {
         encryptor: Arc<dyn Encryptor>,
         is_secure_mode_enabled: bool,
     ) -> Arc<Self> {
-        let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
+        let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) =
+            mpsc::channel(PEER_RPC_PACKET_QUEUE_CAPACITY);
         Arc::new(Self {
             my_peer_id,
             peers,
@@ -140,7 +141,7 @@ impl RpcTransport {
         })
     }
 
-    pub fn packet_sender(&self) -> UnboundedSender<ZCPacket> {
+    pub fn packet_sender(&self) -> Sender<ZCPacket> {
         self.peer_rpc_tspt_sender.clone()
     }
 }
@@ -486,7 +487,8 @@ impl PeerPacketFilter for NicPacketProcessor {
 }
 
 struct PeerRpcPacketProcessor {
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    peer_rpc_tspt_sender: Sender<ZCPacket>,
+    dropped_packets: CounterHandle,
 }
 
 #[async_trait::async_trait]
@@ -497,7 +499,12 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
-            self.peer_rpc_tspt_sender.send(packet).unwrap();
+            try_enqueue_peer_rpc_packet(
+                &self.peer_rpc_tspt_sender,
+                packet,
+                &self.dropped_packets,
+                "local_peer_rpc",
+            );
             PeerPacketFilterResult::Consumed
         } else {
             PeerPacketFilterResult::Pass(packet)
@@ -696,7 +703,8 @@ fn append_nic_pipeline(pipeline: &NicPacketPipeline, entry: NicPipelineEntry) {
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    peer_rpc_tspt_sender: Sender<ZCPacket>,
+    dropped_packets: CounterHandle,
 ) {
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
@@ -709,6 +717,7 @@ async fn init_packet_process_pipeline(
         peer_packet_process_pipeline,
         permanent_peer_pipeline_entry(Box::new(PeerRpcPacketProcessor {
             peer_rpc_tspt_sender,
+            dropped_packets,
         })),
     );
 }
@@ -1892,10 +1901,15 @@ impl PeerManagerCore {
             self.add_route(route).await;
         }
 
+        let peer_rpc_queue_drops = self.context.stats_manager().get_counter(
+            MetricName::PeerRpcPacketQueueDrops,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.context.network_name())),
+        );
         init_packet_process_pipeline(
             &self.peer_packet_process_pipeline,
             self.nic_channel.clone(),
             self.peer_rpc_tspt.packet_sender(),
+            peer_rpc_queue_drops,
         )
         .await;
         self.peer_rpc_mgr.run();
@@ -3814,6 +3828,60 @@ mod tests {
         assert!(result.is_ok(), "a full host queue blocked the peer router");
         assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
+    }
+
+    #[tokio::test]
+    async fn peer_rpc_packet_processor_drops_without_blocking_and_counts_per_network() {
+        let stats = StatsManager::new();
+        let labels =
+            LabelSet::new().with_label_type(LabelType::NetworkName("peer-rpc-net".to_owned()));
+        let drops = stats.get_counter(MetricName::PeerRpcPacketQueueDrops, labels.clone());
+        let (sender, mut receiver) = mpsc::channel(2);
+        let processor = PeerRpcPacketProcessor {
+            peer_rpc_tspt_sender: sender,
+            dropped_packets: drops,
+        };
+
+        for payload in [&b"first"[..], &b"second"[..]] {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(2, 1, PacketType::RpcReq as u8);
+            let result = processor.try_process_packet_from_peer(packet).await;
+            assert!(matches!(result, PeerPacketFilterResult::Consumed));
+        }
+
+        let mut overflow = ZCPacket::new_with_payload(b"overflow");
+        overflow.fill_peer_manager_hdr(2, 1, PacketType::RpcReq as u8);
+        let result = processor.try_process_packet_from_peer(overflow).await;
+        assert!(matches!(result, PeerPacketFilterResult::Consumed));
+
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"first");
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"second");
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            stats
+                .get_metric(MetricName::PeerRpcPacketQueueDrops, &labels)
+                .unwrap()
+                .value,
+            1
+        );
+
+        let mut recovered = ZCPacket::new_with_payload(b"recovered");
+        recovered.fill_peer_manager_hdr(2, 1, PacketType::TaRpc as u8);
+        processor.try_process_packet_from_peer(recovered).await;
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"recovered");
+
+        drop(receiver);
+        let mut closed = ZCPacket::new_with_payload(b"closed");
+        closed.fill_peer_manager_hdr(2, 1, PacketType::RpcResp as u8);
+        let result = processor.try_process_packet_from_peer(closed).await;
+        assert!(matches!(result, PeerPacketFilterResult::Consumed));
+        assert_eq!(
+            stats
+                .get_metric(MetricName::PeerRpcPacketQueueDrops, &labels)
+                .unwrap()
+                .value,
+            2
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::cell::UnsafeCell;
@@ -106,6 +107,8 @@ pub enum MetricName {
     PeerRpcDuration,
     /// RPC errors
     PeerRpcErrors,
+    /// Inbound RPC packets rejected by a full or closed queue.
+    PeerRpcPacketQueueDrops,
 
     /// Data-plane traffic bytes sent
     TrafficBytesTx,
@@ -230,6 +233,7 @@ impl fmt::Display for MetricName {
             MetricName::PeerRpcServerRx => write!(f, "peer_rpc_server_rx"),
             MetricName::PeerRpcDuration => write!(f, "peer_rpc_duration_ms"),
             MetricName::PeerRpcErrors => write!(f, "peer_rpc_errors"),
+            MetricName::PeerRpcPacketQueueDrops => write!(f, "peer_rpc_packet_queue_drops"),
 
             MetricName::TrafficBytesTx => write!(f, "traffic_bytes_tx"),
             MetricName::TrafficBytesTxByInstance => write!(f, "traffic_bytes_tx_by_instance"),
@@ -601,6 +605,7 @@ unsafe impl Sync for UnsafeCounter {}
 #[derive(Debug)]
 struct MetricData {
     counter: UnsafeCounter,
+    concurrent: AtomicU64,
     activity_epoch: Arc<AtomicU32>,
     last_updated_epoch: AtomicU32,
 }
@@ -610,9 +615,15 @@ impl MetricData {
         let last_updated_epoch = activity_epoch.load(Ordering::Relaxed);
         Self {
             counter: UnsafeCounter::new(),
+            concurrent: AtomicU64::new(0),
             activity_epoch,
             last_updated_epoch: AtomicU32::new(last_updated_epoch),
         }
+    }
+
+    fn snapshot_value(&self) -> u64 {
+        let local = unsafe { self.counter.get() };
+        local.wrapping_add(self.concurrent.load(Ordering::Relaxed))
     }
 
     fn touch(&self) {
@@ -695,9 +706,16 @@ impl CounterHandle {
         self.metric_data.touch();
     }
 
+    /// Shared producers must use this path exclusively for their metric key.
+    pub(crate) fn inc_concurrent(&self) -> u64 {
+        let previous = self.metric_data.concurrent.fetch_add(1, Ordering::Relaxed);
+        self.metric_data.touch();
+        previous.wrapping_add(1)
+    }
+
     /// Get the current value of the counter
     pub fn get(&self) -> u64 {
-        unsafe { self.metric_data.counter.get() }
+        self.metric_data.snapshot_value()
     }
 
     /// Reset the counter to zero
@@ -705,6 +723,7 @@ impl CounterHandle {
         unsafe {
             self.metric_data.counter.reset();
         }
+        self.metric_data.concurrent.store(0, Ordering::Relaxed);
         self.metric_data.touch();
     }
 
@@ -713,6 +732,7 @@ impl CounterHandle {
         unsafe {
             self.metric_data.counter.set(value);
         }
+        self.metric_data.concurrent.store(0, Ordering::Relaxed);
         self.metric_data.touch();
     }
 }
@@ -809,7 +829,7 @@ impl StatsManager {
             let key = entry.key();
             let metric_data = entry.value();
 
-            let value = unsafe { metric_data.counter.get() };
+            let value = metric_data.snapshot_value();
 
             metrics.push(MetricSnapshot {
                 name: key.name,
@@ -1055,7 +1075,7 @@ mod tests {
             let key = MetricKey::new(name, labels.clone());
 
             if let Some(metric_data) = self.counters.get(&key) {
-                let value = unsafe { metric_data.counter.get() };
+                let value = metric_data.snapshot_value();
                 Some(MetricSnapshot {
                     name,
                     labels: labels.clone(),
