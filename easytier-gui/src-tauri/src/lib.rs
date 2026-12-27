@@ -1038,6 +1038,8 @@ pub fn run_gui() -> std::process::ExitCode {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        use tauri_plugin_window_state::StateFlags;
+
         // The user-session tray already enforces a single GUI instance.
         // Its elevated child must not compete for the same D-Bus name.
         if !uses_user_tray() {
@@ -1050,6 +1052,13 @@ pub fn run_gui() -> std::process::ExitCode {
                     .expect("Can't Bring Window to Focus");
             }));
         }
+
+        // Closing hides the window in the tray; never restore that hidden state.
+        builder = builder.plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
+                .build(),
+        );
     }
 
     builder = builder
