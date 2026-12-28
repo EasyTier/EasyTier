@@ -425,9 +425,8 @@ where
     ) -> anyhow::Result<()> {
         let mut available_listeners = ip_list
             .listeners
-            .clone()
-            .into_iter()
-            .map(Into::<Url>::into)
+            .iter()
+            .filter_map(|listener| Url::try_from(listener).ok())
             .filter(|listener| listener.scheme() != "ring")
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
