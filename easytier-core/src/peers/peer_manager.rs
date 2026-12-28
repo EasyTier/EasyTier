@@ -2040,6 +2040,16 @@ impl PeerConnectionAdmission {
         .await?
     }
 
+    async fn is_shared_node(&self, peer_id: Option<PeerId>) -> bool {
+        let Some(peer_id) = peer_id else {
+            return false;
+        };
+        let route_info = self.peers.get_route_peer_info(peer_id).await;
+        route_info
+            .and_then(|info| info.feature_flag)
+            .is_some_and(|flags| flags.is_public_server && !flags.is_credential_peer)
+    }
+
     async fn admit_client(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -2054,6 +2064,14 @@ impl PeerConnectionAdmission {
             self.peer_session_store.clone(),
             origin,
         );
+        // A server in another network is a shared node, which may tell us the routes of
+        // our network although nothing proves its identity. That's up to the user for a
+        // configured server. For a peer from the route table, the route has to say so.
+        peer.set_local_network_only(match origin {
+            PeerConnectionOrigin::Direct => !self.is_shared_node(peer_id_hint).await,
+            PeerConnectionOrigin::TcpHolePunch | PeerConnectionOrigin::UdpHolePunch => true,
+            _ => false,
+        });
         peer.do_handshake_as_client().await?;
         let conn_id = peer.get_conn_id();
         let peer_id = peer.get_peer_id();
@@ -5732,6 +5750,130 @@ mod tests {
         let mut config = PortablePeerManagerConfig::new(runtime);
         config.snapshot.flags.relay_network_whitelist = "*".to_owned();
         build_portable_config_for_test(config).unwrap()
+    }
+
+    async fn dial_directly(
+        client: &PeerManagerCore,
+        server: &PeerManagerCore,
+        peer_id: PeerId,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (dialed, _) = tokio::join!(
+            client.add_client_tunnel_with_peer_id_hint(
+                left,
+                PeerConnectionOrigin::Direct,
+                Some(peer_id)
+            ),
+            server.add_tunnel_as_server(right)
+        );
+        dialed
+    }
+
+    #[tokio::test]
+    async fn direct_connections_only_reach_known_shared_nodes() {
+        let (admin, _nic) = secure_admin();
+        let shared = secure_shared_node();
+        connect_over_ring(&admin, &shared).await;
+        let shared_id = shared
+            .foreign_network_manager
+            .get_network_peer_id("portable-net")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admin.peers.get_route_peer_info(shared_id).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the shared node must announce itself");
+        dial_directly(&admin, &shared, shared_id).await.unwrap();
+        assert_eq!(
+            PeerManagerRouteInterface {
+                my_peer_id: admin.my_peer_id,
+                peers: Arc::downgrade(&admin.peers),
+                foreign_network_client: Arc::downgrade(&admin.foreign_network_client),
+                foreign_network_manager: Arc::downgrade(&admin.foreign_network_manager),
+            }
+            .get_peer_identity_type(shared_id)
+            .await,
+            Some(PeerIdentityType::SharedNode)
+        );
+
+        // The peer from the route table answers as a node of some other network.
+        let unknown_node = secure_shared_node();
+        unknown_node.run().await.unwrap();
+        let unknown_id = 5150;
+        unknown_node
+            .peer_connection_admission
+            .reserved_my_peer_id_map
+            .insert("portable-net".to_owned(), (unknown_id, 1));
+        let error = dial_directly(&admin, &unknown_node, unknown_id)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside local network"),
+            "{error}"
+        );
+        assert!(!admin.foreign_network_client.has_next_hop(unknown_id));
+
+        for core in [admin, shared, unknown_node] {
+            core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_node_does_not_take_a_credential_key_for_an_admin() {
+        let (admin, _nic) = secure_admin();
+        let shared = secure_shared_node();
+        let credential = new_credential(&admin);
+        connect_over_ring(&admin, &shared).await;
+        let public_key = BASE64_STANDARD
+            .decode(credential.local_public_key.clone().unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !shared
+                .foreign_network_manager
+                .is_existing_credential_pubkey_trusted("portable-net", &public_key)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the shared node must learn the credential");
+
+        // The shared node can't check the proof, only the digest.
+        let digest = NetworkIdentity::new("portable-net".into(), "secret".into()).secret_digest();
+        let admin_identity = NetworkIdentity {
+            network_name: "portable-net".to_owned(),
+            network_secret: Some("not-the-secret".to_owned()),
+            network_secret_digest: digest,
+        };
+        for (peer_id, identity, is_allowed) in [
+            (11, admin_identity, false),
+            (
+                12,
+                NetworkIdentity::new_credential("portable-net".into()),
+                true,
+            ),
+        ] {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let mut client = PeerConn::new(
+                peer_id,
+                Arc::new(
+                    crate::peers::test_support::NoopPeerContext::new(identity)
+                        .with_secure_mode(credential.clone()),
+                ),
+                left,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (_, admitted) = tokio::join!(
+                client.do_handshake_as_client(),
+                shared.add_tunnel_as_server(right)
+            );
+            assert_eq!(admitted.is_ok(), is_allowed, "{admitted:?}");
+        }
+        for core in [admin, shared] {
+            core.clear_resources().await;
+        }
     }
 
     #[tokio::test]

@@ -3551,6 +3551,9 @@ impl PeerRouteServiceImpl {
         let Some(session) = self.get_session(dst_peer_id) else {
             return SyncOutcome::Idle;
         };
+        let neighbor = self.get_neighbor_identity(dst_peer_id).await;
+        let dst_is_credential =
+            neighbor.is_some_and(|neighbor| neighbor.identity_type == PeerIdentityType::Credential);
 
         let _session_lock = session.lock.lock();
 
@@ -3562,6 +3565,9 @@ impl PeerRouteServiceImpl {
         let expected_dst_session_id = session.dst_session_id.load(Ordering::Relaxed);
         let (peer_infos, conn_info, foreign_network) =
             self.build_sync_request(&session, dst_peer_id);
+        // The infos contain the secret digest of each network. A credential peer has no use
+        // for them, because it can't relay these networks together with us.
+        let foreign_network = foreign_network.filter(|_| !dst_is_credential);
         if peer_infos.is_none()
             && conn_info.is_none()
             && foreign_network.is_none()

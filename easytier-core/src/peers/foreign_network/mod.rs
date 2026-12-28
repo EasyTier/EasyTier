@@ -1117,10 +1117,13 @@ impl ForeignNetworkManager {
         let _g = entry.lock.lock().await;
         let same_identity = entry.network == peer_network;
         let peer_identity_type = peer_conn.get_peer_identity_type();
-        let credential_peer_trusted = peer_digest_empty
-            && Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
-        let credential_identity_mismatch = credential_peer_trusted
-            && Self::should_reject_credential_trust_path(peer_identity_type);
+        let has_credential_key =
+            Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
+        let credential_peer_trusted = peer_digest_empty && has_credential_key;
+        // We can't verify a proof of the network secret. If the network has issued a
+        // credential for the key, it's not the key of an admin node.
+        let credential_identity_mismatch =
+            has_credential_key && Self::should_reject_credential_trust_path(peer_identity_type);
 
         if !self
             .data
