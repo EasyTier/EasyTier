@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     config::PeerId,
+    peers::peer_rpc::ensure_caller,
     proto::{
         peer_rpc::{
             GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc, PeerInfoForGlobalMap,
@@ -19,6 +20,9 @@ use crate::{
 };
 
 use super::Digest;
+
+/// Every report is sent to all peers of the network, so keep a single one small.
+const MAX_REPORTED_PEERS: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct PeerCenterInfoEntry {
@@ -97,11 +101,24 @@ impl PeerCenterRpc for PeerCenterServer {
     #[tracing::instrument()]
     async fn report_peers(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         req: ReportPeersRequest,
     ) -> Result<ReportPeersResponse, rpc_types::error::Error> {
         let my_peer_id = req.my_peer_id;
-        let peers = req.peer_infos.unwrap_or_default();
+        ensure_caller(&ctrl, my_peer_id)?;
+        let mut peers = req.peer_infos.unwrap_or_default();
+        if peers.direct_peers.len() > MAX_REPORTED_PEERS {
+            tracing::warn!(
+                my_peer_id,
+                count = peers.direct_peers.len(),
+                "too many peers in a report, ignore the rest"
+            );
+            peers.direct_peers = peers
+                .direct_peers
+                .into_iter()
+                .take(MAX_REPORTED_PEERS)
+                .collect();
+        }
 
         tracing::debug!("receive report_peers");
 
@@ -150,6 +167,56 @@ mod tests {
     use super::*;
     use crate::proto::peer_rpc::DirectConnectedPeerInfo;
 
+    fn called_by(peer_id: PeerId) -> BaseController {
+        BaseController {
+            caller_peer_id: Some(peer_id),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn peers_can_only_report_their_own_neighbors() {
+        let server = PeerCenterServer::new();
+        for ctrl in [called_by(100), BaseController::default()] {
+            server
+                .report_peers(
+                    ctrl,
+                    ReportPeersRequest {
+                        my_peer_id: 99,
+                        peer_infos: Some(PeerInfoForGlobalMap::default()),
+                    },
+                )
+                .await
+                .unwrap_err();
+        }
+        assert!(server.data.state.read().peer_infos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reports_are_limited() {
+        let server = PeerCenterServer::new();
+        for (count, expected) in [
+            (MAX_REPORTED_PEERS, MAX_REPORTED_PEERS),
+            (MAX_REPORTED_PEERS + 1, MAX_REPORTED_PEERS),
+        ] {
+            let direct_peers = (0..count as PeerId)
+                .map(|peer_id| (peer_id, DirectConnectedPeerInfo { latency_ms: 1 }))
+                .collect();
+            server
+                .report_peers(
+                    called_by(99),
+                    ReportPeersRequest {
+                        my_peer_id: 99,
+                        peer_infos: Some(PeerInfoForGlobalMap { direct_peers }),
+                    },
+                )
+                .await
+                .unwrap();
+            let state = server.data.state.read();
+            assert_eq!(state.peer_infos[&99].peer_info.direct_peers.len(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn server_clones_share_instance_data() {
         let server = PeerCenterServer::new();
@@ -162,7 +229,7 @@ mod tests {
 
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(peers),
@@ -194,7 +261,7 @@ mod tests {
 
         server_a
             .report_peers(
-                BaseController::default(),
+                called_by(100),
                 ReportPeersRequest {
                     my_peer_id: 100,
                     peer_infos: Some(peers),
@@ -231,7 +298,7 @@ mod tests {
             .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(peers),
@@ -249,7 +316,7 @@ mod tests {
 
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(PeerInfoForGlobalMap::default()),
@@ -288,7 +355,7 @@ mod tests {
             .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(peers),
@@ -310,7 +377,7 @@ mod tests {
             .insert(100, DirectConnectedPeerInfo { latency_ms: 30 });
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(peers),
@@ -343,7 +410,7 @@ mod tests {
             .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
         server
             .report_peers(
-                BaseController::default(),
+                called_by(99),
                 ReportPeersRequest {
                     my_peer_id: 99,
                     peer_infos: Some(peers),
