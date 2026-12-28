@@ -554,6 +554,7 @@ impl TcpProxyEngine {
                     return Some(real_ip);
                 }
                 let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
+                let is_exit_node = ctx.enable_exit_node && is_exit_node;
                 (is_exit_node || no_tun_local_virtual_ip).then_some(origin_ip)
             }
             TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
@@ -818,6 +819,29 @@ mod tests {
             let tcp = TcpPacket::new_checked(ipv4.payload()).unwrap();
             assert_eq!(tcp.src_port(), expected_source.port());
             assert_eq!(tcp.dst_port(), src.port());
+        }
+    }
+
+    #[test]
+    fn exit_node_flag_needs_an_enabled_exit_node() {
+        let engine = tcp_engine();
+        let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
+        let dst = SocketAddrV4::new("192.0.2.42".parse().unwrap(), 80);
+        for enable_exit_node in [false, true] {
+            let mut packet = build_tcp_packet(src, dst, true, false);
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_exit_node(true);
+            let mut ctx = peer_ctx();
+            ctx.enable_exit_node = enable_exit_node;
+            let action = engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut packet, ctx);
+            let expected = if enable_exit_node {
+                TcpProxyPacketAction::Handled { new_syn: true }
+            } else {
+                TcpProxyPacketAction::Pass
+            };
+            assert_eq!(action, expected);
         }
     }
 
