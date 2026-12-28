@@ -41,7 +41,7 @@
 use super::packet::*;
 use bytes::{Bytes, BytesMut};
 use crossbeam::atomic::AtomicCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 #[cfg(test)]
 use std::net::Ipv4Addr;
@@ -569,6 +569,16 @@ impl Stack {
             );
             return None;
         }
+        // The peer can come back from the same port while its last socket is still held.
+        // Keep that socket: dropping it later would remove the entry of a replacement.
+        let Entry::Vacant(entry) = stack_state.tuples.entry(tuple) else {
+            warn!(
+                ?local_addr,
+                ?remote_addr,
+                "fake_tcp connection is still open, refusing a second one"
+            );
+            return None;
+        };
         let (sock, incoming) = Socket::new(
             self.shared.clone(),
             // self.shared.tun.choose(&mut rng).unwrap().clone(),
@@ -579,7 +589,7 @@ impl Stack {
             None,
             state,
         );
-        assert!(stack_state.tuples.insert(tuple, incoming).is_none());
+        entry.insert(incoming);
         Some(sock)
     }
 
@@ -997,5 +1007,27 @@ mod tests {
         assert!(new_socket.is_none());
 
         drop(socket);
+    }
+
+    #[tokio::test]
+    async fn second_socket_for_a_live_tuple_is_refused() {
+        let stack = Stack::new(Arc::new(FailingTun::default()), None);
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 10_000);
+        let remote = |port| SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), port);
+        let alloc =
+            |port| stack.try_alloc_established_socket(local, remote(port), State::Established);
+
+        let first = alloc(20_000).expect("the tuple is free");
+        assert!(alloc(20_000).is_none());
+
+        // The refusal neither closes the stack nor touches the first socket's entry.
+        assert!(!stack.is_closed());
+        assert_eq!(stack.shared.state.read().unwrap().tuples.len(), 1);
+        let other = alloc(20_001).expect("another port is a different tuple");
+
+        drop(first);
+        let again = alloc(20_000).expect("the tuple is free again");
+        assert_eq!(stack.shared.state.read().unwrap().tuples.len(), 2);
+        drop((other, again));
     }
 }
