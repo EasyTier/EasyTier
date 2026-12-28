@@ -194,6 +194,24 @@ impl OspfRouteSnapshotLookup<'_> {
     }
 }
 
+/// Whether two peer ids belong to one node, which has got a new peer id by restarting.
+///
+/// Many nodes can share a credential, so the same key isn't enough. Without an instance id,
+/// we can't tell and treat them as different nodes: the address stays with its owner until
+/// that is unreachable. A route id doesn't help, because every start has a new one.
+fn is_same_instance(a: &RoutePeerInfo, b: &RoutePeerInfo) -> bool {
+    let instance_id = |info| route_peer_inst_id(info).filter(|id| !id.is_nil());
+    !a.noise_static_pubkey.is_empty()
+        && a.noise_static_pubkey == b.noise_static_pubkey
+        && instance_id(a).is_some()
+        && instance_id(a) == instance_id(b)
+}
+
+fn is_newer_info(new: &RoutePeerInfo, old: &RoutePeerInfo) -> bool {
+    let received_at = |info: &RoutePeerInfo| info.last_update.map(|t| (t.seconds, t.nanos));
+    received_at(new) > received_at(old)
+}
+
 type PeerGraph = Graph<PeerId, u64, Directed>;
 type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex>;
 
@@ -585,6 +603,7 @@ impl OspfRouteTable {
                 version,
             };
 
+            let is_credential = |peer_id: PeerId| lookup.feature_flags(peer_id).is_credential_peer;
             let is_new_peer_better = |old_peer: &PeerIdVersion| -> bool {
                 if peer_id_and_version.version > old_peer.version {
                     return true;
@@ -597,37 +616,52 @@ impl OspfRouteTable {
                 old_next_hop.is_none() || new_next_hop.path_len < old_next_hop.unwrap().path_len
             };
 
+            // A credential peer chooses its address itself, so it can't take over one that
+            // is in use. The entry of the last build tells who had the address first. If
+            // both are the same instance, it has restarted, and its old peer id only looks
+            // reachable until the connection times out. Follow the newer one.
+            let can_take_address =
+                |old_peer: &PeerIdVersion, uses_address: &dyn Fn(&RoutePeerInfo) -> bool| -> bool {
+                    let old_peer_id = old_peer.peer_id;
+                    let old_user = lookup
+                        .peer_info(old_peer_id)
+                        .filter(|_| old_peer_id != *peer_id && self.peer_reachable(old_peer_id))
+                        .filter(|old_info| uses_address(old_info));
+                    if is_credential(*peer_id)
+                        && let Some(old_info) = old_user
+                    {
+                        // The receive times say nothing about our own entry.
+                        return is_same_instance(info, old_info)
+                            && old_peer_id != my_peer_id
+                            && (*peer_id == my_peer_id || is_newer_info(info, old_info));
+                    }
+                    if !is_credential(*peer_id) && is_credential(old_peer_id) {
+                        return true;
+                    }
+                    is_new_peer_better(old_peer)
+                };
+
             if let Some(ipv4_addr) = info.ipv4_addr {
                 self.ipv4_peer_id_map
                     .entry(ipv4_addr.into())
                     .and_modify(|v| {
-                        if is_new_peer_better(v) {
+                        if can_take_address(v, &|info| info.ipv4_addr == Some(ipv4_addr)) {
                             *v = peer_id_and_version;
                         }
                     })
                     .or_insert(peer_id_and_version);
             }
 
-            if let Some(ipv6_addr) = info.ipv6_addr.and_then(|x| x.address) {
+            let ipv6_addrs = |info: &RoutePeerInfo| {
+                [info.ipv6_addr, info.ipv6_public_addr_lease]
+                    .into_iter()
+                    .filter_map(|inet| inet?.address)
+            };
+            for ipv6_addr in ipv6_addrs(info) {
                 self.ipv6_peer_id_map
                     .entry(ipv6_addr.into())
                     .and_modify(|v| {
-                        if is_new_peer_better(v) {
-                            *v = peer_id_and_version;
-                        }
-                    })
-                    .or_insert(peer_id_and_version);
-            }
-
-            if let Some(ipv6_addr) = info
-                .ipv6_public_addr_lease
-                .as_ref()
-                .and_then(|addr| addr.address)
-            {
-                self.ipv6_peer_id_map
-                    .entry(ipv6_addr.into())
-                    .and_modify(|v| {
-                        if is_new_peer_better(v) {
+                        if can_take_address(v, &|info| ipv6_addrs(info).any(|x| x == ipv6_addr)) {
                             *v = peer_id_and_version;
                         }
                     })
@@ -4975,6 +5009,24 @@ impl Route for PeerRoute {
         self.service_impl.get_peer_groups(peer_id)
     }
 
+    fn is_mismatched_source(&self, peer_id: PeerId, src: &IpAddr) -> bool {
+        let route_table = &self.service_impl.route_table;
+        let owner = match src {
+            IpAddr::V4(ip) => route_table.get_peer_id_by_ipv4(ip),
+            IpAddr::V6(ip) => route_table.get_peer_id_by_ipv6(ip),
+        };
+        let Some(owner) = owner.filter(|owner| *owner != peer_id) else {
+            return false;
+        };
+        let Some(info) = route_table.get_peer_info(peer_id) else {
+            return false;
+        };
+        SyncedRouteInfo::is_credential_peer_info(&info)
+            && !route_table
+                .get_peer_info(owner)
+                .is_some_and(|owner| is_same_instance(&info, &owner))
+    }
+
     async fn refresh_acl_groups(&self) {
         if self.service_impl.refresh_acl_groups().await {
             self.session_mgr.sync_now("refresh_acl_groups");
@@ -6907,6 +6959,177 @@ mod tests {
             assert!(service.route_table.topology_peer_reachable(5));
             route.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn credential_peer_cannot_take_an_address_in_use() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let service = &route.service_impl;
+        let owner = |ip| service.route_table.get_peer_id_by_ipv4(&ip);
+        let ipv6 = "fd00::5/64".parse::<Ipv6Inet>().unwrap();
+        let lease = "2001:db8::5/128".parse::<Ipv6Inet>().unwrap();
+        {
+            let mut infos = service.synced_route_info.peer_infos.write();
+            let admin = infos.get_mut(&5).unwrap();
+            admin.ipv6_addr = Some(ipv6.into());
+            admin.ipv6_public_addr_lease = Some(lease.into());
+        }
+        let instance = |id: u8| Some(uuid::Uuid::from_bytes([id; 16]).into());
+        let sync = async |peer_ip: Ipv4Addr, version| {
+            let mut row = credential_row(2, 2, version);
+            row.ipv4_addr = Some(peer_ip.into());
+            row.ipv6_addr = Some(ipv6.into());
+            row.ipv6_public_addr_lease = Some(lease.into());
+            row.inst_id = instance(2);
+            sync_from_peer(&route, peer_infos_request(vec![row]))
+                .await
+                .unwrap();
+        };
+        let (admin_ip, free_ip) = (Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 2));
+
+        sync(admin_ip, 10).await;
+        assert_eq!(owner(admin_ip), Some(5));
+        for addr in [ipv6.address(), lease.address()] {
+            assert_eq!(service.route_table.get_peer_id_by_ipv6(&addr), Some(5));
+            assert!(route.is_mismatched_source(2, &addr.into()));
+        }
+        sync(free_ip, 11).await;
+        assert_eq!(owner(admin_ip), Some(5));
+        assert_eq!(owner(free_ip), Some(2));
+
+        // An admin node takes the address back.
+        let set_ip = |peer_id, ip: Ipv4Addr| {
+            let mut peer_infos = service.synced_route_info.peer_infos.write();
+            peer_infos.get_mut(&peer_id).unwrap().ipv4_addr = Some(ip.into());
+            service.synced_route_info.version.inc();
+        };
+        set_ip(3, free_ip);
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(3));
+
+        // Between credential peers, the first one keeps the address.
+        set_ip(3, Ipv4Addr::new(10, 0, 0, 3));
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(2));
+        let mut other = credential_row(6, 6, 1);
+        other.ipv4_addr = Some(free_ip.into());
+        SyncedRouteInfo::mark_credential_peer(&mut other, true);
+        service
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(6, other);
+        install_conn_row(service, 1, [2, 3, 6]);
+        for _ in 0..10 {
+            service.synced_route_info.version.inc();
+            service.update_route_table();
+            assert_eq!(owner(free_ip), Some(2));
+        }
+
+        // Another node uses the same credential, and its info is newer. It may not tell its
+        // instance id.
+        let install_with_same_key = |peer_id, inst_id| {
+            let mut info = credential_row(peer_id, 2, 1);
+            info.ipv4_addr = Some(free_ip.into());
+            info.inst_id = inst_id;
+            info.last_update = Some(Timestamp::now());
+            SyncedRouteInfo::mark_credential_peer(&mut info, true);
+            let mut peer_infos = service.synced_route_info.peer_infos.write();
+            peer_infos.insert(peer_id, info);
+        };
+        install_conn_row(service, 1, [2, 3, 6, 8]);
+        for inst_id in [instance(8), None, Some(uuid::Uuid::nil().into())] {
+            install_with_same_key(8, inst_id);
+            for _ in 0..10 {
+                service.synced_route_info.version.inc();
+                service.update_route_table();
+                assert_eq!(owner(free_ip), Some(2));
+                assert!(route.is_mismatched_source(8, &free_ip.into()));
+                assert!(!route.is_mismatched_source(2, &free_ip.into()));
+            }
+        }
+
+        // The owner has restarted with a new peer id. Its old one is still there.
+        install_with_same_key(7, instance(2));
+        install_conn_row(service, 1, [2, 3, 6, 7]);
+        for _ in 0..10 {
+            service.synced_route_info.version.inc();
+            service.update_route_table();
+            assert_eq!(owner(free_ip), Some(7));
+            assert!(!route.is_mismatched_source(2, &free_ip.into()));
+            assert!(route.is_mismatched_source(6, &free_ip.into()));
+        }
+
+        // The address is free again as soon as its owner is gone.
+        install_conn_row(service, 1, [3, 6]);
+        service.synced_route_info.version.inc();
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(6));
+        route.stop().await;
+    }
+
+    #[test]
+    fn restarted_credential_peer_keeps_its_own_address() {
+        let address = Ipv4Addr::new(10, 0, 0, 2);
+        let row = |peer_id, received_at| {
+            let mut info = credential_row(peer_id, 2, 1);
+            info.ipv4_addr = Some(address.into());
+            info.inst_id = Some(uuid::Uuid::from_bytes([2; 16]).into());
+            info.last_update = Some(Timestamp {
+                seconds: received_at,
+                nanos: 0,
+            });
+            SyncedRouteInfo::mark_credential_peer(&mut info, true);
+            OspfPeerInfo { peer_id, info }
+        };
+        let conns = |peer_id, connected_peers: &[PeerId]| OspfPeerConnInfo {
+            peer_id,
+            connected_peers: connected_peers.iter().copied().collect(),
+        };
+        // We are peer 7. The admin node 3 still holds the connection of our old peer id,
+        // whose route info we have received after our own was created.
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                row(7, 1),
+                row(2, 2),
+                OspfPeerInfo {
+                    peer_id: 3,
+                    info: credential_row(3, 3, 1),
+                },
+            ],
+            conn_map: vec![conns(7, &[3]), conns(3, &[2, 7]), conns(2, &[3])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        for version in 1..20 {
+            snapshot.version = version;
+            table.build_from_snapshot(7, &snapshot, &DefaultRouteCostCalculator);
+            assert!(table.peer_reachable(2));
+            assert_eq!(table.get_peer_id_by_ipv4(&address), Some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_peer_cannot_use_the_address_of_another_node() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let mut row = credential_row(2, 2, 1);
+        row.ipv4_addr = Some(Ipv4Addr::new(10, 0, 0, 2).into());
+        sync_from_peer(&route, peer_infos_request(vec![row]))
+            .await
+            .unwrap();
+        for (peer_id, src, is_mismatched) in [
+            (2, "10.0.0.2", false),
+            (2, "10.0.0.5", true),
+            // For example a host in a network that the peer proxies.
+            (2, "192.168.1.1", false),
+            (5, "10.0.0.5", false),
+            (5, "10.0.0.2", false),
+        ] {
+            let ret = route.is_mismatched_source(peer_id, &src.parse().unwrap());
+            assert_eq!(ret, is_mismatched, "{peer_id} {src}");
+        }
+        route.stop().await;
     }
 
     struct PairedPeerRpcTransport {

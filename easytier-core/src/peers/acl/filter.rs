@@ -337,6 +337,15 @@ impl AclFilter {
                 }
             };
 
+        // Rules can match the source address, so it has to belong to the sender.
+        if is_in
+            && let Some(peer_id) = packet.get_src_peer_id()
+            && route.is_mismatched_source(peer_id, &packet_info.src_ip)
+        {
+            tracing::debug!(peer_id, src_ip = %packet_info.src_ip, "ACL: drop mismatched source");
+            return false;
+        }
+
         let chain_type = Self::classify_chain_type(is_in, &packet_info, my_ipv4, is_local_ipv6);
 
         // Get current processor atomically
@@ -713,6 +722,9 @@ mod tests {
         fn get_peer_groups(&self, _: u32) -> Arc<Vec<String>> {
             Arc::new(vec![])
         }
+        fn is_mismatched_source(&self, peer_id: u32, _: &IpAddr) -> bool {
+            peer_id == 99
+        }
     }
 
     fn assert_ipv6_unknown_payload_follows_acl(next_header: u8, payload: &[u8]) {
@@ -769,6 +781,16 @@ mod tests {
             );
             assert!(filter.process_packet_with_acl(&packet, false, None, |_| false, &TestRoute));
             assert!(filter.outbound_allow_records.is_empty());
+
+            let mut mismatched = packet.clone();
+            mismatched.fill_peer_manager_hdr(99, 2, PacketType::Data as u8);
+            assert!(!filter.process_packet_with_acl(
+                &mismatched,
+                true,
+                None,
+                |ip| ip == dst,
+                &TestRoute
+            ));
         }
     }
 
