@@ -2095,6 +2095,8 @@ impl<'a> CommandHandler<'a> {
             #[tabled(skip)]
             id: String,
             version: String,
+            /// Whether the peer has proven that it has the network secret.
+            verified: String,
         }
 
         impl PeerTableItem {
@@ -2121,6 +2123,12 @@ impl<'a> CommandHandler<'a> {
                     tunnel_proto: p.get_conn_protos().unwrap_or_default().join(","),
                     nat_type: p.get_udp_nat_type(),
                     id: route.peer_id.to_string(),
+                    verified: match route.has_secret_proof {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "-",
+                    }
+                    .to_string(),
                     version: if route.version.is_empty() {
                         "unknown".to_string()
                     } else {
@@ -2151,6 +2159,7 @@ impl<'a> CommandHandler<'a> {
                     },
                     id: p.peer_id.to_string(),
                     version: p.version,
+                    verified: "-".to_string(),
                 }
             }
         }
@@ -2227,7 +2236,9 @@ impl<'a> CommandHandler<'a> {
                 &items,
                 self.output_format,
                 &["tunnel", "version"],
-                &["version", "tunnel", "nat", "tx", "rx", "loss", "lat(ms)"],
+                &[
+                    "verified", "version", "tunnel", "nat", "tx", "rx", "loss", "lat(ms)",
+                ],
                 self.no_trunc,
             )
         })

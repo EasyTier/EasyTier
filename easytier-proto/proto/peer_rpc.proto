@@ -50,6 +50,10 @@ message RoutePeerInfo {
 
   optional common.Ipv6Inet ipv6_public_addr_prefix = 22;
   optional common.Ipv6Inet ipv6_public_addr_lease = 24;
+
+  // HMAC of the identity, addresses and version of the node with the network secret.
+  // Nodes without the secret and older versions don't have it.
+  bytes secret_proof = 25;
 }
 
 message PeerIdVersion {

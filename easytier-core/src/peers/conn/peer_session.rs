@@ -170,6 +170,18 @@ impl PeerSessionStore {
         })
     }
 
+    /// Returns a session without marking it as used.
+    pub(crate) fn peek(&self, key: &SessionKey) -> Option<Arc<PeerSession>> {
+        let entry = self.sessions.get(key)?;
+        entry.session.is_valid().then(|| entry.session.clone())
+    }
+
+    pub(crate) fn touch(&self, key: &SessionKey) {
+        if let Some(entry) = self.sessions.get(key) {
+            entry.touch();
+        }
+    }
+
     pub fn generation(&self, key: &SessionKey) -> Option<u32> {
         self.sessions
             .get(key)

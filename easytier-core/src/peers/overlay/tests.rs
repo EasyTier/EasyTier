@@ -286,6 +286,7 @@ fn ordinary_routes_keep_legacy_weights_until_an_overlay_is_reachable() {
                 peer_infos,
                 conn_map,
                 suppressed_peer_ids: BTreeSet::new(),
+                proven_peer_ids: BTreeSet::new(),
                 version: 1,
             }
         };
