@@ -4,17 +4,22 @@ use easytier_proto::{
     api::{
         config::ConfigRpc,
         instance::{
-            AclManageRpc, ConnectorManageRpc, CredentialInfo, CredentialManageRpc,
-            GenerateCredentialRequest, GenerateCredentialResponse, GetAclStatsRequest,
-            GetAclStatsResponse, GetPrometheusStatsRequest, GetPrometheusStatsResponse,
-            GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
+            AclManageRpc, BanForeignNetworkRequest, ConnectorManageRpc, CredentialInfo,
+            CredentialManageRpc, ForeignNetworkTrafficControlResponse, ForeignNetworkTrafficInfo,
+            ForeignNetworkTrafficPolicyInfo, ForeignNetworkTrafficRpc, GenerateCredentialRequest,
+            GenerateCredentialResponse, GetAclStatsRequest, GetAclStatsResponse,
+            GetPrometheusStatsRequest, GetPrometheusStatsResponse, GetStatsRequest,
+            GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
             GetWhitelistRequest, GetWhitelistResponse, ListCredentialsRequest,
-            ListCredentialsResponse, ListMappedListenerRequest, ListMappedListenerResponse,
-            ListPortForwardRequest, ListPortForwardResponse, MappedListener,
-            MappedListenerManageRpc, MetricSnapshot, PeerManageRpc, PortForwardManageRpc,
-            RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpsertCredentialRequest,
-            UpsertCredentialResponse, VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
-            VpnPortalRpc,
+            ListCredentialsResponse, ListForeignNetworkTrafficRequest,
+            ListForeignNetworkTrafficResponse, ListMappedListenerRequest,
+            ListMappedListenerResponse, ListPortForwardRequest, ListPortForwardResponse,
+            MappedListener, MappedListenerManageRpc, MetricSnapshot, PeerManageRpc,
+            PortForwardManageRpc, ResetForeignNetworkTrafficRequest, RevokeCredentialRequest,
+            RevokeCredentialResponse, SetForeignNetworkRateLimitRequest,
+            SetForeignRelayTotalLimitRequest, StatsRpc, UnbanForeignNetworkRequest,
+            UpsertCredentialRequest, UpsertCredentialResponse, VpnPortalClientInfo,
+            VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
         },
     },
     common::PortForwardConfigPb,
@@ -90,6 +95,9 @@ where
         }
         "api.instance.CredentialManageRpcService" => {
             CredentialManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
+        }
+        "api.instance.ForeignNetworkTrafficRpcService" => {
+            ForeignNetworkTrafficRpc::json_call_method(&rpc, ctrl, method_name, payload).await
         }
         "api.config.ConfigRpcService" => {
             ConfigRpc::json_call_method(&rpc, ctrl, method_name, payload).await
@@ -388,6 +396,160 @@ where
                 .map(credential_info_to_api)
                 .collect(),
         })
+    }
+}
+
+fn foreign_network_traffic_to_api(
+    snapshot: crate::peers::foreign_network::NetworkTrafficSnapshot,
+) -> ForeignNetworkTrafficInfo {
+    ForeignNetworkTrafficInfo {
+        network_name: snapshot.network_name,
+        online: snapshot.online,
+        peer_count: snapshot.peer_count,
+        relayed_bytes: snapshot.relayed_bytes,
+        relayed_packets: snapshot.relayed_packets,
+        relayed_data_bytes: snapshot.relayed_data_bytes,
+        dropped_bytes: snapshot.dropped_bytes,
+        dropped_packets: snapshot.dropped_packets,
+        current_bps: snapshot.current_bps,
+        peak_bps: snapshot.peak_bps,
+        period_bytes: snapshot.period_bytes,
+        period_start_unix: snapshot.period_start_unix,
+        quota_bytes: snapshot.quota_bytes,
+        manual_limit_bps: snapshot.manual_limit_bps,
+        quota_limit_bps: snapshot.quota_limit_bps,
+        banned: snapshot.banned,
+        ban_by_quota: snapshot.ban_by_quota,
+        ban_until_unix: snapshot.ban_until_unix,
+        ban_reason: snapshot.ban_reason,
+        last_active_unix: snapshot.last_active_unix,
+    }
+}
+
+fn require_network_name(network_name: &str) -> rpc_types::error::Result<&str> {
+    let network_name = network_name.trim();
+    if network_name.is_empty() {
+        return Err(anyhow::anyhow!("network_name must not be empty").into());
+    }
+    Ok(network_name)
+}
+
+#[async_trait::async_trait]
+impl<F, H> ForeignNetworkTrafficRpc for InstanceManagementRpc<F>
+where
+    F: InstanceFactory<Instance = CoreInstance<H>>,
+    H: CoreInstanceHost,
+{
+    type Controller = BaseController;
+
+    async fn list_foreign_network_traffic(
+        &self,
+        _: BaseController,
+        request: ListForeignNetworkTrafficRequest,
+    ) -> rpc_types::error::Result<ListForeignNetworkTrafficResponse> {
+        let instance = self.instance(request.instance.as_ref())?;
+        let policy = instance.foreign_network_traffic_policy();
+        Ok(ListForeignNetworkTrafficResponse {
+            networks: instance
+                .foreign_network_traffic()
+                .into_iter()
+                .map(foreign_network_traffic_to_api)
+                .collect(),
+            policy: Some(ForeignNetworkTrafficPolicyInfo {
+                quota_bytes: policy.quota_bytes,
+                period_secs: policy.period.as_secs(),
+                exceeded_bps: policy.exceeded_bps,
+                blacklist: policy.blacklist,
+                global_relay_bps_limit: policy.global_relay_bps_limit,
+                total_relay_bps_limit: policy.total.limit_bps,
+                total_relay_bps_limit_configured: policy.total.configured_bps,
+                total_relay_limit_overridden: policy.total.overridden,
+                total_current_bps: policy.total.current_bps,
+                total_dropped_bytes: policy.total.dropped_bytes,
+                total_dropped_packets: policy.total.dropped_packets,
+            }),
+        })
+    }
+
+    async fn set_foreign_network_rate_limit(
+        &self,
+        _: BaseController,
+        request: SetForeignNetworkRateLimitRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let network_name = require_network_name(&request.network_name)?;
+        self.instance(request.instance.as_ref())?
+            .set_foreign_network_rate_limit(
+                network_name,
+                (request.bps_limit > 0).then_some(request.bps_limit),
+            );
+        Ok(ForeignNetworkTrafficControlResponse { affected: 1 })
+    }
+
+    async fn ban_foreign_network(
+        &self,
+        _: BaseController,
+        request: BanForeignNetworkRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let network_name = require_network_name(&request.network_name)?;
+        let reason = if request.reason.trim().is_empty() {
+            "banned by operator".to_owned()
+        } else {
+            request.reason
+        };
+        let disconnected = self
+            .instance(request.instance.as_ref())?
+            .ban_foreign_network(
+                network_name,
+                (request.duration_secs > 0).then(|| Duration::from_secs(request.duration_secs)),
+                reason,
+            )
+            .await;
+        Ok(ForeignNetworkTrafficControlResponse {
+            affected: disconnected as u32,
+        })
+    }
+
+    async fn unban_foreign_network(
+        &self,
+        _: BaseController,
+        request: UnbanForeignNetworkRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let network_name = require_network_name(&request.network_name)?;
+        let lifted = self
+            .instance(request.instance.as_ref())?
+            .unban_foreign_network(network_name);
+        Ok(ForeignNetworkTrafficControlResponse {
+            affected: lifted as u32,
+        })
+    }
+
+    async fn reset_foreign_network_traffic(
+        &self,
+        _: BaseController,
+        request: ResetForeignNetworkTrafficRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let network_name = request.network_name.trim();
+        let reset = self
+            .instance(request.instance.as_ref())?
+            .reset_foreign_network_traffic((!network_name.is_empty()).then_some(network_name));
+        Ok(ForeignNetworkTrafficControlResponse {
+            affected: reset as u32,
+        })
+    }
+
+    async fn set_foreign_relay_total_limit(
+        &self,
+        _: BaseController,
+        request: SetForeignRelayTotalLimitRequest,
+    ) -> rpc_types::error::Result<ForeignNetworkTrafficControlResponse> {
+        let limit = if request.use_config {
+            None
+        } else {
+            Some((request.bps_limit > 0).then_some(request.bps_limit))
+        };
+        self.instance(request.instance.as_ref())?
+            .set_foreign_relay_total_limit(limit);
+        Ok(ForeignNetworkTrafficControlResponse { affected: 1 })
     }
 }
 

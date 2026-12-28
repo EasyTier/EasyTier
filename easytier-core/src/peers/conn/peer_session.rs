@@ -4,6 +4,8 @@ use std::sync::{
     Arc, RwLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
+
+use atomic_shim::AtomicU64;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
