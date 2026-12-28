@@ -5276,4 +5276,148 @@ mod tests {
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
     }
+
+    async fn connect_over_ring(client: &PeerManagerCore, server: &PeerManagerCore) {
+        client.run().await.unwrap();
+        server.run().await.unwrap();
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_ret, server_ret) = tokio::join!(
+            client.add_client_tunnel(left),
+            server.add_tunnel_as_server(right)
+        );
+        client_ret.unwrap();
+        server_ret.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relayed_network_gets_an_error_for_an_out_of_range_lease_prefix() {
+        use crate::proto::{
+            peer_rpc::{
+                PublicIpv6AddrRpc, PublicIpv6AddrRpcClientFactory, RenewIpv6PublicAddrLeaseRequest,
+            },
+            rpc_types::controller::{BaseController, Controller},
+        };
+
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("relay-net"));
+        config.snapshot.flags.relay_network_whitelist = "*".to_owned();
+        let relay = build_portable_config_for_test(config).unwrap();
+        let client = build_portable_for_test(portable_runtime_config("client-net")).unwrap();
+        connect_over_ring(&client, &relay).await;
+        let relay_peer_id = relay
+            .foreign_network_manager
+            .get_network_peer_id("client-net")
+            .unwrap();
+
+        for network_length in [128, 129, 200, 256] {
+            let mut ctrl = BaseController::default();
+            ctrl.set_timeout_ms(3000);
+            let error = client
+                .peer_rpc_mgr
+                .rpc_client()
+                .scoped_client::<PublicIpv6AddrRpcClientFactory<BaseController>>(
+                    client.my_peer_id,
+                    relay_peer_id,
+                    "client-net".to_owned(),
+                )
+                .renew_lease(
+                    ctrl,
+                    RenewIpv6PublicAddrLeaseRequest {
+                        peer_id: client.my_peer_id,
+                        inst_id: Some(uuid::Uuid::from_u128(1).into()),
+                        leased_addr: Some(crate::proto::common::Ipv6Inet {
+                            address: None,
+                            network_length,
+                        }),
+                    },
+                )
+                .await
+                .unwrap_err();
+            // The relay has no provider, so a valid request also ends with an error.
+            assert!(
+                !matches!(error, crate::proto::rpc_types::error::Error::Timeout(_)),
+                "no answer for /{network_length}: {error:?}"
+            );
+        }
+        client.clear_resources().await;
+        relay.clear_resources().await;
+    }
+
+    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+    #[tokio::test]
+    async fn dhcp_ignores_peer_addresses_with_an_out_of_range_prefix() {
+        use crate::{
+            gateway::dhcp::DhcpRouteSource as _,
+            proto::{
+                peer_rpc::{
+                    OspfRouteRpc, OspfRouteRpcClientFactory, RoutePeerInfo, RoutePeerInfos,
+                    SyncRouteInfoRequest,
+                },
+                rpc_types::controller::BaseController,
+            },
+        };
+
+        let node = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        let peer = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        connect_over_ring(&peer, &node).await;
+
+        for (session, (v4_len, v6_len, is_valid)) in
+            [(24, 64, true), (200, 200, false)].into_iter().enumerate()
+        {
+            let version = 1000 + session as u32;
+            let info = RoutePeerInfo {
+                peer_id: peer.my_peer_id,
+                version,
+                ipv4_addr: Some(std::net::Ipv4Addr::new(10, 0, 0, 2).into()),
+                network_length: v4_len,
+                ipv6_addr: Some(crate::proto::common::Ipv6Inet {
+                    address: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+                    network_length: v6_len,
+                }),
+                ..Default::default()
+            };
+            // A separate sender id keeps the peer's own route session untouched.
+            let response = peer
+                .peer_rpc_mgr
+                .rpc_client()
+                .scoped_client::<OspfRouteRpcClientFactory<BaseController>>(
+                    peer.my_peer_id,
+                    node.my_peer_id,
+                    "portable-net".to_owned(),
+                )
+                .sync_route_info(
+                    BaseController::default(),
+                    SyncRouteInfoRequest {
+                        my_peer_id: u32::MAX - version,
+                        my_session_id: 1,
+                        is_initiator: true,
+                        peer_infos: Some(RoutePeerInfos { items: vec![info] }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.error, None);
+
+            let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let routes = node.get_route().list_routes().await;
+                    if routes.iter().any(|route| {
+                        route
+                            .ipv4_addr
+                            .is_some_and(|addr| addr.network_length == v4_len)
+                    }) {
+                        break node.dhcp_route_snapshot().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the peer must become reachable");
+            assert!(snapshot.has_routes);
+            assert_eq!(snapshot.used_ipv4.len(), is_valid as usize);
+            assert_eq!(snapshot.used_ipv6.len(), is_valid as usize);
+        }
+        peer.clear_resources().await;
+        node.clear_resources().await;
+    }
 }

@@ -4358,9 +4358,11 @@ impl PublicIpv6RouteControl for OspfPublicIpv6RouteHandle {
                     .unwrap_or(false),
                 prefix: info
                     .ipv6_public_addr_prefix
-                    .map(Into::into)
-                    .map(|prefix: Ipv6Inet| prefix.network()),
-                lease: info.ipv6_public_addr_lease.map(Into::into),
+                    .and_then(|prefix| Ipv6Inet::try_from(prefix).ok())
+                    .map(|prefix| prefix.network()),
+                lease: info
+                    .ipv6_public_addr_lease
+                    .and_then(|lease| lease.try_into().ok()),
                 reachable: *peer_id == service_impl.my_peer_id
                     || service_impl.route_table.peer_reachable(*peer_id),
             })
@@ -6592,6 +6594,40 @@ mod tests {
             info.version = 1000;
         }
         assert!(service.build_route_info(&session).is_none());
+    }
+
+    #[tokio::test]
+    async fn out_of_range_public_ipv6_prefixes_are_ignored() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let row = |peer_id, network_length| {
+            let inet = crate::proto::common::Ipv6Inet {
+                address: Some("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()),
+                network_length,
+            };
+            RoutePeerInfo {
+                peer_id,
+                version: 1,
+                ipv6_public_addr_prefix: Some(inet),
+                ipv6_public_addr_lease: Some(inet),
+                ..Default::default()
+            }
+        };
+
+        let ret = sync_from_peer(&route, peer_infos_request(vec![row(2, 200), row(3, 64)]))
+            .await
+            .unwrap();
+        assert_eq!(ret.error, None);
+
+        let snapshot = OspfPublicIpv6RouteHandle {
+            service_impl: Arc::downgrade(&route.service_impl),
+        }
+        .peer_route_snapshot();
+        let peer = |peer_id| snapshot.iter().find(|p| p.peer_id == peer_id).unwrap();
+        assert_eq!((peer(2).prefix, peer(2).lease), (None, None));
+        assert_eq!(peer(3).prefix, Some("2001:db8::/64".parse().unwrap()));
+        assert_eq!(peer(3).lease, Some("2001:db8::1/64".parse().unwrap()));
+        route.stop().await;
     }
 
     struct PairedPeerRpcTransport {

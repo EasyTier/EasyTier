@@ -108,12 +108,12 @@ where
         if let Some(ipv4) = patch.ipv4
             && !candidate.get_dhcp()
         {
-            candidate.set_ipv4(Some(ipv4.into()));
+            candidate.set_ipv4(Some(ipv4.try_into()?));
         }
         if let Some(ipv6) = patch.ipv6
             && !candidate.get_dhcpv6()
         {
-            candidate.set_ipv6(Some(ipv6.into()));
+            candidate.set_ipv6(Some(ipv6.try_into()?));
         }
         candidate.patch_flags(FlagsPatch {
             disable_relay_data: patch.disable_relay_data,
@@ -472,27 +472,35 @@ fn patch_proxy_networks(
     config: &TomlConfig,
     patches: Vec<ProxyNetworkPatch>,
 ) -> anyhow::Result<()> {
+    // Convert all patches first, so that an invalid one leaves the networks as they are, even
+    // if it comes after a clear.
+    let patches = patches
+        .into_iter()
+        .map(|patch| {
+            let action = ConfigPatchAction::try_from(patch.action).ok();
+            let value = match (action, patch.cidr) {
+                (Some(ConfigPatchAction::Add), Some(cidr)) => Some((
+                    cidr.try_into()?,
+                    patch.mapped_cidr.map(TryInto::try_into).transpose()?,
+                )),
+                (Some(ConfigPatchAction::Remove), Some(cidr)) => Some((cidr.try_into()?, None)),
+                _ => None,
+            };
+            Ok(Patchable { action, value })
+        })
+        .collect::<anyhow::Result<Vec<Patchable<(cidr::Ipv4Cidr, Option<cidr::Ipv4Cidr>)>>>>()?;
+    trace_patchables(&patches);
     for patch in patches {
-        match ConfigPatchAction::try_from(patch.action) {
-            Ok(ConfigPatchAction::Add) => {
-                let Some(cidr) = patch.cidr.map(Into::into) else {
-                    tracing::warn!("ignored proxy-network add without CIDR");
-                    continue;
-                };
-                config.add_proxy_cidr(cidr, patch.mapped_cidr.map(Into::into))?;
+        match (patch.action, patch.value) {
+            (Some(ConfigPatchAction::Add), Some((cidr, mapped_cidr))) => {
+                // TODO: a mapped CIDR of another length is only refused here, after the patches
+                // before it have been applied.
+                config.add_proxy_cidr(cidr, mapped_cidr)?;
             }
-            Ok(ConfigPatchAction::Remove) => {
-                let Some(cidr) = patch.cidr.map(Into::into) else {
-                    tracing::warn!("ignored proxy-network remove without CIDR");
-                    continue;
-                };
-                config.remove_proxy_cidr(cidr);
-            }
-            Ok(ConfigPatchAction::Clear) => config.clear_proxy_cidrs(),
-            Err(_) => tracing::warn!(
-                action = patch.action,
-                "ignored invalid proxy-network action"
-            ),
+            (Some(ConfigPatchAction::Remove), Some((cidr, _))) => config.remove_proxy_cidr(cidr),
+            (Some(ConfigPatchAction::Clear), _) => config.clear_proxy_cidrs(),
+            // trace_patchables has logged the ignored patch.
+            _ => {}
         }
     }
     Ok(())
@@ -506,8 +514,13 @@ fn patch_routes(
     if patches.is_empty() && enable_manual_routes.is_none() {
         return Ok(());
     }
+    // Convert all patches first, so that an invalid one leaves the routes and the mode as
+    // they are, even if it comes after a clear.
+    let patches = patches
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut current = config.get_routes().unwrap_or_default();
-    let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
     trace_patchables(&patches);
     config::patch_vec(&mut current, patches);
     // Mode and list form one configuration update. An explicit mode supports
@@ -781,6 +794,24 @@ mod tests {
                 .to_string()
                 .contains("invalid VPN portal client virtual CIDR")
         );
+    }
+
+    #[test]
+    fn proxy_network_patch_with_an_invalid_prefix_is_an_error() {
+        let config = TomlConfig::default();
+        let patch = |network_length| ProxyNetworkPatch {
+            action: ConfigPatchAction::Add as i32,
+            cidr: Some(easytier_proto::common::Ipv4Inet {
+                address: Some(std::net::Ipv4Addr::new(10, 1, 0, 0).into()),
+                network_length,
+            }),
+            ..Default::default()
+        };
+
+        assert!(patch_proxy_networks(&config, vec![patch(33)]).is_err());
+        assert!(config.get_proxy_cidrs().is_empty());
+        patch_proxy_networks(&config, vec![patch(16)]).unwrap();
+        assert_eq!(config.get_proxy_cidrs().len(), 1);
     }
 }
 
