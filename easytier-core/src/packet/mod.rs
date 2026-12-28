@@ -158,6 +158,12 @@ pub struct PeerManagerHeader {
 pub const PEER_MANAGER_HEADER_SIZE: usize = std::mem::size_of::<PeerManagerHeader>();
 
 impl PeerManagerHeader {
+    /// Relay handshakes are sent in plain text and authenticated by their content.
+    pub fn is_relay_handshake(&self) -> bool {
+        self.packet_type == PacketType::RelayHandshake as u8
+            || self.packet_type == PacketType::RelayHandshakeAck as u8
+    }
+
     pub fn is_encrypted(&self) -> bool {
         PeerManagerHeaderFlags::from_bits(self.flags)
             .unwrap()

@@ -31,7 +31,7 @@ use crate::{
     },
     packet::{ForeignNetworkPacketHeader, PacketType, ZCPacket},
     peers::peer_center::instance::{PeerCenterInstance, PeerCenterPeerManagerTrait},
-    peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_from_chan},
+    peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_envelope_from_chan},
     proto::core_peer::peer::{PeerConnInfo, Route as CoreRoute},
     socket::SocketContext,
 };
@@ -47,6 +47,7 @@ use super::{
         PeerContextEvent, PeerStunInfoSource, TrustedKeySource,
     },
     error::Error,
+    peer_manager::get_next_hop_policy,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{DisabledPublicIpv6Runtime, PublicIpv6Runtime},
     relay_peer_map::RelayPeerMap,
@@ -1359,7 +1360,7 @@ impl ForeignNetworkManager {
             let packet_count = msg.batch_len() as u64;
             let send_result = entry
                 .peer_map
-                .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
+                .send_msg(msg, dst_peer_id, get_next_hop_policy(packet_type, false))
                 .await;
             if send_result.is_ok() {
                 entry
@@ -1493,7 +1494,8 @@ impl ForeignNetworkPacketRouter {
             counters,
         } = self;
 
-        while let Ok(zc_packet) = recv_packet_from_chan(&mut packet_recv).await {
+        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
+            let (zc_packet, ingress) = envelope.into_parts();
             let buf_len = zc_packet.batch_buf_len();
             let packet_count = zc_packet.batch_len() as u64;
             let Some(hdr) = zc_packet.peer_manager_header() else {
@@ -1505,6 +1507,19 @@ impl ForeignNetworkPacketRouter {
             let packet_type = hdr.packet_type;
             let len = hdr.len.get();
             let to_peer_id = hdr.to_peer_id.get();
+            // The node behind us would only see that the envelope came from a shared node.
+            let is_foreign_envelope =
+                packet_type == PacketType::ForeignNetworkPacket as u8 && ingress.is_credential();
+            if is_foreign_envelope || !ingress.accepts_sender(hdr, my_node_id) {
+                tracing::debug!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    packet_type,
+                    ?ingress,
+                    "drop foreign packet that isn't authenticated as its sender"
+                );
+                continue;
+            }
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
             if is_local_delivery {
@@ -1595,15 +1610,16 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
+                let next_hop_policy = get_next_hop_policy(packet_type, false);
                 let gateway_peer_id = peer_map
-                    .get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop)
+                    .get_gateway_peer_id(to_peer_id, next_hop_policy.clone())
                     .await;
 
                 match gateway_peer_id {
                     Some(peer_id) if peer_map.has_peer(peer_id) => {
                         if peer_id != to_peer_id && hdr.from_peer_id.get() == my_node_id {
                             if let Err(e) = relay_peer_map
-                                .send_msg(zc_packet, to_peer_id, NextHopPolicy::LeastHop)
+                                .send_msg(zc_packet, to_peer_id, next_hop_policy)
                                 .await
                             {
                                 tracing::error!(
@@ -1638,6 +1654,20 @@ impl ForeignNetworkPacketRouter {
                         }
                     }
                     _ => {
+                        // The next shared node can't see which peer sent the packet, so
+                        // it relies on us to forward plain text only for plain networks.
+                        if ingress.has_noise_session()
+                            && !hdr.is_encrypted()
+                            && !hdr.is_relay_handshake()
+                        {
+                            tracing::debug!(
+                                ?from_peer_id,
+                                ?to_peer_id,
+                                packet_type,
+                                "drop unencrypted packet to another shared node"
+                            );
+                            continue;
+                        }
                         let mut foreign_packet = ZCPacket::new_for_foreign_network(
                             &network_name,
                             to_peer_id,

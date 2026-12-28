@@ -215,6 +215,9 @@ pub struct OspfRouteTable {
     // Both policies use the same topology and peer metadata. Only the
     // selected next hops and path metrics differ.
     least_cost_next_hops: NextHopMap,
+    // Only built if a credential peer relays. Otherwise it's the same as `next_hop_map`.
+    without_credential_next_hops: NextHopMap,
+    has_credential_relay: AtomicBool,
     suppressed_peer_ids: DashMap<PeerId, ()>,
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
@@ -229,6 +232,8 @@ impl OspfRouteTable {
             peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
             least_cost_next_hops: DashMap::with_shard_amount(small_map_shard_amount()),
+            without_credential_next_hops: DashMap::with_shard_amount(small_map_shard_amount()),
+            has_credential_relay: AtomicBool::new(false),
             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -251,8 +256,11 @@ impl OspfRouteTable {
             return None;
         }
         let hops = match policy {
-            NextHopPolicy::LeastHop => &self.next_hop_map,
             NextHopPolicy::LeastCost => &self.least_cost_next_hops,
+            NextHopPolicy::AvoidCredential if self.has_credential_relay.load(Ordering::Acquire) => {
+                &self.without_credential_next_hops
+            }
+            NextHopPolicy::LeastHop | NextHopPolicy::AvoidCredential => &self.next_hop_map,
         };
         self.current_next_hop(hops, dst_peer_id)
     }
@@ -394,7 +402,11 @@ impl OspfRouteTable {
 
     pub fn clean_expired_route_info(&self) {
         let cur_version = self.next_hop_map_version.get();
-        for hops in [&self.next_hop_map, &self.least_cost_next_hops] {
+        for hops in [
+            &self.next_hop_map,
+            &self.least_cost_next_hops,
+            &self.without_credential_next_hops,
+        ] {
             hops.retain(|_, v| v.version >= cur_version);
             shrink_dashmap(hops, None);
         }
@@ -418,7 +430,7 @@ impl OspfRouteTable {
     }
 
     fn gen_next_hop_map_with_least_hop(
-        &self,
+        hops: &NextHopMap,
         graph: &PeerGraph,
         start_node: &NodeIndex,
         version: Version,
@@ -461,12 +473,43 @@ impl OspfRouteTable {
         }
 
         // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
-        Self::gen_next_hop_map_with_least_cost(
-            &self.next_hop_map,
-            &subgraph,
-            &start_node_idx.unwrap(),
-            version,
-        );
+        Self::gen_next_hop_map_with_least_cost(hops, &subgraph, &start_node_idx.unwrap(), version);
+    }
+
+    /// Builds the next hops of `AvoidCredential`. Every node leaves out the same
+    /// connections, so that no hop on the way sends an envelope through a credential peer.
+    fn gen_next_hop_map_without_credential(
+        &self,
+        graph: &PeerGraph,
+        start_node: &NodeIndex,
+        lookup: &OspfRouteSnapshotLookup<'_>,
+        version: Version,
+    ) {
+        let credential_relays: HashSet<_> = graph
+            .node_indices()
+            .filter(|node| {
+                node != start_node && lookup.feature_flags(graph[*node]).is_credential_peer
+            })
+            .filter(|node| graph.edges(*node).next().is_some())
+            .collect();
+
+        if !credential_relays.is_empty() {
+            let graph = graph.filter_map(
+                |_, peer_id| Some(*peer_id),
+                |edge, cost| {
+                    let (src, _) = graph.edge_endpoints(edge)?;
+                    (!credential_relays.contains(&src)).then_some(*cost)
+                },
+            );
+            Self::gen_next_hop_map_with_least_hop(
+                &self.without_credential_next_hops,
+                &graph,
+                start_node,
+                version,
+            );
+        }
+        self.has_credential_relay
+            .store(!credential_relays.is_empty(), Ordering::Release);
     }
 
     fn gen_next_hop_map_with_least_cost(
@@ -541,7 +584,7 @@ impl OspfRouteTable {
             return;
         }
 
-        self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
+        Self::gen_next_hop_map_with_least_hop(&self.next_hop_map, &graph, &start_node, version);
 
         for entry in &snapshot.peer_infos {
             if self
@@ -558,6 +601,7 @@ impl OspfRouteTable {
             &start_node,
             version,
         );
+        self.gen_next_hop_map_without_credential(&graph, &start_node, &lookup, version);
         self.next_hop_map_version.set_if_larger(version);
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
@@ -6933,6 +6977,61 @@ mod tests {
             let detour = hop(3);
             assert_eq!((detour.next_hop_peer_id, detour.path_latency), (14, 4));
         }
+    }
+
+    #[test]
+    fn every_hop_keeps_foreign_envelopes_away_from_credential_relays() {
+        // The way from 1 to 4 is shorter through the credential peer 9 than through the
+        // admin nodes 2, 3 and 5, both for node 1 and for node 2.
+        let mut credential = peer(9);
+        SyncedRouteInfo::mark_credential_peer(&mut credential.info, true);
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3), peer(4), peer(5), credential],
+            conn_map: vec![
+                connected(1, [2, 9]),
+                connected(2, [1, 3, 9]),
+                connected(3, [2, 5]),
+                connected(4, [5, 9]),
+                connected(5, [3, 4]),
+                connected(9, [1, 2, 4]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let next_hops = |table: &OspfRouteTable, dst| {
+            [NextHopPolicy::LeastHop, NextHopPolicy::AvoidCredential].map(|policy| {
+                let hop = table.get_next_hop_with_policy(dst, policy);
+                hop.map(|hop| hop.next_hop_peer_id)
+            })
+        };
+
+        for (my_peer_id, expected) in [
+            (1, [Some(9), Some(2)]),
+            (2, [Some(9), Some(3)]),
+            (3, [Some(5), Some(5)]),
+            (5, [Some(4), Some(4)]),
+        ] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(my_peer_id, &snapshot, &DefaultRouteCostCalculator);
+            assert_eq!(next_hops(&table, 4), expected, "{my_peer_id}");
+        }
+
+        // The credential peer itself stays reachable, but nothing behind it.
+        let table = OspfRouteTable::new();
+        table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
+        assert_eq!(next_hops(&table, 9), [Some(9), Some(9)]);
+        snapshot.conn_map.retain(|row| row.peer_id != 5);
+        snapshot.version = 2;
+        table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
+        assert_eq!(next_hops(&table, 4), [Some(9), None]);
+
+        // Without a credential relay, there is only one way to count hops.
+        for info in &mut snapshot.peer_infos {
+            SyncedRouteInfo::mark_credential_peer(&mut info.info, false);
+        }
+        snapshot.version = 3;
+        table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
+        assert_eq!(next_hops(&table, 4), [Some(9), Some(9)]);
     }
 
     #[test]

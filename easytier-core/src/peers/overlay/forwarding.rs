@@ -33,6 +33,10 @@ pub(super) async fn run(
         let Some(header) = packet.peer_manager_header() else {
             continue;
         };
+        if !ingress.accepts_sender(header, node.id) {
+            tracing::debug!(?header, ?ingress, "overlay drops unauthenticated packet");
+            continue;
+        }
         let destination = header.to_peer_id.get();
         if destination == node.id {
             for packet in packet.into_batch() {
@@ -58,7 +62,8 @@ pub(super) async fn run(
         if !advance_forward_counter(&mut packet) {
             continue;
         }
-        let policy = get_next_hop_policy(packet.peer_manager_header().unwrap().is_latency_first());
+        let header = packet.peer_manager_header().unwrap();
+        let policy = get_next_hop_policy(header.packet_type, header.is_latency_first());
         let count = packet.batch_len();
         let result =
             if matches!(ingress, PeerPacketIngress::Local) && node.peers.has_peer(destination) {

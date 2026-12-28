@@ -22,7 +22,8 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use crate::packet::ZCPacket;
+use crate::packet::{PeerManagerHeader, ZCPacket};
+use crate::proto::peer_rpc::PeerIdentityType;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
 use self::conn::peer_conn::PeerConnId;
@@ -47,6 +48,9 @@ pub(crate) enum PeerPacketIngress {
         peer_id: PeerId,
         conn_id: PeerConnId,
         origin: PeerConnectionOrigin,
+        /// The identity proven by the Noise handshake. `None` for a plain connection,
+        /// whose network has no authenticated senders.
+        noise_identity: Option<PeerIdentityType>,
     },
 }
 
@@ -68,6 +72,55 @@ impl PeerPacketIngress {
                 peer_id, conn_id, ..
             } => Some((peer_id, conn_id)),
         }
+    }
+
+    /// Whether the connection of the packet belongs to a credential peer.
+    pub(crate) fn is_credential(self) -> bool {
+        matches!(
+            self,
+            Self::Peer {
+                noise_identity: Some(PeerIdentityType::Credential),
+                ..
+            }
+        )
+    }
+
+    /// Whether the packet came over a connection with a Noise session.
+    pub(crate) fn has_noise_session(self) -> bool {
+        matches!(
+            self,
+            Self::Peer {
+                noise_identity: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether the packet may claim the sender in its header.
+    ///
+    /// The session of a Noise connection authenticates the peer on its other end and
+    /// nobody else. A relayed packet has to be encrypted by the end-to-end session of
+    /// its sender, which the destination checks when it decrypts the packet. No packet
+    /// from the network may use our own id, because we would encrypt it as ours when we
+    /// forward it.
+    pub(crate) fn accepts_sender(self, header: &PeerManagerHeader, my_peer_id: PeerId) -> bool {
+        let Self::Peer {
+            peer_id,
+            noise_identity: Some(_),
+            ..
+        } = self
+        else {
+            return true;
+        };
+
+        let from_peer_id = header.from_peer_id.get();
+        if header.is_encrypted() || header.is_relay_handshake() {
+            return true;
+        }
+        if from_peer_id == my_peer_id {
+            return false;
+        }
+        from_peer_id == peer_id || header.to_peer_id.get() != my_peer_id
     }
 }
 

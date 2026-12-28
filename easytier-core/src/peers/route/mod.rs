@@ -32,6 +32,9 @@ pub enum NextHopPolicy {
     #[default]
     LeastHop,
     LeastCost,
+    /// Least hop, but never through a credential peer. For the envelopes of foreign network
+    /// packets, which are dropped if they come from the connection of a credential peer.
+    AvoidCredential,
 }
 
 pub struct RoutePeerIdentity {

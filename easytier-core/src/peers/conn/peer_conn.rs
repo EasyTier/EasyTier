@@ -1679,6 +1679,10 @@ impl PeerConn {
             peer_id: self.get_peer_id(),
             conn_id: self.conn_id,
             origin: self.origin,
+            noise_identity: self
+                .noise_handshake_result
+                .as_ref()
+                .map(|noise| noise.peer_identity_type),
         };
         let control_network_name = conn_info_for_instrument.network_name.clone();
 

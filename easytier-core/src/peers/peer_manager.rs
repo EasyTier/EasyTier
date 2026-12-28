@@ -181,8 +181,11 @@ impl PeerRpcManagerTransport for RpcTransport {
     }
 }
 
-pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
-    if is_latency_first {
+/// Every node on the way has to choose the next hop of a packet by the same policy.
+pub(crate) fn get_next_hop_policy(packet_type: u8, is_latency_first: bool) -> NextHopPolicy {
+    if packet_type == PacketType::ForeignNetworkPacket as u8 {
+        NextHopPolicy::AvoidCredential
+    } else if is_latency_first {
         NextHopPolicy::LeastCost
     } else {
         NextHopPolicy::LeastHop
@@ -2623,7 +2626,8 @@ impl PeerOutboundPacketRouter {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let next_hop_policy =
+            get_next_hop_policy(PacketType::Data as u8, self.context.flags().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
@@ -3097,6 +3101,7 @@ impl PeerPacketRouter {
                 &self.foreign_network_manager,
                 self.stats_mgr.as_ref(),
                 drop_foreign_relay_data,
+                ingress,
             )
             .await
             else {
@@ -3131,6 +3136,17 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
+        if !ingress.accepts_sender(hdr, self.my_peer_id) {
+            tracing::debug!(
+                ?from_peer_id,
+                ?to_peer_id,
+                packet_type,
+                ?ingress,
+                "drop packet that isn't authenticated as its sender"
+            );
+            return;
+        }
+
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3375,6 +3391,7 @@ pub(crate) async fn try_handle_foreign_network_packet(
     foreign_network_manager: &ForeignNetworkManager,
     stats_manager: &StatsManager,
     drop_relay_data: bool,
+    ingress: PeerPacketIngress,
 ) -> Result<(), ZCPacket> {
     let pm_header = packet.peer_manager_header().unwrap();
     if pm_header.packet_type != PacketType::ForeignNetworkPacket as u8 {
@@ -3383,6 +3400,17 @@ pub(crate) async fn try_handle_foreign_network_packet(
 
     let from_peer_id = pm_header.from_peer_id.get();
     let to_peer_id = pm_header.to_peer_id.get();
+
+    // The shared nodes of a network trust the envelopes of each other. A credential
+    // peer can't be one of them, as its foreign networks are never accepted.
+    if ingress.is_credential() {
+        tracing::debug!(
+            ?from_peer_id,
+            ?to_peer_id,
+            "drop foreign network packet from a credential peer"
+        );
+        return Ok(());
+    }
 
     if drop_relay_data {
         tracing::debug!(
@@ -3481,7 +3509,7 @@ pub(crate) async fn try_handle_foreign_network_packet(
 
         // packet is generated from foreign network mgr and should be forward to other peer
         if let Err(e) = peer_map
-            .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
+            .send_msg(packet, to_peer_id, NextHopPolicy::AvoidCredential)
             .await
         {
             tracing::debug!(
@@ -3592,9 +3620,9 @@ pub(crate) async fn send_msg_internal(
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
-    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
+    let policy = get_next_hop_policy(packet_type, is_latency_first);
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
@@ -5138,6 +5166,7 @@ mod tests {
                 peer_id: 2,
                 conn_id: PeerConnId::new_v4(),
                 origin,
+                noise_identity: None,
             };
 
             assert!(should_drop_relay_data(
@@ -5156,6 +5185,7 @@ mod tests {
             peer_id: 2,
             conn_id: PeerConnId::new_v4(),
             origin: PeerConnectionOrigin::Listener,
+            noise_identity: None,
         };
         for (disabled, to) in [(false, 3), (true, 1)] {
             assert!(!should_drop_relay_data(
@@ -5175,11 +5205,13 @@ mod tests {
             peer_id: 2,
             conn_id: PeerConnId::new_v4(),
             origin: PeerConnectionOrigin::Attached,
+            noise_identity: None,
         };
         let network_ingress = PeerPacketIngress::Peer {
             peer_id: 2,
             conn_id: PeerConnId::new_v4(),
             origin: PeerConnectionOrigin::Listener,
+            noise_identity: None,
         };
 
         assert!(!should_drop_relay_data(
@@ -5331,6 +5363,7 @@ mod tests {
                     &core.foreign_network_manager,
                     &StatsManager::new(),
                     false,
+                    PeerPacketIngress::Local,
                 )
                 .await;
                 // An envelope for another peer is handed back only if its name is readable.
@@ -5343,6 +5376,10 @@ mod tests {
     async fn connect_over_ring(client: &PeerManagerCore, server: &PeerManagerCore) {
         client.run().await.unwrap();
         server.run().await.unwrap();
+        connect_tunnel(client, server).await;
+    }
+
+    async fn connect_tunnel(client: &PeerManagerCore, server: &PeerManagerCore) {
         let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
         let (client_ret, server_ret) = tokio::join!(
             client.add_client_tunnel(left),
@@ -5521,5 +5558,344 @@ mod tests {
         }
         peer.clear_resources().await;
         node.clear_resources().await;
+    }
+
+    fn secure_mode_of(key: &StaticSecret) -> crate::proto::common::SecureModeConfig {
+        crate::proto::common::SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(key.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(PublicKey::from(key).as_bytes())),
+        }
+    }
+
+    fn secure_admin() -> (PeerManagerCore, crate::host::packet::HostPacketReceiver) {
+        let mut runtime = portable_runtime_config("portable-net");
+        runtime.secure_mode = Some(secure_mode_of(&StaticSecret::from(
+            rand::random::<[u8; 32]>(),
+        )));
+        let (nic, nic_receiver) = host_packet_channel();
+        let core =
+            PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), nic)
+                .unwrap();
+        (core, nic_receiver)
+    }
+
+    fn new_credential(admin: &PeerManagerCore) -> crate::proto::common::SecureModeConfig {
+        let generated = admin.credential_manager().generate_credential(
+            vec!["guest".to_owned()],
+            false,
+            Vec::new(),
+            Duration::from_secs(3600),
+        );
+        let private_key: [u8; 32] = BASE64_STANDARD
+            .decode(generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        secure_mode_of(&StaticSecret::from(private_key))
+    }
+
+    fn credential_client(admin: &PeerManagerCore) -> PeerManagerCore {
+        let mut runtime = portable_runtime_config("portable-net");
+        runtime.network_identity = NetworkIdentity::new_credential("portable-net".to_owned());
+        runtime.secure_mode = Some(new_credential(admin));
+        build_portable_for_test(runtime).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unencrypted_packets_only_come_from_their_sender() {
+        let (admin, mut admin_nic) = secure_admin();
+        let (other, mut other_nic) = secure_admin();
+        let client = credential_client(&admin);
+        connect_over_ring(&other, &admin).await;
+        client.run().await.unwrap();
+        connect_tunnel(&client, &admin).await;
+        assert_eq!(
+            admin.peers.get_peer_identity_type(client.my_peer_id),
+            Some(PeerIdentityType::Credential)
+        );
+
+        let send = async |from_peer_id, to_peer_id, payload: &[u8]| {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(from_peer_id, to_peer_id, PacketType::Data as u8);
+            client
+                .peers
+                .send_msg_directly(packet, admin.my_peer_id)
+                .await
+                .unwrap();
+        };
+        let next = async |nic: &mut crate::host::packet::HostPacketReceiver| {
+            let packet = tokio::time::timeout(Duration::from_secs(5), nic.recv()).await;
+            packet.unwrap().unwrap().payload().to_vec()
+        };
+
+        // To the admin node, with the id of another node, its own id and unknown ids.
+        for from_peer_id in [other.my_peer_id, admin.my_peer_id, 424_242, 0] {
+            send(from_peer_id, admin.my_peer_id, b"dropped").await;
+        }
+        send(client.my_peer_id, admin.my_peer_id, b"delivered").await;
+        assert_eq!(next(&mut admin_nic).await, b"delivered");
+
+        // The admin node would encrypt this one with its own session.
+        send(admin.my_peer_id, other.my_peer_id, b"dropped").await;
+        // The other node drops this one, because it isn't encrypted end to end.
+        send(client.my_peer_id, other.my_peer_id, b"dropped").await;
+        send(client.my_peer_id, admin.my_peer_id, b"barrier").await;
+        assert_eq!(next(&mut admin_nic).await, b"barrier");
+        let mut packet = ZCPacket::new_with_payload(b"delivered");
+        packet.fill_peer_manager_hdr(admin.my_peer_id, other.my_peer_id, PacketType::Data as u8);
+        admin
+            .peers
+            .send_msg_directly(packet, other.my_peer_id)
+            .await
+            .unwrap();
+        assert_eq!(next(&mut other_nic).await, b"delivered");
+
+        // A relayed packet that is encrypted end to end gets through.
+        let mut packet = ZCPacket::new_with_payload(b"relayed");
+        packet.fill_peer_manager_hdr(client.my_peer_id, other.my_peer_id, PacketType::Data as u8);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let _ = client
+                    .relay_peer_map
+                    .send_msg(packet.clone(), other.my_peer_id, NextHopPolicy::LeastHop)
+                    .await;
+                let received =
+                    tokio::time::timeout(Duration::from_millis(100), other_nic.recv()).await;
+                if let Ok(Some(received)) = received {
+                    assert_eq!(received.payload(), b"relayed");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the relayed packet must arrive");
+
+        for core in [client, other, admin] {
+            core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_peer_cannot_send_foreign_network_packets() {
+        let (admin, _nic) = secure_admin();
+        let mut inner = ZCPacket::new_with_payload(b"inner");
+        inner.fill_peer_manager_hdr(3, 4, PacketType::RpcReq as u8);
+        for (identity, is_handed_back) in [
+            (Some(PeerIdentityType::Credential), false),
+            (Some(PeerIdentityType::Admin), true),
+            (None, true),
+        ] {
+            let mut packet = ZCPacket::new_for_foreign_network(&"foreign".to_owned(), 4, &inner);
+            packet.fill_peer_manager_hdr(2, 9, PacketType::ForeignNetworkPacket as u8);
+            let ingress = PeerPacketIngress::Peer {
+                peer_id: 2,
+                conn_id: PeerConnId::new_v4(),
+                origin: PeerConnectionOrigin::Listener,
+                noise_identity: identity,
+            };
+            let ret = try_handle_foreign_network_packet(
+                packet,
+                admin.my_peer_id,
+                &admin.peers,
+                &admin.foreign_network_manager,
+                &StatsManager::new(),
+                false,
+                ingress,
+            )
+            .await;
+            // A packet for another node is handed back to be forwarded.
+            assert_eq!(ret.is_err(), is_handed_back, "{identity:?}");
+        }
+        admin.clear_resources().await;
+    }
+
+    fn secure_shared_node() -> PeerManagerCore {
+        secure_shared_node_with_key(5)
+    }
+
+    fn secure_shared_node_with_key(key: u8) -> PeerManagerCore {
+        let mut runtime = portable_runtime_config("relay-net");
+        runtime.secure_mode = Some(secure_mode_of(&StaticSecret::from([key; 32])));
+        let mut config = PortablePeerManagerConfig::new(runtime);
+        config.snapshot.flags.relay_network_whitelist = "*".to_owned();
+        build_portable_config_for_test(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn foreign_network_packets_go_around_credential_relays() {
+        async fn wait_until(description: &str, condition: impl AsyncFn() -> bool) {
+            let wait = async {
+                while !condition().await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let ret = tokio::time::timeout(Duration::from_secs(20), wait).await;
+            assert!(ret.is_ok(), "{description}");
+        }
+
+        // Two shared nodes at both ends of a line of admin nodes.
+        let nodes = [5, 6, 7, 8, 9].map(secure_shared_node_with_key);
+        let [left, second, third, fourth, right] = &nodes;
+        let line = [left, second, third, fourth, right];
+        for core in line {
+            core.run().await.unwrap();
+        }
+        for pair in line.windows(2) {
+            connect_tunnel(pair[0], pair[1]).await;
+        }
+
+        // A credential peer that may relay is a shortcut for the first two nodes.
+        let generated = left.credential_manager().generate_credential(
+            Vec::new(),
+            true,
+            Vec::new(),
+            Duration::from_secs(3600),
+        );
+        let private_key: [u8; 32] = BASE64_STANDARD
+            .decode(generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let private_key = StaticSecret::from(private_key);
+        let public_key = PublicKey::from(&private_key);
+        let mut runtime = portable_runtime_config("relay-net");
+        runtime.network_identity = NetworkIdentity::new_credential("relay-net".to_owned());
+        runtime.secure_mode = Some(secure_mode_of(&private_key));
+        let credential = build_portable_for_test(runtime).unwrap();
+        credential.run().await.unwrap();
+        wait_until("the nodes must trust the credential", async || {
+            [left, second, right].iter().all(|core| {
+                core.context
+                    .is_credential_trusted(public_key.as_bytes(), "relay-net")
+            })
+        })
+        .await;
+        for core in [left, second, right] {
+            connect_tunnel(&credential, core).await;
+        }
+        let gateway = async |from: &PeerManagerCore, to: &PeerManagerCore, policy| {
+            from.peers.get_gateway_peer_id(to.my_peer_id, policy).await
+        };
+        wait_until("the credential peer must relay", async || {
+            let relay = Some(credential.my_peer_id);
+            gateway(left, right, NextHopPolicy::LeastHop).await == relay
+                && gateway(second, right, NextHopPolicy::LeastHop).await == relay
+                && gateway(right, left, NextHopPolicy::LeastHop).await == relay
+        })
+        .await;
+
+        // Two nodes of another network are connected to one end each.
+        let (sender, _sender_nic) = secure_admin();
+        let (receiver, mut receiver_nic) = secure_admin();
+        sender.run().await.unwrap();
+        receiver.run().await.unwrap();
+        connect_tunnel(&sender, left).await;
+        connect_tunnel(&receiver, right).await;
+        let mut packet = ZCPacket::new_with_payload(b"foreign");
+        packet.fill_peer_manager_hdr(
+            sender.my_peer_id,
+            receiver.my_peer_id,
+            PacketType::Data as u8,
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let _ = sender
+                    .relay_peer_map
+                    .send_msg(packet.clone(), receiver.my_peer_id, NextHopPolicy::LeastHop)
+                    .await;
+                let received =
+                    tokio::time::timeout(Duration::from_millis(100), receiver_nic.recv()).await;
+                if let Ok(Some(received)) = received {
+                    assert_eq!(received.payload(), b"foreign");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the packet must arrive through the admin nodes");
+        // Other packets still use the credential peer.
+        assert_eq!(
+            gateway(left, right, NextHopPolicy::LeastHop).await,
+            Some(credential.my_peer_id)
+        );
+
+        for core in [&sender, &receiver, &credential].into_iter().chain(line) {
+            core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_node_does_not_forward_envelopes_of_credential_peers() {
+        let (admin, _nic) = secure_admin();
+        let shared = secure_shared_node();
+        let credential = new_credential(&admin);
+        connect_over_ring(&admin, &shared).await;
+        let public_key = BASE64_STANDARD
+            .decode(credential.local_public_key.clone().unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !shared
+                .foreign_network_manager
+                .is_existing_credential_pubkey_trusted("portable-net", &public_key)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the shared node must learn the credential");
+
+        let connect = async |peer_id, identity, secure_mode| {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let mut client = PeerConn::new(
+                peer_id,
+                Arc::new(
+                    crate::peers::test_support::NoopPeerContext::new(identity)
+                        .with_secure_mode(secure_mode),
+                ),
+                left,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (connected, admitted) = tokio::join!(
+                client.do_handshake_as_client(),
+                shared.add_tunnel_as_server(right)
+            );
+            connected.unwrap();
+            admitted.unwrap();
+            client
+        };
+        let secret = NetworkIdentity::new("portable-net".into(), "secret".into());
+        let key = secure_mode_of(&StaticSecret::from([21; 32]));
+        let mut receiver = connect(21, secret, key).await;
+        let guest = NetworkIdentity::new_credential("portable-net".into());
+        let sender = connect(12, guest, credential).await;
+        let (packet_sender, mut packets) = crate::peers::create_packet_recv_chan();
+        receiver.start_recv_loop(packet_sender).await;
+
+        let mut inner = ZCPacket::new_with_payload(b"inner");
+        inner.fill_peer_manager_hdr(3, 4, PacketType::RpcReq as u8);
+        let mut envelope = ZCPacket::new_for_foreign_network(&"foreign".to_owned(), 4, &inner);
+        envelope.fill_peer_manager_hdr(12, 21, PacketType::ForeignNetworkPacket as u8);
+        sender.send_msg(envelope).await.unwrap();
+        let mut handshake = ZCPacket::new_with_payload(b"handshake");
+        handshake.fill_peer_manager_hdr(12, 21, PacketType::RelayHandshake as u8);
+        sender.send_msg(handshake).await.unwrap();
+
+        let next_from_sender = async {
+            loop {
+                let packet = packets.recv().await.unwrap();
+                let header = packet.peer_manager_header().unwrap();
+                if header.from_peer_id.get() == 12 {
+                    break header.packet_type;
+                }
+            }
+        };
+        let packet_type = tokio::time::timeout(Duration::from_secs(5), next_from_sender)
+            .await
+            .unwrap();
+        assert_eq!(packet_type, PacketType::RelayHandshake as u8);
+        for core in [admin, shared] {
+            core.clear_resources().await;
+        }
     }
 }
