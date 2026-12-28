@@ -156,13 +156,14 @@ impl PeerRpcManagerTransport for RpcTransport {
             .peers
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
+        // if dst is directly connected, it's must not public server, so skip its route info.
         // NOTE: if route info is not exchanged, this will return None. treat it as public server.
-        let is_dst_peer_public_server = peers
-            .get_route_peer_info(dst_peer_id)
-            .await
-            .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
-            // if dst is directly connected, it's must not public server
-            .unwrap_or(!peers.has_peer(dst_peer_id));
+        let is_dst_peer_public_server = !peers.has_peer(dst_peer_id)
+            && peers
+                .get_route_peer_info(dst_peer_id)
+                .await
+                .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
+                .unwrap_or(true);
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
@@ -6049,6 +6050,84 @@ mod tests {
             .unwrap();
         assert_eq!(packet_type, PacketType::RelayHandshake as u8);
         for core in [admin, shared] {
+            core.clear_resources().await;
+        }
+    }
+
+    /// A node that only knows the digest of the secret of `portable-net`.
+    fn node_with_mismatched_secret(
+        secure_mode: Option<crate::proto::common::SecureModeConfig>,
+    ) -> PeerManagerCore {
+        let mut runtime = portable_runtime_config("portable-net");
+        let digest = runtime.network_identity.secret_digest();
+        runtime.network_identity.network_secret = Some("other-secret".to_owned());
+        // Without secure mode, only plain text gets through if the secret is wrong.
+        let enable_encryption = secure_mode.is_some();
+        runtime.secure_mode = secure_mode;
+        let mut config = PortablePeerManagerConfig::new(runtime);
+        config.snapshot.flags.enable_encryption = enable_encryption;
+        let core = build_portable_config_for_test(config).unwrap();
+        core.context
+            .runtime_config_store()
+            .update_peer_with(|peer| {
+                peer.runtime.network_identity.network_secret_digest = digest;
+            });
+        core
+    }
+
+    async fn knows(core: &PeerManagerCore, other: &PeerManagerCore) -> bool {
+        let info = core.peers.get_route_peer_info(other.my_peer_id).await;
+        info.is_some_and(|info| info.version != 0)
+    }
+
+    async fn wait_until_connected(nodes: &[&PeerManagerCore]) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for a in nodes {
+                for b in nodes.iter().filter(|b| b.my_peer_id != a.my_peer_id) {
+                    while !knows(a, b).await || !knows(b, a).await {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the nodes must learn the routes of each other");
+    }
+
+    #[tokio::test]
+    async fn plain_neighbor_needs_the_network_secret_to_read_our_routes() {
+        let plain_member =
+            || build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        let [member, other_member, late_member] = [plain_member(), plain_member(), plain_member()];
+        let mismatched = node_with_mismatched_secret(None);
+        // Shared nodes get plain text, so announce it as one.
+        mismatched
+            .context
+            .runtime_config_store()
+            .update_peer_with(|peer| peer.runtime.feature_flags.is_public_server = true);
+        for core in [&member, &other_member, &late_member, &mismatched] {
+            core.run().await.unwrap();
+        }
+        connect_tunnel(&other_member, &member).await;
+        wait_until_connected(&[&member, &other_member]).await;
+        connect_tunnel(&mismatched, &member).await;
+        // Its own route info isn't secret, and arrives before the next update for it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !knows(&member, &mismatched).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        connect_tunnel(&late_member, &member).await;
+        wait_until_connected(&[&member, &other_member, &late_member]).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        for core in [&other_member, &late_member] {
+            let routes = mismatched.route_algo_inst.ospf_route().unwrap();
+            assert!(!routes.knows_peer_id(core.my_peer_id));
+        }
+        for core in [&member, &other_member, &late_member, &mismatched] {
             core.clear_resources().await;
         }
     }

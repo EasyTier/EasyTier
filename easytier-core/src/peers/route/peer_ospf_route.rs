@@ -4464,6 +4464,18 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    /// Whether the peer id appears anywhere in the route info.
+    #[cfg(test)]
+    pub(crate) fn knows_peer_id(&self, peer_id: PeerId) -> bool {
+        let synced = &self.service_impl.synced_route_info;
+        let conn_map = synced.conn_map.read();
+        synced.peer_infos.read().contains_key(&peer_id)
+            || conn_map.contains_key(&peer_id)
+            || conn_map
+                .iter()
+                .any(|(_, info)| info.connected_peers.contains(&peer_id))
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
