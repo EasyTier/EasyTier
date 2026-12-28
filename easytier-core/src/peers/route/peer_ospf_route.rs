@@ -3729,6 +3729,33 @@ impl Debug for RouteSessionManager {
     }
 }
 
+/// Extracts the row that a peer sends about its own connections.
+fn own_conn_info(conn_info: &ConnInfo, peer_id: PeerId) -> Option<ConnInfo> {
+    let own_row = match conn_info {
+        ConnInfo::ConnBitmap(conn_bitmap) => {
+            let idx = conn_bitmap
+                .peer_ids
+                .iter()
+                .position(|row| row.peer_id == peer_id)?;
+            PeerConnInfo {
+                peer_id: Some(conn_bitmap.peer_ids[idx]),
+                connected_peer_ids: conn_bitmap.get_connected_peers(idx).into_iter().collect(),
+            }
+        }
+        ConnInfo::ConnPeerList(conn_peer_list) => conn_peer_list
+            .peer_conn_infos
+            .iter()
+            .find(|row| row.peer_id.is_some_and(|row| row.peer_id == peer_id))?
+            .clone(),
+    };
+    Some(
+        RouteConnPeerList {
+            peer_conn_infos: vec![own_row],
+        }
+        .into(),
+    )
+}
+
 /// Refuses a route message whose fields don't fit together, before any of it is applied.
 fn check_sync_route_info_request(
     request: &SyncRouteInfoRequest,
@@ -4106,11 +4133,37 @@ impl RouteSessionManager {
     fn extract_credential_peer_info(
         &self,
         from_peer_id: PeerId,
+        public_key: &[u8],
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
         credential: &TrustedCredentialPubkey,
     ) -> Option<(RoutePeerInfo, RawRoutePeerInfo)> {
         let info_idx = peer_infos.iter().position(|p| p.peer_id == from_peer_id)?;
+        // Groups and relay sessions are derived from the key in the route info. Other
+        // nodes can't compare it with the connection, so do it for them.
+        if peer_infos[info_idx].noise_static_pubkey != public_key {
+            tracing::warn!(
+                ?from_peer_id,
+                "credential peer advertises another public key"
+            );
+            return None;
+        }
+        let service_impl = self.service_impl.upgrade()?;
+        let synced = &service_impl.synced_route_info;
+        if synced
+            .peer_infos
+            .read()
+            .get(&from_peer_id)
+            .is_some_and(|known| {
+                !known.noise_static_pubkey.is_empty() && known.noise_static_pubkey != public_key
+            })
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                "credential peer uses the peer id of another node"
+            );
+            return None;
+        }
         let mut info = peer_infos[info_idx].clone();
         let raw_info = raw_peer_infos[info_idx].clone();
         let allowed_cidrs = &credential.allowed_proxy_cidrs;
@@ -4211,6 +4264,7 @@ impl RouteSessionManager {
             let (pi, rpi) = if from_is_credential {
                 if let Some(ret) = self.extract_credential_peer_info(
                     from_peer_id,
+                    &neighbor.public_key,
                     peer_infos,
                     raw_peer_infos.as_deref().unwrap(),
                     credential_info.as_ref().unwrap(),
@@ -4247,7 +4301,13 @@ impl RouteSessionManager {
             }
         }
 
-        // Step 9b: credential peers' conn_info depends on allow_relay flag
+        // Step 9b: credential peers' conn_info depends on allow_relay flag. They only know
+        // their own connections, the rows of other peers come from those peers.
+        let conn_info = if from_is_credential {
+            conn_info.and_then(|conn_info| own_conn_info(&conn_info, from_peer_id))
+        } else {
+            conn_info
+        };
         if let Some(conn_info) = &conn_info {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
@@ -6766,6 +6826,89 @@ mod tests {
         route.stop().await;
     }
 
+    #[tokio::test]
+    async fn credential_route_info_is_bound_to_the_connection_key() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let service = &route.service_impl;
+        let sync = async |row: RoutePeerInfo| {
+            let ret = sync_from_peer(&route, peer_infos_request(vec![row])).await;
+            assert_eq!(ret.unwrap().error, None);
+        };
+
+        // The key of the other credential would grant its groups to this peer.
+        sync(credential_row(2, 9, 10)).await;
+        assert!(service.get_peer_groups(2).is_empty());
+        sync(credential_row(2, 2, 11)).await;
+        assert_eq!(*service.get_peer_groups(2), ["guest"]);
+        sync(credential_row(2, 9, 12)).await;
+        assert_eq!(*service.get_peer_groups(2), ["guest"]);
+
+        // Another node announces this peer id with its own key.
+        install_peer_info(service, 2, vec![8; 32], false);
+        sync(credential_row(2, 2, 13)).await;
+        let known_key = service.synced_route_info.peer_infos.read()[&2]
+            .noise_static_pubkey
+            .clone();
+        assert_eq!(known_key, [8; 32]);
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn relay_credential_only_updates_its_own_connections() {
+        for use_bitmap in [false, true] {
+            let (route, _peer_rpc) = route_with_credential_peer(true).await;
+            let service = &route.service_impl;
+            sync_from_peer(&route, peer_infos_request(vec![credential_row(2, 2, 1)]))
+                .await
+                .unwrap();
+            assert!(service.route_table.topology_peer_reachable(5));
+
+            // Its own row is fine. The other one would cut off the admin node 5.
+            let version = |peer_id| PeerIdVersion {
+                peer_id,
+                version: 100,
+            };
+            let conn_info: ConnInfo = if use_bitmap {
+                // Rows and columns are the peers 1, 2 and 3.
+                RouteConnBitmap {
+                    peer_ids: vec![version(1), version(2), version(3)],
+                    bitmap: vec![0b0110_1000, 0],
+                }
+                .into()
+            } else {
+                RouteConnPeerList {
+                    peer_conn_infos: vec![
+                        PeerConnInfo {
+                            peer_id: Some(version(3)),
+                            connected_peer_ids: vec![1],
+                        },
+                        PeerConnInfo {
+                            peer_id: Some(version(2)),
+                            connected_peer_ids: vec![1, 3],
+                        },
+                    ],
+                }
+                .into()
+            };
+            let request = SyncRouteInfoRequest {
+                conn_info: Some(conn_info),
+                ..Default::default()
+            };
+            sync_from_peer(&route, request).await.unwrap();
+
+            let connected = |peer_id| {
+                service
+                    .synced_route_info
+                    .get_connected_peers::<BTreeSet<_>>(peer_id)
+                    .unwrap()
+            };
+            assert_eq!(connected(2), BTreeSet::from([1, 3]));
+            assert_eq!(connected(3), BTreeSet::from([1, 5]));
+            assert!(service.route_table.topology_peer_reachable(5));
+            route.stop().await;
+        }
+    }
+
     struct PairedPeerRpcTransport {
         my_peer_id: PeerId,
         tx: tokio::sync::mpsc::UnboundedSender<ZCPacket>,
@@ -6788,6 +6931,92 @@ mod tests {
         }
     }
 
+    /// Two rpc managers that are connected to each other.
+    fn paired_peer_rpc(a: PeerId, b: PeerId) -> [Arc<PeerRpcManager>; 2] {
+        let (a_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        [(a, a_tx, a_rx), (b, b_tx, b_rx)].map(|(my_peer_id, tx, rx)| {
+            let rpc = Arc::new(PeerRpcManager::new(PairedPeerRpcTransport {
+                my_peer_id,
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }));
+            rpc.run();
+            rpc
+        })
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingResponder(Arc<Mutex<Vec<SyncRouteInfoRequest>>>);
+
+    #[async_trait::async_trait]
+    impl OspfRouteRpc for RecordingResponder {
+        type Controller = BaseController;
+
+        async fn sync_route_info(
+            &self,
+            _: BaseController,
+            request: SyncRouteInfoRequest,
+        ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+            self.0.lock().push(request);
+            Ok(SyncRouteInfoResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_networks_are_only_sent_to_neighbors_that_can_relay_them() {
+        for (identity_type, is_sent) in [
+            (PeerIdentityType::Admin, true),
+            (PeerIdentityType::SharedNode, true),
+            (PeerIdentityType::Credential, false),
+        ] {
+            let [client, server] = paired_peer_rpc(1, 2);
+            let service = test_service_impl(1);
+            let responder = RecordingResponder::default();
+            server.rpc_server().registry().register(
+                OspfRouteRpcServer::new(responder.clone()),
+                &service.context.network_name(),
+            );
+            let identity_types = Arc::new(Mutex::new(HashMap::from([(2, Some(identity_type))])));
+            *service.interface.lock().await = Some(Box::new(CountingInterface {
+                my_peer_id: 1,
+                peers: Arc::new(Mutex::new(vec![2])),
+                peer_identity_types: identity_types.clone(),
+                list_peers_calls: Default::default(),
+                get_peer_identity_type_calls: Default::default(),
+            }));
+            service.synced_route_info.foreign_network.insert(
+                ForeignNetworkRouteInfoKey {
+                    peer_id: 1,
+                    network_name: "net".to_owned(),
+                },
+                ForeignNetworkRouteInfoEntry {
+                    foreign_peer_ids: vec![9],
+                    version: 1,
+                    network_secret_digest: vec![7; 32],
+                    ..Default::default()
+                },
+            );
+            let session = service.get_or_create_session(2);
+            let has_foreign_network = async || {
+                session
+                    .need_sync_initiator_info
+                    .store(true, Ordering::Relaxed);
+                let outcome = service.sync_route_with_peer(2, client.clone(), true).await;
+                assert!(matches!(outcome, SyncOutcome::Synced));
+                let request = responder.0.lock().pop().unwrap();
+                request.foreign_network_infos.is_some()
+            };
+
+            assert_eq!(has_foreign_network().await, is_sent, "{identity_type:?}");
+            // The infos aren't lost for a neighbor that has connected again.
+            identity_types
+                .lock()
+                .insert(2, Some(PeerIdentityType::Admin));
+            assert_eq!(has_foreign_network().await, !is_sent, "{identity_type:?}");
+        }
+    }
+
     #[derive(Clone)]
     struct DuplicatePeerIdResponder;
 
@@ -6807,26 +7036,9 @@ mod tests {
         }
     }
 
-    fn paired_peer_rpc() -> (Arc<PeerRpcManager>, Arc<PeerRpcManager>) {
-        let (client_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (server_tx, client_rx) = tokio::sync::mpsc::unbounded_channel();
-        let start_rpc = |my_peer_id, tx, rx| {
-            let rpc = Arc::new(PeerRpcManager::new(PairedPeerRpcTransport {
-                my_peer_id,
-                tx,
-                rx: tokio::sync::Mutex::new(rx),
-            }));
-            rpc.run();
-            rpc
-        };
-        let client = start_rpc(1, client_tx, client_rx);
-        let server = start_rpc(2, server_tx, server_rx);
-        (client, server)
-    }
-
     #[tokio::test]
     async fn route_sync_waits_for_neighbor_identity_to_return() {
-        let (client, server) = paired_peer_rpc();
+        let [client, server] = paired_peer_rpc(1, 2);
         let service = test_service_impl(1);
         let interface = CountingInterface::with_admin_peer(1, 2);
         let identities = interface.peer_identity_types.clone();
@@ -6863,7 +7075,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_peer_id_response_is_retried_like_other_errors() {
-        let (client, server) = paired_peer_rpc();
+        let [client, server] = paired_peer_rpc(1, 2);
         let service = test_service_impl(1);
         *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
         server.rpc_server().registry().register(

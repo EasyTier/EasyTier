@@ -5707,6 +5707,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_peer_cannot_use_the_peer_id_of_another_node() {
+        let (admin, _admin_nic) = secure_admin();
+        let (relay, _relay_nic) = secure_admin();
+        let (other, _other_nic) = secure_admin();
+        connect_over_ring(&relay, &admin).await;
+        other.run().await.unwrap();
+        connect_tunnel(&other, &relay).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admin
+                .peers
+                .get_route_peer_info(other.my_peer_id)
+                .await
+                .is_none_or(|info| info.noise_static_pubkey.is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the admin node must learn the route");
+
+        for (peer_id, is_allowed) in [(other.my_peer_id, false), (4242, true)] {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let identity = NetworkIdentity::new_credential("portable-net".to_owned());
+            let mut client = PeerConn::new(
+                peer_id,
+                Arc::new(
+                    crate::peers::test_support::NoopPeerContext::new(identity)
+                        .with_secure_mode(new_credential(&admin)),
+                ),
+                left,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (_, admitted) = tokio::join!(
+                client.do_handshake_as_client(),
+                admin.add_tunnel_as_server(right)
+            );
+            assert_eq!(admitted.is_ok(), is_allowed, "{admitted:?}");
+            assert_eq!(admin.peers.has_peer(peer_id), is_allowed);
+        }
+        for core in [other, relay, admin] {
+            core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
     async fn credential_peer_cannot_send_foreign_network_packets() {
         let (admin, _nic) = secure_admin();
         let mut inner = ZCPacket::new_with_payload(b"inner");

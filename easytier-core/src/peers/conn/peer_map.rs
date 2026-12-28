@@ -74,8 +74,20 @@ impl PeerMap {
         if let Some(counter) = self.context.send_queue_full_counter() {
             peer_conn.set_send_queue_full_counter(counter);
         }
-        let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
+        if peer_conn.get_peer_identity_type() == PeerIdentityType::Credential {
+            // Traffic for the id would go to the new neighbor from now on.
+            let public_key = peer_conn.get_conn_info().noise_remote_static_pubkey;
+            let route_info = self.get_route_peer_info(peer_id).await;
+            if route_info.is_some_and(|info| {
+                !info.noise_static_pubkey.is_empty() && info.noise_static_pubkey != public_key
+            }) {
+                return Err(Error::SecretKeyError(format!(
+                    "peer id {peer_id} belongs to a node with another public key"
+                )));
+            }
+        }
+        let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer = self.begin_admission(peer_id);
         peer.add_peer_conn(peer_conn).await?;
         if !peer.announced.swap(true, Ordering::AcqRel) {
