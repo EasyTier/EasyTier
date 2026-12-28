@@ -93,6 +93,7 @@ fn build_foreign_peer_context(
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
     flags.socket_mark = parent_flags.socket_mark;
+    flags.ospf_sync_merge_window_ms = parent_flags.ospf_sync_merge_window_ms;
 
     let mut feature_flags = parent_context_dyn.feature_flags();
     feature_flags.is_public_server = true;
@@ -1992,6 +1993,7 @@ mod tests {
         parent_snapshot.flags.enable_relay_foreign_network_kcp = true;
         parent_snapshot.flags.enable_relay_foreign_network_quic = false;
         parent_snapshot.flags.socket_mark = Some(7);
+        parent_snapshot.flags.ospf_sync_merge_window_ms = 100;
         parent_snapshot.hmac_secret_digest = true;
         parent_snapshot.runtime.feature_flags = PeerFeatureFlag {
             kcp_input: false,
@@ -2045,6 +2047,7 @@ mod tests {
         assert!(!foreign.flags().disable_relay_kcp);
         assert!(foreign.flags().disable_relay_quic);
         assert_eq!(foreign.flags().socket_mark, Some(7));
+        assert_eq!(foreign.flags().ospf_sync_merge_window_ms, 100);
         assert_eq!(foreign.flags().mtu, 1400);
         assert_eq!(foreign.flags().relay_network_whitelist, "baseline");
         assert!(foreign.feature_flags().is_public_server);

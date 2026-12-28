@@ -1414,7 +1414,7 @@ impl SyncedRouteInfo {
         dst_peer_id: PeerId,
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut need_inc_version = false;
         for (idx, route_info) in peer_infos.iter().enumerate() {
             let mut route_info = route_info.clone();
@@ -1451,7 +1451,7 @@ impl SyncedRouteInfo {
         if need_inc_version {
             self.version.inc();
         }
-        Ok(())
+        Ok(need_inc_version)
     }
 
     fn update_conn_info_one_peer(
@@ -3279,7 +3279,7 @@ impl PeerRouteServiceImpl {
         }
     }
 
-    async fn update_my_infos(&self) -> bool {
+    async fn update_my_infos(&self) -> Option<SyncNotice> {
         let my_peer_info_updated = self.update_my_peer_info();
         let my_conn_info_updated = self.update_my_conn_info().await;
         let my_foreign_network_updated = self.update_my_foreign_network().await;
@@ -3297,10 +3297,16 @@ impl PeerRouteServiceImpl {
         if my_peer_info_updated {
             self.update_peer_info_last_update();
         }
-        my_peer_info_updated
-            || my_conn_info_updated
+        if my_peer_info_updated
             || my_foreign_network_updated
             || public_ipv6_state_updated
+            || untrusted_changed
+            || (my_conn_info_updated && self.self_conn_info_withdrawn.load(Ordering::Acquire))
+        {
+            Some(SyncNotice::Immediate)
+        } else {
+            my_conn_info_updated.then_some(SyncNotice::Adjacency)
+        }
     }
 
     async fn refresh_acl_groups(&self) -> bool {
@@ -3710,12 +3716,71 @@ impl Drop for PeerRouteServiceImpl {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SyncNotice {
+    Immediate,
+    Adjacency,
+}
+
+impl SyncTiming {
+    async fn wait(
+        self,
+        rx: &mut tokio::sync::broadcast::Receiver<SyncNotice>,
+        can_wait: impl Fn() -> bool,
+    ) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+
+        let delay = match rx.recv().await {
+            Ok(SyncNotice::Immediate) => return true,
+            Ok(SyncNotice::Adjacency) => self.merge_window,
+            Err(RecvError::Closed) => return false,
+            // A missed notification could have been urgent.
+            Err(RecvError::Lagged(_)) => return true,
+        };
+        if delay.is_zero() || !can_wait() {
+            return true;
+        }
+
+        // Keep the original deadline even under a continuous stream of updates.
+        let timer = crate::foundation::time::sleep(delay);
+        tokio::pin!(timer);
+        loop {
+            select! {
+                biased;
+                _ = &mut timer => return true,
+                notice = rx.recv() => match notice {
+                    Err(RecvError::Closed) => return false,
+                    Err(RecvError::Lagged(_)) | Ok(SyncNotice::Immediate) => return true,
+                    Ok(SyncNotice::Adjacency) => {}
+                }
+            }
+            if !can_wait() {
+                return true;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SyncTiming {
+    merge_window: Duration,
+}
+
+impl SyncTiming {
+    fn from_flags(flags: &crate::proto::common::Flags) -> Self {
+        Self {
+            merge_window: Duration::from_millis(flags.ospf_sync_merge_window_ms.min(200).into()),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RouteSessionManager {
     service_impl: Weak<PeerRouteServiceImpl>,
     peer_rpc: Weak<PeerRpcManager>,
+    timing: SyncTiming,
 
-    sync_now_broadcast: tokio::sync::broadcast::Sender<()>,
+    sync_now_broadcast: tokio::sync::broadcast::Sender<SyncNotice>,
 }
 
 impl Debug for RouteSessionManager {
@@ -3791,6 +3856,7 @@ impl RouteSessionManager {
         RouteSessionManager {
             service_impl: Arc::downgrade(&service_impl),
             peer_rpc: Arc::downgrade(&peer_rpc),
+            timing: SyncTiming::from_flags(&service_impl.context.flags()),
 
             sync_now_broadcast: tokio::sync::broadcast::channel(100).0,
         }
@@ -3800,7 +3866,8 @@ impl RouteSessionManager {
         peer_rpc: Weak<PeerRpcManager>,
         service_impl: Weak<PeerRouteServiceImpl>,
         dst_peer_id: PeerId,
-        mut sync_now: tokio::sync::broadcast::Receiver<()>,
+        mut sync_now: tokio::sync::broadcast::Receiver<SyncNotice>,
+        timing: SyncTiming,
     ) {
         const RETRY_BASE_MS: u64 = 50;
         const RETRY_MAX_MS: u64 = 5000;
@@ -3861,10 +3928,19 @@ impl RouteSessionManager {
 
             sync_now = sync_now.resubscribe();
 
+            let can_wait = || {
+                last_sync.elapsed().as_secs() <= 10
+                    && service_impl
+                        .upgrade()
+                        .and_then(|service| service.get_session(dst_peer_id))
+                        .is_some_and(|session| {
+                            session.last_sync_succ_timestamp.load().is_some()
+                                && !session.need_sync_initiator_info.load(Ordering::Relaxed)
+                        })
+            };
             select! {
                 _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
-                ret = sync_now.recv() => if let Err(e) = ret {
-                    tracing::debug!(?e, "session_task sync_now recv failed, ospf route may exit");
+                open = timing.wait(&mut sync_now, can_wait) => if !open {
                     break;
                 }
             }
@@ -3887,6 +3963,7 @@ impl RouteSessionManager {
                 self.service_impl.clone(),
                 session.dst_peer_id,
                 self.sync_now_broadcast.subscribe(),
+                self.timing,
             )));
         }
     }
@@ -4012,7 +4089,8 @@ impl RouteSessionManager {
                     continue;
                 };
                 session.update_initiator_flag(true);
-                self.sync_now("update_initiator_flag");
+                // Only the sessions whose roles changed need to interrupt a window.
+                self.notify_sync("update_initiator_flag", SyncNotice::Adjacency);
             }
 
             // clear sessions that are neither dst_initiator or we_are_initiator.
@@ -4068,7 +4146,11 @@ impl RouteSessionManager {
     }
 
     fn sync_now(&self, reason: &str) {
-        let ret = self.sync_now_broadcast.send(());
+        self.notify_sync(reason, SyncNotice::Immediate);
+    }
+
+    fn notify_sync(&self, reason: &str, notice: SyncNotice) {
+        let ret = self.sync_now_broadcast.send(notice);
         tracing::debug!(?ret, ?reason, "sync_now_broadcast.send");
     }
 
@@ -4171,6 +4253,7 @@ impl RouteSessionManager {
         session.last_contact_instant.store(Instant::now());
 
         let mut need_update_route_table = false;
+        let mut peer_info_changed = false;
         let mut untrusted_peers = Vec::new();
         let mut accepted_conn_info = None;
 
@@ -4196,7 +4279,7 @@ impl RouteSessionManager {
                     .network_identity()
                     .network_secret
                     .is_none();
-                service_impl.synced_route_info.update_peer_infos(
+                peer_info_changed = service_impl.synced_route_info.update_peer_infos(
                     my_peer_id,
                     service_impl.my_peer_route_id,
                     from_peer_id,
@@ -4282,7 +4365,13 @@ impl RouteSessionManager {
         // unconditional, which created an A→B→A→B ping-pong storm even when
         // there was nothing new to propagate.
         if need_update_route_table || foreign_network_changed {
-            self.sync_now("sync_route_info");
+            let notice =
+                if peer_info_changed || foreign_network_changed || !untrusted_peers.is_empty() {
+                    SyncNotice::Immediate
+                } else {
+                    SyncNotice::Adjacency
+                };
+            self.notify_sync("sync_route_info", notice);
         }
 
         Ok(SyncRouteInfoResponse {
@@ -4505,8 +4594,8 @@ impl PeerRoute {
         let mut runtime_change_receiver = service_impl.context.subscribe_runtime_changes();
         service_impl.mark_interface_peers_dirty();
         loop {
-            if service_impl.update_my_infos().await {
-                session_mgr.sync_now("update_my_infos");
+            if let Some(notice) = service_impl.update_my_infos().await {
+                session_mgr.notify_sync("update_my_infos", notice);
             }
 
             if service_impl.cost_calculator_need_update() {
@@ -4888,6 +4977,76 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
+    #[tokio::test(start_paused = true)]
+    async fn adjacency_window_has_a_fixed_deadline() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let timing = SyncTiming {
+            merge_window: Duration::from_millis(75),
+        };
+        tx.send(SyncNotice::Adjacency).unwrap();
+        assert!(timing.wait(&mut rx, || true).await);
+        let start = tokio::time::Instant::now();
+        tx.send(SyncNotice::Adjacency).unwrap();
+        let wait = timing.wait(&mut rx, || true);
+        tokio::pin!(wait);
+        for notice in [SyncNotice::Adjacency; 2] {
+            assert!(futures::poll!(&mut wait).is_pending());
+            tokio::time::advance(Duration::from_millis(30)).await;
+            tx.send(notice).unwrap();
+        }
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(wait.await);
+        assert_eq!(start.elapsed(), Duration::from_millis(75));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adjacency_window_yields_to_urgent_updates_lag_and_shutdown() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let timing = SyncTiming {
+            merge_window: Duration::from_millis(75),
+        };
+        let start = tokio::time::Instant::now();
+        tx.send(SyncNotice::Adjacency).unwrap();
+        assert!(timing.wait(&mut rx, || false).await);
+        for n in [1, 3, 0] {
+            let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+            tx.send(SyncNotice::Adjacency).unwrap();
+            let wait = timing.wait(&mut rx, || true);
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            if n == 0 {
+                drop(tx);
+                assert!(!wait.await);
+                break;
+            }
+            for _ in 0..n {
+                tx.send(SyncNotice::Immediate).unwrap();
+            }
+            assert!(wait.await);
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn role_refresh_interrupts_only_a_session_that_needs_sync() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let session = SyncRouteSession::new(1, 2);
+        let timing = SyncTiming {
+            merge_window: Duration::from_millis(75),
+        };
+        tx.send(SyncNotice::Adjacency).unwrap();
+        let wait = timing.wait(&mut rx, || {
+            !session.need_sync_initiator_info.load(Ordering::Relaxed)
+        });
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        tx.send(SyncNotice::Adjacency).unwrap();
+        assert!(futures::poll!(&mut wait).is_pending());
+        session.update_initiator_flag(true);
+        tx.send(SyncNotice::Adjacency).unwrap();
+        assert_eq!(futures::poll!(&mut wait), std::task::Poll::Ready(true));
+    }
+
     impl PeerRouteServiceImpl {
         pub(crate) async fn list_peers_from_interface<T: FromIterator<PeerId>>(&self) -> T {
             self.interface_peer_snapshot()
@@ -4980,6 +5139,23 @@ mod tests {
         async fn recv(&self) -> anyhow::Result<ZCPacket> {
             std::future::pending().await
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixed_window_allows_urgent_updates_and_respects_the_cap() {
+        let timing = SyncTiming::from_flags(&crate::proto::common::Flags {
+            ospf_sync_merge_window_ms: 300,
+            ..Default::default()
+        });
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let start = tokio::time::Instant::now();
+        tx.send(SyncNotice::Adjacency).unwrap();
+        tx.send(SyncNotice::Immediate).unwrap();
+        assert!(timing.wait(&mut rx, || true).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        tx.send(SyncNotice::Adjacency).unwrap();
+        assert!(timing.wait(&mut rx, || true).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
     }
 
     struct SyncLoopback {
@@ -5647,7 +5823,7 @@ mod tests {
         let (route, _peer_rpc) =
             test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
 
-        assert!(route.service_impl.update_my_infos().await);
+        assert!(route.service_impl.update_my_infos().await.is_some());
         assert_eq!(
             route
                 .service_impl
@@ -5709,12 +5885,15 @@ mod tests {
             list_peers_calls: Arc::new(AtomicU32::new(0)),
             get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
         }));
-        assert!(source.update_my_infos().await);
+        assert!(source.update_my_infos().await.is_some());
         source
             .self_conn_info_withdrawn
             .store(true, Ordering::Release);
         source.mark_interface_peers_dirty();
-        assert!(source.update_my_infos().await);
+        assert!(matches!(
+            source.update_my_infos().await,
+            Some(SyncNotice::Immediate)
+        ));
 
         let session = SyncRouteSession::new(1, 2);
         let mut estimated_size = 0;

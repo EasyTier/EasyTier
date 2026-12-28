@@ -88,6 +88,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.ospf_sync_merge_window_ms = flags.ospf_sync_merge_window_ms;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -578,6 +579,7 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            ospf_sync_merge_window_ms: self.ospf_sync_merge_window_ms,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -956,6 +958,24 @@ records = [
         NetworkConfig {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ospf_sync_timing_round_trips_through_api_and_toml() {
+        let defaults = standalone_config().gen_config().unwrap().get_flags();
+        assert_eq!(defaults.ospf_sync_merge_window_ms, 0);
+        for window in [None, Some(0), Some(100)] {
+            let config = NetworkConfig {
+                ospf_sync_merge_window_ms: window,
+                ..standalone_config()
+            }
+            .gen_config()
+            .unwrap();
+            #[cfg(feature = "config-write")]
+            let config = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+            let restored = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(restored.ospf_sync_merge_window_ms, window);
         }
     }
 
