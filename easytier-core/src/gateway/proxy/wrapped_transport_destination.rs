@@ -283,6 +283,7 @@ where
         let route = self.peer_manager.get_route();
         let plan = plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
+                src_peer_id: accepted.stream.src_peer_id,
                 src: accepted.stream.src,
                 dst: accepted.stream.dst,
                 initial_packet_size: accepted.stream.initial_acl_packet_size,

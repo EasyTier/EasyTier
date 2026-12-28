@@ -8,6 +8,7 @@ use easytier_proto::acl::{ChainType, Protocol};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::{
+    config::PeerId,
     gateway::proxy::{
         cidr_table::ProxyCidrTable, proxy_acl::ProxyAclHandler,
         traits::WrappedTcpDestinationRuntime,
@@ -21,6 +22,7 @@ use crate::{
 
 #[async_trait::async_trait]
 pub trait WrappedTcpPeerGroupResolver: Send + Sync {
+    fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>>;
 }
 
@@ -32,10 +34,15 @@ where
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
         Route::get_peer_groups_by_ip(self, ip).await
     }
+
+    fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
+        Route::get_peer_groups(self, peer_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct WrappedTcpDestinationRequest {
+    pub src_peer_id: PeerId,
     pub src: SocketAddr,
     pub dst: SocketAddr,
     pub initial_packet_size: usize,
@@ -58,18 +65,20 @@ where
     GroupResolver: WrappedTcpPeerGroupResolver + ?Sized,
 {
     let mut mapped_dst = request.dst;
+    // The source only picks us for our own address and for the networks we proxy, but the
+    // destination comes from its message and would be reached from this host.
     if let IpAddr::V4(dst_ip) = mapped_dst.ip()
         && let Some(real_ip) = cidr_table.lookup_v4(dst_ip)
     {
         mapped_dst.set_ip(real_ip.into());
+    } else if !runtime.is_ip_local_virtual_ip(&mapped_dst.ip()) {
+        anyhow::bail!("dst {mapped_dst} is neither local nor in a proxy network");
     }
 
     let src_ip = request.src.ip();
     let dst_ip = mapped_dst.ip();
-    let (src_groups, dst_groups) = tokio::join!(
-        group_resolver.get_peer_groups_by_ip(&src_ip),
-        group_resolver.get_peer_groups_by_ip(&dst_ip),
-    );
+    let src_groups = group_resolver.get_peer_groups(request.src_peer_id);
+    let dst_groups = group_resolver.get_peer_groups_by_ip(&dst_ip).await;
 
     if runtime.should_deny_tcp_proxy(mapped_dst) {
         anyhow::bail!(
@@ -240,6 +249,10 @@ mod tests {
         async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
             Arc::new(vec![format!("group-{ip}")])
         }
+
+        fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
+            Arc::new(vec![format!("group-of-{peer_id}")])
+        }
     }
 
     fn destination_runtime(local_ip: &str, no_tun: bool) -> TestDestinationRuntime {
@@ -265,6 +278,7 @@ mod tests {
     ) -> anyhow::Result<WrappedTcpDestinationPlan> {
         plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
+                src_peer_id: 7,
                 src: "10.20.0.2:40000".parse().unwrap(),
                 dst: dst.parse().unwrap(),
                 initial_packet_size: b"header".len(),
@@ -307,6 +321,34 @@ mod tests {
             plan.acl_handler.packet_info.dst_ip,
             "10.10.2.3".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn destination_plan_identifies_the_source_by_its_peer() {
+        let runtime = destination_runtime("10.30.0.1", false);
+        let plan = destination_plan(&runtime, "10.30.0.1:80").await.unwrap();
+        assert_eq!(
+            plan.acl_handler.packet_info.src_groups.as_ref(),
+            &["group-of-7"]
+        );
+    }
+
+    #[tokio::test]
+    async fn destination_plan_denies_addresses_that_are_not_proxied() {
+        for no_tun in [false, true] {
+            let runtime = destination_runtime("10.30.0.1", no_tun);
+            assert!(destination_plan(&runtime, "10.30.0.1:80").await.is_ok());
+            assert!(destination_plan(&runtime, "100.64.2.3:80").await.is_ok());
+            for dst in [
+                "192.168.77.5:22",
+                "127.0.0.1:6379",
+                "0.0.0.0:6379",
+                "10.10.2.3:443",
+                "[::1]:6379",
+            ] {
+                assert!(destination_plan(&runtime, dst).await.is_err(), "{dst}");
+            }
+        }
     }
 
     #[tokio::test]

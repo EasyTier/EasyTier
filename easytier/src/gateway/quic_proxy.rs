@@ -341,6 +341,7 @@ impl NatDstQuicConnector {
             let conn_data = QuicConnData {
                 src: Some(src.into()),
                 dst: Some(nat_dst.into()),
+                ..Default::default()
             };
 
             let len = conn_data.encoded_len();
@@ -529,6 +530,11 @@ impl QuicStreamReceiver {
 
                     let destination_ingress = self.destination_ingress.clone();
                     let cancel = self.cancel.clone();
+                    // Our socket has turned the peer id of the packets into this address.
+                    let Ok(QuicAddr { peer_id, .. }) = addr.try_into() else {
+                        error!("quic connection from unexpected address {:?}", addr);
+                        continue;
+                    };
                     self.tasks.spawn(async move {
                         let mut tasks = JoinSet::new();
                         loop {
@@ -553,7 +559,7 @@ impl QuicStreamReceiver {
 
                                     let destination_ingress = destination_ingress.clone();
                                     tasks.spawn(async move {
-                                        if let Err(e) = Self::submit_stream(stream, destination_ingress).await {
+                                        if let Err(e) = Self::submit_stream(stream, peer_id, destination_ingress).await {
                                             warn!("failed to submit quic stream: {:?}", e);
                                         }
                                     });
@@ -609,6 +615,7 @@ impl QuicStreamReceiver {
 
     async fn submit_stream(
         mut stream: QuicStream,
+        src_peer_id: PeerId,
         destination_ingress: WrappedTransportDestinationIngress,
     ) -> Result<(), Error> {
         let conn_data = Self::read_stream_header(&mut stream).await?;
@@ -626,6 +633,7 @@ impl QuicStreamReceiver {
 
         destination_ingress
             .submit(WrappedTransportAcceptedStream {
+                src_peer_id,
                 src: src_socket,
                 dst: dst_socket,
                 initial_acl_packet_size: conn_data.len(),

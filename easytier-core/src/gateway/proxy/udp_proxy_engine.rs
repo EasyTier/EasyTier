@@ -205,7 +205,7 @@ impl UdpProxyEngine {
         let Some(hdr) = packet.peer_manager_header() else {
             return UdpProxyAction::Pass;
         };
-        let is_exit_node = hdr.is_exit_node();
+        let is_exit_node = ctx.enable_exit_node && hdr.is_exit_node();
         if hdr.packet_type != PacketType::Data as u8 || hdr.is_no_proxy() {
             return UdpProxyAction::Pass;
         };
@@ -439,16 +439,8 @@ mod tests {
         fn close_udp_socket(&self, _entry_id: UdpNatEntryId) {}
     }
 
-    #[test]
-    fn socket_response_uses_mapped_source_for_mapped_destination() {
-        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
-            rules: vec![ProxyCidrRule {
-                cidr: "10.144.144.204/32".parse().unwrap(),
-                mapped_cidr: Some("10.10.10.3/32".parse().unwrap()),
-            }],
-        }));
-        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
-
+    fn udp_request(dst: Ipv4Addr) -> ZCPacket {
+        let src: Ipv4Addr = "10.144.144.206".parse().unwrap();
         let mut request =
             vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 7];
         {
@@ -460,8 +452,8 @@ mod tests {
             );
             ipv4.set_hop_limit(64);
             ipv4.set_next_header(IpProtocol::Udp);
-            ipv4.set_src_addr("10.144.144.206".parse().unwrap());
-            ipv4.set_dst_addr("10.10.10.3".parse().unwrap());
+            ipv4.set_src_addr(src);
+            ipv4.set_dst_addr(dst);
             ipv4.fill_checksum();
         }
         {
@@ -470,14 +462,56 @@ mod tests {
             udp.set_dst_port(12345);
             udp.set_len((smoltcp::wire::UDP_HEADER_LEN + 7) as u16);
             udp.payload_mut().copy_from_slice(b"request");
-            udp.fill_checksum(
-                &IpAddress::Ipv4("10.144.144.206".parse().unwrap()),
-                &IpAddress::Ipv4("10.10.10.3".parse().unwrap()),
-            );
+            udp.fill_checksum(&IpAddress::Ipv4(src), &IpAddress::Ipv4(dst));
         }
 
-        let mut zc = ZCPacket::new_with_payload(&request);
-        zc.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let mut packet = ZCPacket::new_with_payload(&request);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        packet
+    }
+
+    #[test]
+    fn exit_node_flag_needs_an_enabled_exit_node() {
+        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+            rules: vec![ProxyCidrRule {
+                cidr: "10.10.0.0/16".parse().unwrap(),
+                mapped_cidr: None,
+            }],
+        }));
+        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+        let mut packet = udp_request("192.0.2.42".parse().unwrap());
+        packet
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        for enable_exit_node in [false, true] {
+            let action = engine.handle_peer_packet(
+                &packet,
+                UdpProxyPeerContext {
+                    virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+                    enable_exit_node,
+                    no_tun: false,
+                },
+                &TestRuntime,
+            );
+            assert_eq!(
+                matches!(action, UdpProxyAction::ForwardToSocket { .. }),
+                enable_exit_node
+            );
+        }
+    }
+
+    #[test]
+    fn socket_response_uses_mapped_source_for_mapped_destination() {
+        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+            rules: vec![ProxyCidrRule {
+                cidr: "10.144.144.204/32".parse().unwrap(),
+                mapped_cidr: Some("10.10.10.3/32".parse().unwrap()),
+            }],
+        }));
+        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+
+        let zc = udp_request("10.10.10.3".parse().unwrap());
 
         let action = engine.handle_peer_packet(
             &zc,

@@ -328,6 +328,8 @@ message HandshakeRequest {
 message KcpConnData {
   common.SocketAddr src = 1;
   common.SocketAddr dst = 4;
+  // Never sent. The receiver sets it to the peer that the packet came from.
+  uint32 local_src_peer_id = 5;
 }
 
 enum SecureAuthLevel {
