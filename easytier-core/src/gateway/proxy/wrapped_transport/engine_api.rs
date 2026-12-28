@@ -31,6 +31,8 @@ pub struct WrappedTransportConnect {
 
 #[cfg(feature = "proxy-packet")]
 pub struct WrappedTransportAcceptedStream {
+    /// The peer whose packets carry the stream. `src` is only its claim.
+    pub src_peer_id: u32,
     pub src: SocketAddr,
     pub dst: SocketAddr,
     pub initial_acl_packet_size: usize,

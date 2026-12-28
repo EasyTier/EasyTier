@@ -5,7 +5,7 @@ use bytes::Bytes;
 use kcp_sys::{
     endpoint::{KcpEndpoint, KcpPacketReceiver},
     ffi_safe::KcpConfig,
-    packet_def::KcpPacket,
+    packet_def::{KcpPacket, KcpPacketHeader},
     stream::KcpStream,
 };
 use prost::Message;
@@ -63,6 +63,32 @@ async fn handle_kcp_output(
     }
 }
 
+/// Checks that a packet for our destination endpoint belongs to a session of its sender,
+/// and adds the sender to the connection data of a new session. The endpoint compares the
+/// data of repeated SYNs, so do it for each of them.
+fn attach_source_peer(packet: &mut bytes::BytesMut, from_peer_id: u32) -> anyhow::Result<()> {
+    const HEADER_LEN: usize = std::mem::size_of::<KcpPacketHeader>();
+    anyhow::ensure!(packet.len() >= HEADER_LEN, "KCP packet is too short");
+    let kcp_packet = KcpPacket::from(std::mem::take(packet));
+    let header = kcp_packet.header();
+    anyhow::ensure!(
+        header.src_session_id() == from_peer_id,
+        "KCP session of peer {} is used by peer {from_peer_id}",
+        header.src_session_id()
+    );
+    let is_new_session = header.is_syn() && !header.is_ack();
+    *packet = kcp_packet.inner();
+    if is_new_session {
+        // Encode the data again instead of appending the field. What we append could
+        // become a part of an incomplete field at the end.
+        let mut conn_data = KcpConnData::decode(&packet[HEADER_LEN..])?;
+        conn_data.local_src_peer_id = from_peer_id;
+        packet.truncate(HEADER_LEN);
+        conn_data.encode(packet)?;
+    }
+    Ok(())
+}
+
 async fn connect_kcp_source(
     kcp_endpoint: Arc<KcpEndpoint>,
     my_peer_id: u32,
@@ -73,6 +99,7 @@ async fn connect_kcp_source(
     let conn_data = KcpConnData {
         src: Some(src.into()),
         dst: Some(dst.into()),
+        ..Default::default()
     };
 
     (0..5)
@@ -183,6 +210,7 @@ impl KcpProxyDst {
 
         destination_ingress
             .submit(WrappedTransportAcceptedStream {
+                src_peer_id: parsed_conn_data.local_src_peer_id,
                 src: src_socket,
                 dst: dst_socket,
                 initial_acl_packet_size: conn_data.len(),
@@ -311,9 +339,13 @@ impl WrappedTransportEngine for KcpProxyService {
     async fn inject_peer_datagram(
         &self,
         role: WrappedTransportRole,
-        _from_peer_id: u32,
+        from_peer_id: u32,
         payload: Bytes,
     ) -> anyhow::Result<()> {
+        let mut payload = bytes::BytesMut::from(payload);
+        if matches!(role, WrappedTransportRole::Destination) {
+            attach_source_peer(&mut payload, from_peer_id)?;
+        }
         let endpoint = {
             let state = self.state.lock().await;
             match (state.as_ref(), role) {
@@ -330,7 +362,7 @@ impl WrappedTransportEngine for KcpProxyService {
 
         endpoint
             .input_sender_ref()
-            .send(KcpPacket::from(bytes::BytesMut::from(payload)))
+            .send(KcpPacket::from(payload))
             .await
             .map_err(|error| anyhow!("failed to inject KCP datagram: {error}"))
     }
@@ -364,5 +396,49 @@ impl WrappedTransportEngine for KcpProxyService {
             active.stop().await;
         }
         state.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kcp_packet(src_session_id: u32, is_syn: bool, payload: &[u8]) -> bytes::BytesMut {
+        let mut packet = KcpPacket::new_with_payload(payload);
+        packet
+            .mut_header()
+            .set_src_session_id(src_session_id)
+            .set_dst_session_id(1)
+            .set_syn(is_syn);
+        packet.inner()
+    }
+
+    #[test]
+    fn sessions_belong_to_the_peer_that_sends_the_packets() {
+        let conn_data = KcpConnData {
+            src: Some("10.0.0.2:1000".parse::<SocketAddr>().unwrap().into()),
+            dst: Some("10.0.0.1:80".parse::<SocketAddr>().unwrap().into()),
+            local_src_peer_id: 3,
+        };
+
+        let mut packet = kcp_packet(2, true, &conn_data.encode_to_vec());
+        attach_source_peer(&mut packet, 2).unwrap();
+        let packet = KcpPacket::from(packet);
+        assert!(packet.header().is_syn());
+        let received = KcpConnData::decode(packet.payload()).unwrap();
+        assert_eq!(received.local_src_peer_id, 2);
+        assert_eq!((received.src, received.dst), (conn_data.src, conn_data.dst));
+
+        let mut packet = kcp_packet(2, false, b"data");
+        attach_source_peer(&mut packet, 2).unwrap();
+        assert_eq!(KcpPacket::from(packet).payload(), b"data");
+
+        // An unknown field that lacks as many bytes as our field has.
+        let mut payload = conn_data.encode_to_vec();
+        payload.extend_from_slice(&[0x7a, 2]);
+        assert!(attach_source_peer(&mut kcp_packet(2, true, &payload), 2).is_err());
+
+        assert!(attach_source_peer(&mut kcp_packet(2, true, &[]), 3).is_err());
+        assert!(attach_source_peer(&mut bytes::BytesMut::from(&[0; 4][..]), 0).is_err());
     }
 }
