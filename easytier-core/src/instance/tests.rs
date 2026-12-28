@@ -3435,6 +3435,8 @@ virtual_ip = "10.82.0.2/24"
         let mut config = test_config("wrapped-destination");
         config.peer.snapshot.flags.enable_kcp_proxy = false;
         config.peer.snapshot.flags.disable_kcp_input = false;
+        config.peer.snapshot.runtime.core.routes.proxy_networks =
+            vec![proxy_network("10.1.0.0/24", None)];
         let engine = Arc::new(RecordingProxyService::default());
         let (connections, mut connection_receiver) = tokio::sync::mpsc::unbounded_channel();
         let host = Arc::new(TestHost {
@@ -3455,7 +3457,7 @@ virtual_ip = "10.82.0.2/24"
             WrappedTransportRole::Destination,
         ));
 
-        let destination: SocketAddr = "127.0.0.1:20100".parse().unwrap();
+        let destination: SocketAddr = "10.1.0.5:20100".parse().unwrap();
         let ingress = engine
             .destination_ingress()
             .expect("core should inject a destination ingress");

@@ -397,6 +397,13 @@ mod tests {
             flags_b.disable_sym_hole_punching = true;
             flags_b.disable_upnp = true;
             global_b.set_flags(flags_b);
+            global_b
+                .config
+                .add_proxy_cidr(
+                    "127.0.0.0/24".parse().unwrap(),
+                    Some("10.250.9.0/24".parse().unwrap()),
+                )
+                .unwrap();
 
             let (packet_sink_a, _packet_receiver_a) = create_host_packet_channel();
             let (packet_sink_b, _packet_receiver_b) = create_host_packet_channel();
@@ -449,7 +456,8 @@ mod tests {
                     my_peer_id: peer_a_id,
                     dst_peer_id: peer_b_id,
                     src: "10.250.0.1:40000".parse().unwrap(),
-                    dst: echo_addr,
+                    // The proxy network maps it to 127.0.0.1.
+                    dst: std::net::SocketAddr::from(([10, 250, 9, 1], echo_addr.port())),
                 })
                 .await
                 .unwrap();
