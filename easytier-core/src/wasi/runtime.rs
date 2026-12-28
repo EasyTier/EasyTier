@@ -189,6 +189,11 @@ pub(super) fn new_wasi_core_runtime(
                 socket_context: crate::socket::SocketContext::default(),
             });
     }
+    #[cfg(feature = "quic-proxy")]
+    {
+        adapters.wrapped_transports.quic =
+            Some(Arc::new(crate::gateway::quic_proxy::QuicProxyService::new()));
+    }
     let core = CoreInstance::from_toml(config, adapters)?;
 
     Ok(WasiCoreRuntime {

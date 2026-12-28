@@ -1,0 +1,33 @@
+--- a/quinn/Cargo.toml
++++ b/quinn/Cargo.toml
+@@ -259 +259 @@
+-[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.socket2]
++[target.'cfg(not(any(all(target_family = "wasm", target_os = "unknown"), all(target_os = "wasi", target_env = "p1"))))'.dependencies.socket2]
+--- a/quinn/build.rs
++++ b/quinn/build.rs
+@@ -6,3 +6,3 @@
+         // Convenience aliases
+-        wasm_browser: { all(target_family = "wasm", target_os = "unknown") },
++        wasm_browser: { any(all(target_family = "wasm", target_os = "unknown"), all(target_os = "wasi", target_env = "p1")) },
+     }
+--- a/quinn/src/lib.rs
++++ b/quinn/src/lib.rs
+@@ -55,4 +55,4 @@
+-#[cfg(not(wasm_browser))]
++#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+ pub(crate) use std::time::{Duration, Instant};
+-#[cfg(wasm_browser)]
++#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+ pub(crate) use web_time::{Duration, Instant};
+--- a/quinn-udp/Cargo.toml
++++ b/quinn-udp/Cargo.toml
+@@ -89 +89 @@
+-[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.socket2]
++[target.'cfg(not(any(all(target_family = "wasm", target_os = "unknown"), all(target_os = "wasi", target_env = "p1"))))'.dependencies.socket2]
+--- a/quinn-udp/build.rs
++++ b/quinn-udp/build.rs
+@@ -30,3 +30,3 @@
+         apple_slow: { all(apple, not(feature = "fast-apple-datapath")) },
+-        wasm_browser: { all(target_family = "wasm", target_os = "unknown") },
++        wasm_browser: { any(all(target_family = "wasm", target_os = "unknown"), all(target_os = "wasi", target_env = "p1")) },
+     }

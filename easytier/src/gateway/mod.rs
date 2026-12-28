@@ -1,6 +1,3 @@
-#[cfg(any(feature = "kcp", feature = "quic"))]
-mod hedge;
-
 #[cfg(feature = "icmp-proxy")]
 pub mod icmp_proxy;
 
@@ -8,4 +5,4 @@ pub mod icmp_proxy;
 pub mod kcp_proxy;
 
 #[cfg(feature = "quic")]
-pub mod quic_proxy;
+pub use easytier_core::gateway::quic_proxy;

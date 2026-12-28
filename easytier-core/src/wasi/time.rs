@@ -69,6 +69,7 @@ mod tracked {
         Some(u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX))
     }
 
+    #[derive(Debug)]
     struct Registration {
         token: Option<u64>,
         deadline: Instant,
@@ -116,6 +117,7 @@ mod tracked {
         }
     }
 
+    #[derive(Debug)]
     pub struct Sleep {
         inner: Pin<Box<tokio::time::Sleep>>,
         registration: Registration,
@@ -229,6 +231,9 @@ mod tracked {
         tokio::time::timeout_at(deadline, future).await
     }
 }
+
+#[cfg(all(target_os = "wasi", feature = "quic-proxy"))]
+pub(crate) use tracked::Sleep;
 
 pub use tracked::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};
 

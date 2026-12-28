@@ -14,6 +14,8 @@ pub mod adapter;
 pub(crate) mod imports;
 #[cfg(any(test, target_os = "wasi"))]
 mod logger;
+#[cfg(all(target_os = "wasi", feature = "quic-proxy"))]
+pub(crate) mod quic;
 #[cfg(target_os = "wasi")]
 pub(crate) mod runtime;
 #[cfg(any(test, target_os = "wasi"))]

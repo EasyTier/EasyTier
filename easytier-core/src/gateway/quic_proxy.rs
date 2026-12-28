@@ -1,21 +1,23 @@
-use super::hedge::{ErrorCollection, HedgeExt};
+//! TCP proxy over QUIC datagrams carried by the EasyTier packet plane.
+
+use super::hedge::{ErrorCollection, hedge};
+use crate::config::PeerId;
+use crate::foundation::time::timeout;
+use crate::packet::{PacketType, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType};
 use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
     QUIC_VERSION_ETQ1, client_config, endpoint_config, etq1_client_config, server_config,
 };
-use crate::utils::buf::{BufMargins, BufPool};
 use anyhow::{Context, Error, anyhow, ensure};
 use atomic_refcell::AtomicRefCell;
 use bytes::{BufMut, Bytes, BytesMut};
-use derive_more::{Constructor, Deref, DerefMut, From, Into};
-use easytier_core::config::PeerId;
-use easytier_core::packet::{PacketType, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType};
+use derive_more::{Deref, DerefMut, From, Into};
 use moka::future::Cache;
 use prost::Message;
 use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
 use quinn::{
     AsyncUdpSocket, Connection, ConnectionError, Endpoint, RecvStream, SendStream, UdpPoller,
-    WriteError, default_runtime,
+    WriteError,
 };
 use std::cmp::min;
 use std::future::Future;
@@ -31,11 +33,10 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
 use tracing::{debug, error, info, instrument, trace, warn};
 
-use easytier_core::{
+use crate::{
     foundation::expiring_set::ExpiringSet,
     gateway::proxy::traits::TcpProxyStream,
     gateway::proxy::wrapped_transport::{
@@ -46,7 +47,7 @@ use easytier_core::{
 };
 
 //region packet
-#[derive(Debug, Constructor)]
+#[derive(Debug)]
 struct QuicPacket {
     addr: SocketAddr,
     payload: BytesMut,
@@ -54,7 +55,17 @@ struct QuicPacket {
     ecn: Option<EcnCodepoint>,
 }
 
-type PacketMargins = BufMargins;
+#[derive(Debug, Clone, Copy, From)]
+struct PacketMargins {
+    header: usize,
+    trailer: usize,
+}
+
+impl PacketMargins {
+    fn size(self) -> usize {
+        self.header + self.trailer
+    }
+}
 //endregion
 
 //region socket
@@ -110,14 +121,16 @@ impl AsyncUdpSocket for QuicSocket {
                 let segment = segment_size + self.margins.size();
 
                 // The length of the last chunk could be smaller than segment_size
-                let mut payload = BufPool::new(chunks.len() * segment);
+                let mut payload = BytesMut::with_capacity(chunks.len() * segment);
                 for chunk in chunks {
-                    payload.write(chunk, self.margins);
+                    payload.put_bytes(0, self.margins.header);
+                    payload.extend_from_slice(chunk);
+                    payload.put_bytes(0, self.margins.trailer);
                 }
 
                 permit.send(QuicPacket {
                     addr: transmit.destination,
-                    payload: payload.split(),
+                    payload,
                     segment: Some(segment),
                     ecn: transmit.ecn,
                 });
@@ -192,7 +205,7 @@ impl AsyncUdpSocket for QuicSocket {
 //endregion
 
 //region addr
-#[derive(Debug, Clone, Copy, Constructor)]
+#[derive(Debug, Clone, Copy)]
 struct QuicAddr {
     peer_id: PeerId,
     packet_type: PacketType,
@@ -269,37 +282,40 @@ impl NatDstQuicConnector {
     ) -> impl Future<Output = Result<Connection, ErrorCollection<anyhow::Error>>> + '_ {
         let endpoint = self.endpoint.clone();
         let legacy_version_peers = self.legacy_version_peers.clone();
-        (0..5)
-            .map(move |_| {
-                let endpoint = endpoint.clone();
-                let legacy_version_peers = legacy_version_peers.clone();
-                async move {
-                    let config = if version == QUIC_VERSION_ETQ1 {
-                        etq1_client_config()
-                    } else {
-                        client_config()
-                    };
-                    let ret = endpoint
-                        .connect_with(
-                            config,
-                            QuicAddr::new(dst_peer, PacketType::QuicSrc).into(),
-                            "",
-                        )
-                        .context("failed to create connection")?
-                        .await
-                        .context("connection failed");
-                    if let Some(ConnectionError::VersionMismatch) =
-                        ret.as_ref().err().and_then(|e| e.downcast_ref())
-                    {
-                        // Remote only supports legacy version 1; remember it
-                        // so later connects skip the rejected version for a
-                        // while.
-                        legacy_version_peers.insert(dst_peer, LEGACY_VERSION_TTL);
-                    }
-                    ret
+        let attempts = (0..5).map(move |_| {
+            let endpoint = endpoint.clone();
+            let legacy_version_peers = legacy_version_peers.clone();
+            async move {
+                let config = if version == QUIC_VERSION_ETQ1 {
+                    etq1_client_config()
+                } else {
+                    client_config()
+                };
+                let ret = endpoint
+                    .connect_with(
+                        config,
+                        QuicAddr {
+                            peer_id: dst_peer,
+                            packet_type: PacketType::QuicSrc,
+                        }
+                        .into(),
+                        "",
+                    )
+                    .context("failed to create connection")?
+                    .await
+                    .context("connection failed");
+                if let Some(ConnectionError::VersionMismatch) =
+                    ret.as_ref().err().and_then(|e| e.downcast_ref())
+                {
+                    // Remote only supports legacy version 1; remember it
+                    // so later connects skip the rejected version for a
+                    // while.
+                    legacy_version_peers.insert(dst_peer, LEGACY_VERSION_TTL);
                 }
-            })
-            .hedge(Duration::from_millis(200))
+                ret
+            }
+        });
+        hedge(attempts, Duration::from_millis(200))
     }
 
     async fn connect(&self, dst_peer: PeerId) -> anyhow::Result<Connection> {
@@ -635,6 +651,7 @@ impl QuicStreamReceiver {
     }
 }
 
+#[derive(Default)]
 pub struct QuicProxy {
     endpoint: Option<Endpoint>,
     input_tx: Option<Arc<Sender<QuicPacket>>>,
@@ -649,15 +666,7 @@ pub struct QuicProxy {
 
 impl QuicProxy {
     pub fn new() -> Self {
-        Self {
-            endpoint: None,
-            input_tx: None,
-            source_connector: None,
-            destination_ingress: None,
-            tasks: JoinSet::new(),
-            stream_cancel: CancellationToken::new(),
-            stream_task: None,
-        }
+        Self::default()
     }
 
     pub async fn prepare(
@@ -666,13 +675,9 @@ impl QuicProxy {
         src: bool,
         destination_ingress: Option<WrappedTransportDestinationIngress>,
         datagrams: Sender<WrappedTransportDatagram>,
-    ) {
+    ) -> anyhow::Result<()> {
         trace!("quic proxy starting");
-
-        if self.endpoint.is_some() {
-            error!("quic proxy already running");
-            return;
-        }
+        ensure!(self.endpoint.is_none(), "QUIC proxy is already running");
 
         let (header, zc_packet_type) = {
             let header = ZCPacket::new_with_payload(&[]);
@@ -702,9 +707,12 @@ impl QuicProxy {
             endpoint_config(),
             Some(server_config()),
             Arc::new(socket),
-            default_runtime().unwrap(),
+            #[cfg(target_os = "wasi")]
+            Arc::new(crate::wasi::quic::WasiQuicRuntime),
+            #[cfg(not(target_os = "wasi"))]
+            quinn::default_runtime().context("QUIC proxy requires a runtime")?,
         )
-        .unwrap(); // TODO: maybe a different transport config
+        .context("failed to create QUIC proxy endpoint")?;
         // Default stays on legacy version 1; ETQ1 is negotiated per attempt in
         // NatDstQuicConnector so that peers which only speak version 1 keep
         // working.
@@ -723,11 +731,6 @@ impl QuicProxy {
         );
 
         if src {
-            if self.source_connector.is_some() {
-                error!("quic proxy src already running");
-                return;
-            }
-
             self.source_connector = Some(NatDstQuicConnector {
                 endpoint: endpoint.clone(),
                 conn_map: Cache::builder()
@@ -738,13 +741,8 @@ impl QuicProxy {
             });
         }
 
-        if let Some(destination_ingress) = destination_ingress {
-            if self.destination_ingress.is_some() {
-                error!("quic proxy dst already running");
-                return;
-            }
-            self.destination_ingress = Some(destination_ingress);
-        }
+        self.destination_ingress = destination_ingress;
+        Ok(())
     }
 
     async fn activate(&mut self) -> anyhow::Result<()> {
@@ -780,15 +778,14 @@ impl QuicProxy {
     }
 }
 
+#[derive(Default)]
 pub struct QuicProxyService {
     state: Mutex<Option<QuicProxy>>,
 }
 
 impl QuicProxyService {
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-        }
+        Self::default()
     }
 }
 
@@ -819,7 +816,7 @@ impl WrappedTransportEngine for QuicProxyService {
                     destination_ingress,
                     options.datagrams,
                 )
-                .await;
+                .await?;
         }
 
         *state = Some(proxy);
@@ -850,12 +847,16 @@ impl WrappedTransportEngine for QuicProxyService {
             WrappedTransportRole::Source => QuicProxyRole::Src,
             WrappedTransportRole::Destination => QuicProxyRole::Dst,
         };
-        tx.try_send(QuicPacket::new(
-            QuicAddr::new(from_peer_id, role.outgoing()).into(),
-            payload.into(),
-            None,
-            None,
-        ))
+        tx.try_send(QuicPacket {
+            addr: QuicAddr {
+                peer_id: from_peer_id,
+                packet_type: role.outgoing(),
+            }
+            .into(),
+            payload: payload.into(),
+            segment: None,
+            ecn: None,
+        })
         .map_err(|error| anyhow!("failed to inject QUIC datagram: {error}"))
     }
 
@@ -890,7 +891,7 @@ mod tests {
     use super::*;
     use bytes::Buf;
     use quanta::Instant;
-    use quinn::EndpointConfig;
+    use quinn::{EndpointConfig, default_runtime};
 
     use crate::tunnel::quic::{connect_with_etq1, endpoint_config_with_versions};
 
