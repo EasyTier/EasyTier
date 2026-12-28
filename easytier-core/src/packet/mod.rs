@@ -321,6 +321,9 @@ pub struct ForeignNetworkPacketHeader {
 }
 
 impl ForeignNetworkPacketHeader {
+    /// `header_len` covers this header and the name, and has to fit its 16 bits.
+    pub const MAX_NETWORK_NAME_LEN: usize = u16::MAX as usize - std::mem::size_of::<Self>();
+
     pub fn new(dst_peer_id: u32, network_name: &str) -> Self {
         let network_name_offset = std::mem::size_of::<ForeignNetworkPacketHeader>() as u16;
         let network_name_len = network_name.len() as u16;
@@ -333,12 +336,12 @@ impl ForeignNetworkPacketHeader {
         }
     }
 
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
+    /// Returns `None` if the name lies outside of the payload or isn't valid UTF-8.
+    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> Option<String> {
         let offset = self.network_name_offset.get() as usize;
         let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
+        let name = zc_packet_payload.get(offset..offset + len)?;
+        std::str::from_utf8(name).ok().map(str::to_owned)
     }
 
     pub fn get_dst_peer_id(&self) -> u32 {
@@ -988,10 +991,11 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
-    pub fn foreign_network_packet(mut self) -> Self {
+    /// Extracts the inner packet. Returns `None` if the envelope doesn't hold one.
+    pub fn foreign_network_packet(mut self) -> Option<Self> {
+        self.foreign_network_inner_packet_info()?;
         let batch = self.batch.take();
-        let hdr = self.foreign_network_hdr().unwrap();
-        let foreign_hdr_len = hdr.get_header_len();
+        let foreign_hdr_len = self.foreign_network_hdr()?.get_header_len();
 
         let mut packet = Self::new_from_buf(
             {
@@ -1001,15 +1005,16 @@ impl ZCPacket {
             ZCPacketType::DummyTunnel,
         );
         packet.flow_hash = self.flow_hash;
-        packet.batch = batch.map(|rest| {
-            Box::new(
+        packet.batch = match batch {
+            Some(rest) => Some(Box::new(
                 (*rest)
                     .into_iter()
                     .map(Self::foreign_network_packet)
-                    .collect(),
-            )
-        });
-        packet
+                    .collect::<Option<_>>()?,
+            )),
+            None => None,
+        };
+        Some(packet)
     }
 
     pub fn get_src_peer_id(&self) -> Option<u32> {
@@ -1096,6 +1101,7 @@ mod tests {
         }
         let restored: Vec<_> = wrapped
             .foreign_network_packet()
+            .unwrap()
             .into_batch()
             .map(|mut packet| {
                 assert!(packet.peer_manager_header().unwrap().is_encrypted());

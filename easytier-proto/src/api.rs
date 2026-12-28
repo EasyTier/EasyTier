@@ -8,12 +8,14 @@ pub mod config {
         pub value: Option<T>,
     }
 
-    impl From<RoutePatch> for Patchable<cidr::Ipv4Cidr> {
-        fn from(value: RoutePatch) -> Self {
-            Patchable {
+    impl TryFrom<RoutePatch> for Patchable<cidr::Ipv4Cidr> {
+        type Error = anyhow::Error;
+
+        fn try_from(value: RoutePatch) -> Result<Self, Self::Error> {
+            Ok(Patchable {
                 action: ConfigPatchAction::try_from(value.action).ok(),
-                value: value.cidr.map(Into::into),
-            }
+                value: value.cidr.map(TryInto::try_into).transpose()?,
+            })
         }
     }
 

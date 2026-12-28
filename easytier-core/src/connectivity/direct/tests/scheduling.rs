@@ -828,3 +828,29 @@ async fn interface_priority_stays_within_the_default_protocol_group() {
         stop(&data, &protocol).await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn unparsable_listener_urls_are_skipped() {
+    let (data, protocol, mut attempts) = connector(DialResult::Success, DialResult::Success);
+    let peer_id = protocol.remote.my_peer_id();
+    let invalid = crate::proto::common::Url {
+        url: "not a url".to_owned(),
+    };
+
+    let mut list = ip_list();
+    list.listeners = vec![invalid.clone()];
+    assert!(
+        data.try_direct_connect_with_ip_list(peer_id, list)
+            .await
+            .is_err()
+    );
+    assert!(attempts.try_recv().is_err());
+
+    let mut list = ip_list();
+    list.listeners.insert(0, invalid);
+    data.try_direct_connect_with_ip_list(peer_id, list)
+        .await
+        .unwrap();
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+    stop(&data, &protocol).await;
+}
