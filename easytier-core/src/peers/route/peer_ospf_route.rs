@@ -41,7 +41,7 @@ use crate::{
             ArcPeerContext, NetworkIdentity as CoreNetworkIdentity, PeerContext, PeerContextEvent,
             TrustedKeyMetadata, TrustedKeySource,
         },
-        peer_rpc::PeerRpcManager,
+        peer_rpc::{PeerRpcManager, ensure_caller},
         public_ipv6::{
             PublicIpv6PeerRouteInfo, PublicIpv6RouteControl, PublicIpv6Runtime, PublicIpv6Service,
             PublicIpv6SyncTrigger,
@@ -977,6 +977,11 @@ struct InterfacePeerSnapshot {
     peers: BTreeSet<PeerId>,
     identity_types: BTreeMap<PeerId, Option<PeerIdentityType>>,
     public_keys: BTreeMap<PeerId, Option<Vec<u8>>>,
+}
+
+struct NeighborIdentity {
+    identity_type: PeerIdentityType,
+    public_key: Vec<u8>,
 }
 
 // constructed with all infos synced from all peers.
@@ -2676,37 +2681,20 @@ impl PeerRouteServiceImpl {
         }
     }
 
-    async fn get_peer_identity_type_from_interface(
-        &self,
-        peer_id: PeerId,
-    ) -> Option<PeerIdentityType> {
-        let snapshot = self.interface_peer_snapshot().await;
-        if let Some(identity_type) = snapshot.identity_types.get(&peer_id) {
-            return *identity_type;
-        }
-
-        self.interface
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .get_peer_identity_type(peer_id)
-            .await
-    }
-
-    async fn get_peer_public_key_from_interface(&self, peer_id: PeerId) -> Option<Vec<u8>> {
-        let snapshot = self.interface_peer_snapshot().await;
-        if let Some(public_key) = snapshot.public_keys.get(&peer_id) {
-            return public_key.clone();
-        }
-
-        self.interface
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .get_peer_public_key(peer_id)
-            .await
+    /// Returns the identity that the current connections of a neighbor have proven.
+    ///
+    /// Route sync is authorized by it. Ask the interface directly, because the cached
+    /// snapshot is only refreshed some time after a connection has changed.
+    async fn get_neighbor_identity(&self, peer_id: PeerId) -> Option<NeighborIdentity> {
+        let interface = self.interface.lock().await;
+        let interface = interface.as_ref()?;
+        Some(NeighborIdentity {
+            identity_type: interface.get_peer_identity_type(peer_id).await?,
+            public_key: interface
+                .get_peer_public_key(peer_id)
+                .await
+                .unwrap_or_default(),
+        })
     }
 
     fn derive_advertised_connected_peers(
@@ -3807,6 +3795,7 @@ impl OspfRouteRpc for RouteSessionManager {
         ctrl: BaseController,
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+        ensure_caller(&ctrl, request.my_peer_id)?;
         check_sync_route_info_request(&request)?;
 
         let from_peer_id = request.my_peer_id;
@@ -4193,6 +4182,16 @@ impl RouteSessionManager {
             return Err(Error::Stopped);
         }
 
+        // Routes are only exchanged between neighbors. What a peer may tell us depends on
+        // the identity of its connection, so there is no default for an unknown one.
+        let Some(neighbor) = service_impl.get_neighbor_identity(from_peer_id).await else {
+            tracing::warn!(
+                ?from_peer_id,
+                "refuse route sync from a peer that isn't a neighbor"
+            );
+            return Err(Error::Stopped);
+        };
+
         let my_peer_id = service_impl.my_peer_id;
         let session = if let Some(session) = service_impl.get_session(from_peer_id) {
             session
@@ -4206,20 +4205,11 @@ impl RouteSessionManager {
             return Err(Error::Stopped);
         };
 
-        let from_identity_type = service_impl
-            .get_peer_identity_type_from_interface(from_peer_id)
-            .await
-            .unwrap_or(PeerIdentityType::Admin);
-        let from_is_credential = matches!(from_identity_type, PeerIdentityType::Credential);
+        let from_is_credential = matches!(neighbor.identity_type, PeerIdentityType::Credential);
         let credential_info = if from_is_credential {
             service_impl
-                .get_peer_public_key_from_interface(from_peer_id)
-                .await
-                .and_then(|pubkey| {
-                    service_impl
-                        .synced_route_info
-                        .get_credential_info_by_pubkey(&pubkey)
-                })
+                .synced_route_info
+                .get_credential_info_by_pubkey(&neighbor.public_key)
         } else {
             None
         };
@@ -5028,12 +5018,12 @@ mod tests {
     #[async_trait::async_trait]
     impl RouteInterface for BlockingInterface {
         async fn list_peers(&self) -> Vec<PeerId> {
-            self.entered.notify_one();
-            self.release.notified().await;
             vec![2]
         }
 
         async fn get_peer_identity_type(&self, _peer_id: PeerId) -> Option<PeerIdentityType> {
+            self.entered.notify_one();
+            self.release.notified().await;
             Some(PeerIdentityType::Admin)
         }
 
@@ -5116,7 +5106,10 @@ mod tests {
         *remote.interface.lock().await = Some(Box::new(CountingInterface {
             my_peer_id: 2,
             peers: Default::default(),
-            peer_identity_types: Default::default(),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                1,
+                Some(PeerIdentityType::Admin),
+            )]))),
             list_peers_calls: Default::default(),
             get_peer_identity_type_calls: Default::default(),
         }));
@@ -5899,54 +5892,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_peer_identity_type_reuses_snapshot_until_topology_changes() {
+    async fn neighbor_identity_does_not_wait_for_the_interface_snapshot() {
         let service_impl = test_service_impl(1);
-        let peers = Arc::new(Mutex::new(vec![2, 3]));
-        let peer_identity_types = Arc::new(Mutex::new(HashMap::from([
-            (2, Some(PeerIdentityType::Credential)),
-            (3, Some(PeerIdentityType::Admin)),
-            (4, Some(PeerIdentityType::Admin)),
-        ])));
-        let list_peers_calls = Arc::new(AtomicU32::new(0));
-        let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
+        let peer_identity_types = Arc::new(Mutex::new(HashMap::from([(
+            2,
+            Some(PeerIdentityType::Admin),
+        )])));
         *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
             my_peer_id: 1,
-            peers: peers.clone(),
+            peers: Arc::new(Mutex::new(vec![2])),
             peer_identity_types: peer_identity_types.clone(),
-            list_peers_calls: list_peers_calls.clone(),
-            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
         }));
+        let identity_type = async || {
+            let identity = service_impl.get_neighbor_identity(2).await;
+            identity.map(|identity| identity.identity_type)
+        };
 
-        assert_eq!(
-            service_impl.get_peer_identity_type_from_interface(2).await,
-            Some(PeerIdentityType::Credential)
-        );
-        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
-
-        assert_eq!(
-            service_impl.get_peer_identity_type_from_interface(2).await,
-            Some(PeerIdentityType::Credential)
-        );
-        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
-
-        *peers.lock() = vec![2, 4];
-        service_impl.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
-
-        assert_eq!(
-            service_impl.get_peer_identity_type_from_interface(4).await,
-            Some(PeerIdentityType::Admin)
-        );
-        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
-
-        assert_eq!(
-            service_impl.get_peer_identity_type_from_interface(4).await,
-            Some(PeerIdentityType::Admin)
-        );
-        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
+        service_impl.interface_peer_snapshot().await;
+        assert_eq!(identity_type().await, Some(PeerIdentityType::Admin));
+        // Another node connects with the same peer id before the snapshot is refreshed.
+        peer_identity_types
+            .lock()
+            .insert(2, Some(PeerIdentityType::Credential));
+        assert_eq!(identity_type().await, Some(PeerIdentityType::Credential));
+        peer_identity_types.lock().clear();
+        assert_eq!(identity_type().await, None);
     }
 
     #[tokio::test]
@@ -6531,6 +6503,7 @@ mod tests {
         };
         let mut ctrl = BaseController::default();
         ctrl.set_raw_input(request.encode_to_vec().into());
+        ctrl.set_caller_peer_id(Some(2));
         route.session_mgr.sync_route_info(ctrl, request).await
     }
 
@@ -6671,6 +6644,110 @@ mod tests {
         assert_eq!((peer(2).prefix, peer(2).lease), (None, None));
         assert_eq!(peer(3).prefix, Some("2001:db8::/64".parse().unwrap()));
         assert_eq!(peer(3).lease, Some("2001:db8::1/64".parse().unwrap()));
+        route.stop().await;
+    }
+
+    /// Node 1 of a network with a secret. Its neighbors are the credential peer 2, whose
+    /// key is `[2; 32]`, and the admin node 3. The admin node 5 is behind node 3. It has
+    /// issued one credential for peer 2 and another one for the key `[9; 32]`.
+    async fn route_with_credential_peer(
+        allow_relay: bool,
+    ) -> (Arc<PeerRoute>, Arc<PeerRpcManager>) {
+        let context = NoopPeerContext::new(CoreNetworkIdentity::new(
+            "default".to_owned(),
+            "secret".to_owned(),
+        ));
+        let (route, peer_rpc) = test_route_with_admin_peer(Arc::new(context)).await;
+        *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 1,
+            peers: Arc::new(Mutex::new(vec![2, 3])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([
+                (2, Some(PeerIdentityType::Credential)),
+                (3, Some(PeerIdentityType::Admin)),
+            ]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+        let service = &route.service_impl;
+        for peer_id in [1, 3, 5] {
+            install_peer_info(service, peer_id, vec![peer_id as u8; 32], false);
+        }
+        let grant = |key: u8, group: &str| {
+            TrustedCredentialPubkeyProof::new_signed(
+                TrustedCredentialPubkey {
+                    pubkey: vec![key; 32],
+                    groups: vec![group.to_owned()],
+                    allow_relay,
+                    expiry_unix: i64::MAX,
+                    ..Default::default()
+                },
+                "secret",
+            )
+        };
+        if let Some(info) = service.synced_route_info.peer_infos.write().get_mut(&5) {
+            info.trusted_credential_pubkeys = vec![grant(2, "guest"), grant(9, "ops")];
+            info.ipv4_addr = Some(Ipv4Addr::new(10, 0, 0, 5).into());
+        }
+        install_conn_row(service, 1, [2, 3]);
+        install_conn_row(service, 2, [1]);
+        install_conn_row(service, 3, [1, 5]);
+        install_conn_row(service, 5, [3]);
+        service.synced_route_info.version.inc();
+        service.refresh_credential_trusts_with_current_topology();
+        service.update_route_table();
+        (route, peer_rpc)
+    }
+
+    fn credential_row(peer_id: PeerId, key: u8, version: Version) -> RoutePeerInfo {
+        RoutePeerInfo {
+            peer_id,
+            version,
+            noise_static_pubkey: vec![key; 32],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn route_sync_needs_the_identity_of_the_sender() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let stored = |peer_id| {
+            let peer_infos = route.service_impl.synced_route_info.peer_infos.read();
+            peer_infos.contains_key(&peer_id)
+        };
+        let request = |my_peer_id, row: &RoutePeerInfo| SyncRouteInfoRequest {
+            my_peer_id,
+            my_session_id: 22,
+            is_initiator: true,
+            peer_infos: Some(RoutePeerInfos {
+                items: vec![row.clone()],
+            }),
+            ..Default::default()
+        };
+        let sync = async |caller: Option<PeerId>, request: SyncRouteInfoRequest| {
+            let mut ctrl = BaseController::default();
+            ctrl.set_raw_input(request.encode_to_vec().into());
+            ctrl.set_caller_peer_id(caller);
+            route.session_mgr.sync_route_info(ctrl, request).await
+        };
+
+        // Peer 2 can't speak for the admin node 3 or for an id that nobody knows.
+        let row = credential_row(777, 7, 1);
+        for my_peer_id in [3, 4242] {
+            for caller in [Some(2), None] {
+                assert!(sync(caller, request(my_peer_id, &row)).await.is_err());
+            }
+        }
+        // A caller without a connection isn't an admin by default.
+        let response = sync(Some(4242), request(4242, &row)).await.unwrap();
+        assert_eq!(response.error, Some(Error::Stopped as i32));
+        assert!(route.service_impl.get_session(4242).is_none());
+        // A credential peer can't tell us about other nodes, an admin node can.
+        let response = sync(Some(2), request(2, &row)).await.unwrap();
+        assert_eq!(response.error, None);
+        assert!(!stored(777));
+        let response = sync(Some(3), request(3, &row)).await.unwrap();
+        assert_eq!(response.error, None);
+        assert!(stored(777));
         route.stop().await;
     }
 
@@ -6917,10 +6994,8 @@ mod tests {
         ));
 
         release.notify_one();
-        sync_task
-            .await
-            .expect("route sync task panicked")
-            .expect("in-flight route sync failed");
+        let sync_result = sync_task.await.expect("route sync task panicked");
+        assert!(matches!(sync_result, Err(Error::Stopped)));
         crate::foundation::time::timeout(Duration::from_secs(1), stop_task)
             .await
             .expect("route stop did not finish")

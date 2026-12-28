@@ -3567,13 +3567,22 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 
     async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
-        let peer_map = self.peers.upgrade()?;
-        peer_map.get_peer_public_key(peer_id)
+        let public_key = self.peers.upgrade()?.get_peer_public_key(peer_id);
+        public_key.or_else(|| {
+            let foreign_client = self.foreign_network_client.upgrade()?;
+            foreign_client.get_peer_map().get_peer_public_key(peer_id)
+        })
     }
 
     async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peers.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
+        let identity_type = self.peers.upgrade()?.get_peer_identity_type(peer_id);
+        identity_type.or_else(|| {
+            // A shared node that relays our network is a neighbor too.
+            let foreign_client = self.foreign_network_client.upgrade()?;
+            foreign_client
+                .get_peer_map()
+                .get_peer_identity_type(peer_id)
+        })
     }
 
     async fn list_foreign_networks(&self) -> ForeignNetworkRouteInfoMap {
@@ -5497,7 +5506,11 @@ mod tests {
 
         let node = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
         let peer = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        connect_over_ring(&peer, &node).await;
+        node.run().await.unwrap();
+        peer.run().await.unwrap();
+        // Only this test syncs routes for the peer.
+        peer.get_route().close().await;
+        connect_tunnel(&peer, &node).await;
 
         for (session, (v4_len, v6_len, is_valid)) in
             [(24, 64, true), (200, 200, false)].into_iter().enumerate()
@@ -5514,7 +5527,6 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            // A separate sender id keeps the peer's own route session untouched.
             let response = peer
                 .peer_rpc_mgr
                 .rpc_client()
@@ -5526,7 +5538,7 @@ mod tests {
                 .sync_route_info(
                     BaseController::default(),
                     SyncRouteInfoRequest {
-                        my_peer_id: u32::MAX - version,
+                        my_peer_id: peer.my_peer_id,
                         my_session_id: 1,
                         is_initiator: true,
                         peer_infos: Some(RoutePeerInfos { items: vec![info] }),

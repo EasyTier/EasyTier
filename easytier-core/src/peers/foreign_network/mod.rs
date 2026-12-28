@@ -227,8 +227,19 @@ impl RouteInterface for ForeignNetworkRouteInterface {
     }
 
     async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peer_map.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
+        let identity_type = self.peer_map.upgrade()?.get_peer_identity_type(peer_id);
+        if identity_type.is_some() {
+            return identity_type;
+        }
+
+        // The other shared nodes of the network are neighbors without a connection. Our
+        // own network vouches for them.
+        self.global_peer_map
+            .upgrade()?
+            .list_peers_own_foreign_network(&self.network_identity)
+            .await
+            .contains(&peer_id)
+            .then_some(PeerIdentityType::SharedNode)
     }
 
     async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
