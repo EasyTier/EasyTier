@@ -423,6 +423,7 @@ fn connector_snapshots_to_api(snapshots: Vec<ManualConnectorSnapshot>) -> Vec<Co
             Connector {
                 url: Some(connector.url.into()),
                 status: status.into(),
+                priority: connector.priority,
             },
         );
     }

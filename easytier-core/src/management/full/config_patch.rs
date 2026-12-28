@@ -539,11 +539,19 @@ fn patch_mapped_listeners(config: &TomlConfig, patches: Vec<UrlPatch>) -> anyhow
     if patches.is_empty() {
         return Ok(());
     }
-    let mut current = config.get_mapped_listeners();
-    let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
+    let mut current = config.get_mapped_listener_configs();
+    let patches = patches
+        .into_iter()
+        .map(|patch| Patchable {
+            action: ConfigPatchAction::try_from(patch.action).ok(),
+            value: patch.url.map(|url| {
+                crate::config::ListenerConfig::new(url.into(), patch.priority.unwrap_or_default())
+            }),
+        })
+        .collect::<Vec<_>>();
     trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
-    config.set_mapped_listeners((!current.is_empty()).then_some(current));
+    config::patch_vec_by(&mut current, patches, |a, b| a.url == b.url);
+    config.set_mapped_listener_configs((!current.is_empty()).then_some(current));
     Ok(())
 }
 
@@ -627,7 +635,7 @@ where
                 if !instance.host_config().accepts_runtime_url(&url) {
                     continue;
                 }
-                instance.add_connector(url)?;
+                instance.add_connector_with_priority(url, patch.priority.unwrap_or_default())?;
             }
             Ok(ConfigPatchAction::Remove) => {
                 let Some(url) = patch.url.map(Into::<url::Url>::into) else {
@@ -653,6 +661,42 @@ mod tests {
     use super::*;
     use crate::config::toml::{VpnPortalClientConfig, VpnPortalConfig};
     use easytier_proto::api::manage::VpnPortalClientConfig as ClientPb;
+
+    #[test]
+    fn removing_a_mapped_listener_by_url_preserves_other_priorities() {
+        let config = TomlConfig::default();
+        let first: url::Url = "tcp://example.org:10001".parse().unwrap();
+        let second: url::Url = "tcp://example.org:10002".parse().unwrap();
+        patch_mapped_listeners(
+            &config,
+            vec![
+                UrlPatch {
+                    action: ConfigPatchAction::Add as i32,
+                    url: Some(first.clone().into()),
+                    priority: Some(10),
+                },
+                UrlPatch {
+                    action: ConfigPatchAction::Add as i32,
+                    url: Some(second.clone().into()),
+                    priority: Some(100),
+                },
+            ],
+        )
+        .unwrap();
+        patch_mapped_listeners(
+            &config,
+            vec![UrlPatch {
+                action: ConfigPatchAction::Remove as i32,
+                url: Some(first.into()),
+                priority: None,
+            }],
+        )
+        .unwrap();
+        let remaining = config.get_mapped_listener_configs();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].url, second);
+        assert_eq!(remaining[0].priority, 100);
+    }
 
     #[test]
     fn remove_port_forward_ignores_comment_but_matches_destination() {

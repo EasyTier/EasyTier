@@ -1570,6 +1570,7 @@ virtual_ip = "10.82.0.2/24"
                 connectors: vec![UrlPatch {
                     action: ConfigPatchAction::Add as i32,
                     url: Some("quic://127.0.0.1:11010".parse::<url::Url>().unwrap().into()),
+                    priority: None,
                 }],
                 ..Default::default()
             },

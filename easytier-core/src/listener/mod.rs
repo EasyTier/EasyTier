@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
+    config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig},
     events::{CoreEvent, CoreEventSink},
     socket::{SocketContext, SocketListener},
 };
@@ -69,43 +70,80 @@ where
     }
 }
 
+#[derive(Debug)]
+struct RunningListener {
+    config: ListenerConfig,
+    other_priorities: Vec<u32>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RunningListenerRegistry {
-    listeners: std::sync::Mutex<Vec<(Url, usize)>>,
+    listeners: std::sync::Mutex<Vec<RunningListener>>,
 }
 
 impl RunningListenerRegistry {
+    pub(crate) fn listener_configs(&self) -> Vec<ListenerConfig> {
+        self.listeners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|listener| listener.config.clone())
+            .collect()
+    }
+
     pub(crate) fn running_listeners(&self) -> Vec<Url> {
         self.listeners
             .lock()
             .unwrap()
             .iter()
-            .map(|(url, _)| url.clone())
+            .map(|listener| listener.config.url.clone())
             .collect()
     }
 
-    fn register(self: &Arc<Self>, url: Url) -> RunningListenerRegistration {
+    fn register(self: &Arc<Self>, url: Url, priority: u32) -> RunningListenerRegistration {
         let mut listeners = self.listeners.lock().unwrap();
-        if let Some((_, count)) = listeners.iter_mut().find(|(listener, _)| listener == &url) {
-            *count += 1;
+        if let Some(listener) = listeners.iter_mut().find(|entry| entry.config.url == url) {
+            listener
+                .other_priorities
+                .push(listener.config.priority.max(priority));
+            listener.config.priority = listener.config.priority.min(priority);
         } else {
-            listeners.push((url.clone(), 1));
+            listeners.push(RunningListener {
+                config: ListenerConfig::new(url.clone(), priority),
+                other_priorities: Vec::new(),
+            });
         }
         RunningListenerRegistration {
             registry: self.clone(),
             url,
+            priority,
         }
     }
 
-    fn unregister(&self, url: &Url) {
+    fn unregister(&self, url: &Url, priority: u32) {
         let mut listeners = self.listeners.lock().unwrap();
-        let Some(index) = listeners.iter().position(|(listener, _)| listener == url) else {
+        let Some(index) = listeners.iter().position(|entry| &entry.config.url == url) else {
             return;
         };
-        if listeners[index].1 == 1 {
+        let listener = &mut listeners[index];
+        if listener.other_priorities.is_empty() {
             listeners.remove(index);
+        } else if listener.config.priority == priority {
+            let next = listener
+                .other_priorities
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| *p)
+                .unwrap()
+                .0;
+            listener.config.priority = listener.other_priorities.swap_remove(next);
         } else {
-            listeners[index].1 -= 1;
+            let removed = listener
+                .other_priorities
+                .iter()
+                .position(|p| *p == priority)
+                .unwrap();
+            listener.other_priorities.swap_remove(removed);
         }
     }
 }
@@ -113,17 +151,22 @@ impl RunningListenerRegistry {
 struct RunningListenerRegistration {
     registry: Arc<RunningListenerRegistry>,
     url: Url,
+    priority: u32,
 }
 
 impl Drop for RunningListenerRegistration {
     fn drop(&mut self) {
-        self.registry.unregister(&self.url);
+        self.registry.unregister(&self.url, self.priority);
     }
 }
 
 impl crate::connectivity::LocalListenerUrls for RunningListenerRegistry {
     fn local_listener_urls(&self) -> Vec<Url> {
         self.running_listeners()
+    }
+
+    fn local_listener_configs(&self) -> Vec<ListenerConfig> {
+        self.listener_configs()
     }
 }
 
@@ -134,6 +177,7 @@ type ListenerCreatorArc<Accepted> =
 pub(crate) struct ListenerFactory<Accepted> {
     creator: ListenerCreatorArc<Accepted>,
     must_succeed: bool,
+    priority: u32,
 }
 
 impl<Accepted> ListenerFactory<Accepted> {
@@ -141,9 +185,17 @@ impl<Accepted> ListenerFactory<Accepted> {
     where
         C: Fn() -> Box<dyn SocketListener<Accepted = Accepted>> + Send + Sync + 'static,
     {
+        Self::new_with_priority(creator, must_succeed, DEFAULT_CONNECTION_PRIORITY)
+    }
+
+    pub(crate) fn new_with_priority<C>(creator: C, must_succeed: bool, priority: u32) -> Self
+    where
+        C: Fn() -> Box<dyn SocketListener<Accepted = Accepted>> + Send + Sync + 'static,
+    {
         Self {
             creator: Arc::new(creator),
             must_succeed,
+            priority,
         }
     }
 }
@@ -248,8 +300,18 @@ where
     where
         C: Fn() -> Box<dyn SocketListener<Accepted = Accepted>> + Send + Sync + 'static,
     {
-        self.factories
-            .push(ListenerFactory::new(creator, must_succeed));
+        self.add_listener_with_priority(creator, must_succeed, DEFAULT_CONNECTION_PRIORITY);
+    }
+
+    pub fn add_listener_with_priority<C>(&mut self, creator: C, must_succeed: bool, priority: u32)
+    where
+        C: Fn() -> Box<dyn SocketListener<Accepted = Accepted>> + Send + Sync + 'static,
+    {
+        self.factories.push(ListenerFactory::new_with_priority(
+            creator,
+            must_succeed,
+            priority,
+        ));
     }
 
     pub(crate) fn add_factory(&mut self, factory: ListenerFactory<Accepted>) {
@@ -269,7 +331,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("listener manager is one-shot and already ran"))?;
         let mut initial_listeners = Vec::with_capacity(self.factories.len());
         for factory in &self.factories {
-            initial_listeners.push(if factory.must_succeed {
+            let listener = if factory.must_succeed {
                 let listener = tokio::select! {
                     _ = self.cancel.cancelled() => {
                         anyhow::bail!("listener manager stopped during startup")
@@ -281,7 +343,8 @@ where
                 Some(listener)
             } else {
                 None
-            });
+            };
+            initial_listeners.push(listener.map(|listener| (listener, factory.priority)));
         }
         if self.cancel.is_cancelled() {
             anyhow::bail!("listener manager stopped during startup");
@@ -289,8 +352,13 @@ where
         let initial_listeners = initial_listeners
             .into_iter()
             .map(|listener| {
-                listener.map(|listener| {
-                    RegisteredListener::new(listener, self.events.clone(), self.registry.clone())
+                listener.map(|(listener, priority)| {
+                    RegisteredListener::new(
+                        listener,
+                        self.events.clone(),
+                        self.registry.clone(),
+                        priority,
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -305,7 +373,7 @@ where
         for (factory, initial_listener) in self.factories.iter().zip(initial_listeners) {
             let cancel = self.cancel.clone();
             let listener = run_listener(
-                factory.creator.clone(),
+                (factory.creator.clone(), factory.priority),
                 self.handler.clone(),
                 self.events.clone(),
                 self.registry.clone(),
@@ -353,7 +421,7 @@ where
 }
 
 async fn run_listener<Accepted, H>(
-    creator: ListenerCreatorArc<Accepted>,
+    (creator, priority): (ListenerCreatorArc<Accepted>, u32),
     handler: Arc<H>,
     events: Arc<dyn CoreEventSink>,
     registry: Arc<RunningListenerRegistry>,
@@ -373,7 +441,12 @@ async fn run_listener<Accepted, H>(
                 match listener.listen().await {
                     Ok(()) => {
                         listen_error_count = 0;
-                        RegisteredListener::new(listener, events.clone(), registry.clone())
+                        RegisteredListener::new(
+                            listener,
+                            events.clone(),
+                            registry.clone(),
+                            priority,
+                        )
                     }
                     Err(error) => {
                         listen_error_count = listen_error_count.saturating_add(1);
@@ -484,9 +557,10 @@ where
         listener: Box<dyn SocketListener<Accepted = Accepted>>,
         events: Arc<dyn CoreEventSink>,
         registry: Arc<RunningListenerRegistry>,
+        priority: u32,
     ) -> Self {
         let url = listener.local_url();
-        let registry = registry.register(url.clone());
+        let registry = registry.register(url.clone(), priority);
         events.emit(CoreEvent::ListenerAdded {
             url: url.clone(),
             connection_counter: listener.connection_counter(),
@@ -630,10 +704,21 @@ mod tests {
     fn running_listener_registry_reference_counts_duplicate_urls() {
         let registry = Arc::new(RunningListenerRegistry::default());
         let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-        let first = registry.register(url.clone());
-        let second = registry.register(url.clone());
+        let first = registry.register(url.clone(), 7);
+        assert_eq!(
+            registry.listener_configs(),
+            vec![ListenerConfig::new(url.clone(), 7)]
+        );
+        let second = registry.register(url.clone(), 3);
+        assert_eq!(
+            registry.listener_configs(),
+            vec![ListenerConfig::new(url.clone(), 3)]
+        );
         assert_eq!(registry.running_listeners(), vec![url.clone()]);
 
+        let preferred = registry.register(url.clone(), 1);
+        drop(preferred);
+        assert_eq!(registry.listener_configs()[0].priority, 3);
         drop(first);
         assert_eq!(registry.running_listeners(), vec![url.clone()]);
         drop(second);

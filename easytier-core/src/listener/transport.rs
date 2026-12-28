@@ -186,18 +186,21 @@ pub(crate) enum TransportListenerConfig {
     Ring {
         url: Url,
         must_succeed: bool,
+        priority: u32,
     },
     Tcp {
         url: Url,
         options: TcpListenOptions,
         max_pending_upgrades: Option<std::num::NonZeroUsize>,
         must_succeed: bool,
+        priority: u32,
     },
     Udp {
         url: Url,
         request: UdpSessionListenRequest,
         accept_kind: UdpSessionAcceptKind,
         must_succeed: bool,
+        priority: u32,
     },
 }
 
@@ -207,6 +210,14 @@ impl TransportListenerConfig {
             Self::Ring { must_succeed, .. }
             | Self::Tcp { must_succeed, .. }
             | Self::Udp { must_succeed, .. } => *must_succeed,
+        }
+    }
+
+    pub(crate) fn priority(&self) -> u32 {
+        match self {
+            Self::Ring { priority, .. }
+            | Self::Tcp { priority, .. }
+            | Self::Udp { priority, .. } => *priority,
         }
     }
 
@@ -622,10 +633,11 @@ where
 
         for config in configs {
             let must_succeed = config.must_succeed();
+            let priority = config.priority();
             match config {
                 TransportListenerConfig::Ring { url, .. } => {
                     let ring_registry = ring_registry.clone();
-                    manager.add_listener(
+                    manager.add_listener_with_priority(
                         move || {
                             Box::new(RingTransportListener::new(
                                 url.clone(),
@@ -633,6 +645,7 @@ where
                             ))
                         },
                         must_succeed,
+                        priority,
                     );
                 }
                 TransportListenerConfig::Tcp {
@@ -643,7 +656,7 @@ where
                 } => {
                     let host = host.clone();
                     let dns = dns.clone();
-                    manager.add_listener(
+                    manager.add_listener_with_priority(
                         move || {
                             Box::new(TcpTransportListener::new(
                                 url.clone(),
@@ -654,6 +667,7 @@ where
                             ))
                         },
                         must_succeed,
+                        priority,
                     );
                 }
                 TransportListenerConfig::Udp {
@@ -664,7 +678,7 @@ where
                 } => {
                     let host = host.clone();
                     let dns = dns.clone();
-                    manager.add_listener(
+                    manager.add_listener_with_priority(
                         move || {
                             Box::new(UdpTransportListener::new(
                                 url.clone(),
@@ -675,6 +689,7 @@ where
                             ))
                         },
                         must_succeed,
+                        priority,
                     );
                 }
             }
@@ -1512,6 +1527,7 @@ mod tests {
                     options: TcpListenOptions::manual_connect("127.0.0.1:0".parse().unwrap()),
                     max_pending_upgrades: None,
                     must_succeed: true,
+                    priority: 0,
                 },
                 TransportListenerConfig::Udp {
                     url: "udp://127.0.0.1:0".parse().unwrap(),
@@ -1520,6 +1536,7 @@ mod tests {
                     )),
                     accept_kind: UdpSessionAcceptKind::EasyTierMux,
                     must_succeed: true,
+                    priority: 0,
                 },
                 TransportListenerConfig::Udp {
                     url: "wg://127.0.0.1:0".parse().unwrap(),
@@ -1528,6 +1545,7 @@ mod tests {
                     )),
                     accept_kind: UdpSessionAcceptKind::Classified(UdpSessionProtocol::WireGuard),
                     must_succeed: true,
+                    priority: 0,
                 },
             ],
             Vec::new(),

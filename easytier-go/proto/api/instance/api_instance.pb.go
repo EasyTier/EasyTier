@@ -520,6 +520,7 @@ type PeerConnInfo struct {
 	SecureAuthLevel         peer_rpc.SecureAuthLevel  `protobuf:"varint,13,opt,name=secure_auth_level,json=secureAuthLevel,proto3,enum=peer_rpc.SecureAuthLevel" json:"secure_auth_level,omitempty"`
 	PeerIdentityType        peer_rpc.PeerIdentityType `protobuf:"varint,14,opt,name=peer_identity_type,json=peerIdentityType,proto3,enum=peer_rpc.PeerIdentityType" json:"peer_identity_type,omitempty"`
 	Fec                     *PeerConnFecStats         `protobuf:"bytes,15,opt,name=fec,proto3" json:"fec,omitempty"`
+	Priority                uint32                    `protobuf:"varint,16,opt,name=priority,proto3" json:"priority,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -657,6 +658,13 @@ func (x *PeerConnInfo) GetFec() *PeerConnFecStats {
 		return x.Fec
 	}
 	return nil
+}
+
+func (x *PeerConnInfo) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
 }
 
 type PeerInfo struct {
@@ -2028,6 +2036,7 @@ type Connector struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Url           *common.Url            `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
 	Status        ConnectorStatus        `protobuf:"varint,2,opt,name=status,proto3,enum=api.instance.ConnectorStatus" json:"status,omitempty"`
+	Priority      uint32                 `protobuf:"varint,3,opt,name=priority,proto3" json:"priority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2074,6 +2083,13 @@ func (x *Connector) GetStatus() ConnectorStatus {
 		return x.Status
 	}
 	return ConnectorStatus_CONNECTED
+}
+
+func (x *Connector) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
 }
 
 type ListConnectorRequest struct {
@@ -2167,6 +2183,7 @@ func (x *ListConnectorResponse) GetConnectors() []*Connector {
 type MappedListener struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Url           *common.Url            `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	Priority      uint32                 `protobuf:"varint,2,opt,name=priority,proto3" json:"priority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2206,6 +2223,13 @@ func (x *MappedListener) GetUrl() *common.Url {
 		return x.Url
 	}
 	return nil
+}
+
+func (x *MappedListener) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
 }
 
 type ListMappedListenerRequest struct {
@@ -4113,7 +4137,7 @@ const file_api_instance_proto_rawDesc = "" +
 	"\n" +
 	"tx_packets\x18\x04 \x01(\x04R\ttxPackets\x12\x1d\n" +
 	"\n" +
-	"latency_us\x18\x05 \x01(\x04R\tlatencyUs\"\x8e\x05\n" +
+	"latency_us\x18\x05 \x01(\x04R\tlatencyUs\"\xaa\x05\n" +
 	"\fPeerConnInfo\x12\x17\n" +
 	"\aconn_id\x18\x01 \x01(\tR\x06connId\x12\x1c\n" +
 	"\n" +
@@ -4131,7 +4155,8 @@ const file_api_instance_proto_rawDesc = "" +
 	"\x1anoise_remote_static_pubkey\x18\f \x01(\fR\x17noiseRemoteStaticPubkey\x12E\n" +
 	"\x11secure_auth_level\x18\r \x01(\x0e2\x19.peer_rpc.SecureAuthLevelR\x0fsecureAuthLevel\x12H\n" +
 	"\x12peer_identity_type\x18\x0e \x01(\x0e2\x1a.peer_rpc.PeerIdentityTypeR\x10peerIdentityType\x120\n" +
-	"\x03fec\x18\x0f \x01(\v2\x1e.api.instance.PeerConnFecStatsR\x03fec\"\xd3\x01\n" +
+	"\x03fec\x18\x0f \x01(\v2\x1e.api.instance.PeerConnFecStatsR\x03fec\x12\x1a\n" +
+	"\bpriority\x18\x10 \x01(\rR\bpriority\"\xd3\x01\n" +
 	"\bPeerInfo\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\rR\x06peerId\x120\n" +
 	"\x05conns\x18\x02 \x03(\v2\x1a.api.instance.PeerConnInfoR\x05conns\x124\n" +
@@ -4245,18 +4270,20 @@ const file_api_instance_proto_rawDesc = "" +
 	"\x1fGetForeignNetworkSummaryRequest\x12<\n" +
 	"\binstance\x18\x01 \x01(\v2 .api.instance.InstanceIdentifierR\binstance\"b\n" +
 	" GetForeignNetworkSummaryResponse\x12>\n" +
-	"\asummary\x18\x01 \x01(\v2$.peer_rpc.RouteForeignNetworkSummaryR\asummary\"a\n" +
+	"\asummary\x18\x01 \x01(\v2$.peer_rpc.RouteForeignNetworkSummaryR\asummary\"}\n" +
 	"\tConnector\x12\x1d\n" +
 	"\x03url\x18\x01 \x01(\v2\v.common.UrlR\x03url\x125\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x1d.api.instance.ConnectorStatusR\x06status\"T\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x1d.api.instance.ConnectorStatusR\x06status\x12\x1a\n" +
+	"\bpriority\x18\x03 \x01(\rR\bpriority\"T\n" +
 	"\x14ListConnectorRequest\x12<\n" +
 	"\binstance\x18\x01 \x01(\v2 .api.instance.InstanceIdentifierR\binstance\"P\n" +
 	"\x15ListConnectorResponse\x127\n" +
 	"\n" +
 	"connectors\x18\x01 \x03(\v2\x17.api.instance.ConnectorR\n" +
-	"connectors\"/\n" +
+	"connectors\"K\n" +
 	"\x0eMappedListener\x12\x1d\n" +
-	"\x03url\x18\x01 \x01(\v2\v.common.UrlR\x03url\"Y\n" +
+	"\x03url\x18\x01 \x01(\v2\v.common.UrlR\x03url\x12\x1a\n" +
+	"\bpriority\x18\x02 \x01(\rR\bpriority\"Y\n" +
 	"\x19ListMappedListenerRequest\x12<\n" +
 	"\binstance\x18\x01 \x01(\v2 .api.instance.InstanceIdentifierR\binstance\"d\n" +
 	"\x1aListMappedListenerResponse\x12F\n" +

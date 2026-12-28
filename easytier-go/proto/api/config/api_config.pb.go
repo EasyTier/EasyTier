@@ -427,6 +427,7 @@ type UrlPatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Action        ConfigPatchAction      `protobuf:"varint,1,opt,name=action,proto3,enum=api.config.ConfigPatchAction" json:"action,omitempty"`
 	Url           *common.Url            `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	Priority      *uint32                `protobuf:"varint,3,opt,name=priority,proto3,oneof" json:"priority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -473,6 +474,13 @@ func (x *UrlPatch) GetUrl() *common.Url {
 		return x.Url
 	}
 	return nil
+}
+
+func (x *UrlPatch) GetPriority() uint32 {
+	if x != nil && x.Priority != nil {
+		return *x.Priority
+	}
+	return 0
 }
 
 type AclPatch struct {
@@ -932,10 +940,12 @@ const file_api_config_proto_rawDesc = "" +
 	"\x03cfg\x18\x02 \x01(\v2\x1b.common.PortForwardConfigPbR\x03cfg\"Z\n" +
 	"\vStringPatch\x125\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1d.api.config.ConfigPatchActionR\x06action\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"`\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\x8e\x01\n" +
 	"\bUrlPatch\x125\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1d.api.config.ConfigPatchActionR\x06action\x12\x1d\n" +
-	"\x03url\x18\x02 \x01(\v2\v.common.UrlR\x03url\"\xaf\x01\n" +
+	"\x03url\x18\x02 \x01(\v2\v.common.UrlR\x03url\x12\x1f\n" +
+	"\bpriority\x18\x03 \x01(\rH\x00R\bpriority\x88\x01\x01B\v\n" +
+	"\t_priority\"\xaf\x01\n" +
 	"\bAclPatch\x12\x1f\n" +
 	"\x03acl\x18\x01 \x01(\v2\b.acl.AclH\x00R\x03acl\x88\x01\x01\x12<\n" +
 	"\rtcp_whitelist\x18\x02 \x03(\v2\x17.api.config.StringPatchR\ftcpWhitelist\x12<\n" +
@@ -1065,6 +1075,7 @@ func file_api_config_proto_init() {
 		return
 	}
 	file_api_config_proto_msgTypes[0].OneofWrappers = []any{}
+	file_api_config_proto_msgTypes[4].OneofWrappers = []any{}
 	file_api_config_proto_msgTypes[5].OneofWrappers = []any{}
 	file_api_config_proto_msgTypes[6].OneofWrappers = []any{}
 	type x struct{}

@@ -193,6 +193,8 @@ pub enum CoreConnectivityMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CoreConnectivityConfig {
     pub initial_peers: Vec<Url>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub initial_peer_priorities: std::collections::BTreeMap<Url, u32>,
     pub listeners: Option<ListenerRuntimeConfig>,
     pub runtime: CoreRuntimeConfig,
     #[serde(default, skip_serializing_if = "CoreInstanceStartupPlan::is_default")]
@@ -612,6 +614,7 @@ where
         let protected_tcp_ports = process_runtime.protected_tcp_ports();
         let CoreConnectivityConfig {
             initial_peers,
+            initial_peer_priorities,
             listeners: _,
             runtime: _,
             startup_plan,
@@ -655,9 +658,10 @@ where
                 url: listener.url,
                 socket_context,
             };
-            external_factories.push(ListenerFactory::new(
+            external_factories.push(ListenerFactory::new_with_priority(
                 move || factory.create(request.clone()),
                 listener.must_succeed,
+                listener.priority,
             ));
         }
         for request in host_listener_registrations {
@@ -722,7 +726,11 @@ where
                 events.clone(),
             );
             for url in initial_peers {
-                manual.add_connector(url)?;
+                let priority = initial_peer_priorities
+                    .get(&url)
+                    .copied()
+                    .unwrap_or_default();
+                manual.add_connector_with_priority(url, priority)?;
             }
             Some(manual)
         } else {

@@ -30,10 +30,14 @@ where
     }
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
+        self.add_connector_with_priority(url, 0)
+    }
+
+    pub fn add_connector_with_priority(&self, url: Url, priority: u32) -> anyhow::Result<()> {
         self.manual
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("inbound-only connectivity has no outbound connectors"))?
-            .add_connector(url)
+            .add_connector_with_priority(url, priority)
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {

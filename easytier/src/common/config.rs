@@ -13,6 +13,7 @@ pub use easytier_core::config::api_input::{
     NetworkConfig, NetworkConfigExt, NetworkingMethod, add_proxy_network_to_config,
 };
 pub use easytier_core::config::toml::*;
+pub use easytier_core::config::{DEFAULT_CONNECTION_PRIORITY, ListenerConfig};
 
 #[cfg(feature = "management")]
 use crate::common::env_parser;

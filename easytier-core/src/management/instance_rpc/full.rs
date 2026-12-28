@@ -132,10 +132,11 @@ where
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
         Ok(ListMappedListenerResponse {
             mappedlisteners: config
-                .get_mapped_listeners()
+                .get_mapped_listener_configs()
                 .into_iter()
-                .map(|url| MappedListener {
-                    url: Some(url.into()),
+                .map(|listener| MappedListener {
+                    url: Some(listener.url.into()),
+                    priority: listener.priority,
                 })
                 .collect(),
         })

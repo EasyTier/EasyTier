@@ -293,11 +293,11 @@ impl CoreInstanceConfig {
 
         let tcp_bind = TcpBindOptions::default().with_context(socket_context.clone());
         let udp_bind = UdpBindOptions::direct_connect().with_context(socket_context.clone());
-        let listeners = Some(ListenerRuntimeConfig::new(
+        let listeners = Some(ListenerRuntimeConfig::new_with_configs(
             config
-                .get_listener_uris()
+                .get_listener_configs()
                 .into_iter()
-                .filter(|url| host.accepts_runtime_url(url))
+                .filter(|listener| host.accepts_runtime_url(&listener.url))
                 .collect(),
             flags.enable_ipv6,
             socket_context.clone(),
@@ -398,6 +398,11 @@ impl CoreInstanceConfig {
                         .collect(),
                 }),
             connectivity: CoreConnectivityConfig {
+                initial_peer_priorities: peers
+                    .iter()
+                    .filter(|peer| peer.priority != 0 && peer.uri.scheme() != "derp")
+                    .map(|peer| (peer.uri.clone(), peer.priority))
+                    .collect(),
                 initial_peers: peers
                     .into_iter()
                     .map(|peer| peer.uri)
@@ -649,6 +654,7 @@ listeners = ["tcp://0.0.0.0:11010"]
 
 [[peer]]
 uri = "tcp://127.0.0.1:11010"
+priority = 100
 
 [network_identity]
 network_name = "portable"
@@ -682,6 +688,11 @@ disable_p2p = true
             normalized.peer.snapshot.runtime.core.node.network_name,
             "portable"
         );
+        assert_eq!(
+            normalized.connectivity.initial_peer_priorities
+                [&normalized.connectivity.initial_peers[0]],
+            100
+        );
         assert_eq!(normalized.connectivity.initial_peers.len(), 1);
         assert_eq!(
             normalized
@@ -689,7 +700,7 @@ disable_p2p = true
                 .listeners
                 .as_ref()
                 .unwrap()
-                .urls
+                .listeners
                 .len(),
             1
         );
@@ -813,7 +824,7 @@ data_compress_algo = "Zstd"
                 .listeners
                 .as_ref()
                 .unwrap()
-                .urls
+                .listeners
                 .len(),
             1
         );

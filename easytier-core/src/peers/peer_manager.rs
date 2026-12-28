@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::{
     config::{
-        P2pPolicyFlags, PeerId, ProxyNetworkConfig,
+        DEFAULT_CONNECTION_PRIORITY, P2pPolicyFlags, PeerId, ProxyNetworkConfig,
         peers::{
             AclRuleConfig, HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig,
             PeerRuntimeSnapshot,
@@ -53,6 +53,7 @@ use super::{
     PeerPacketFilter, PeerPacketFilterResult, PeerPacketIngress,
     acl::AclFilter,
     conn::{
+        peer::Peer,
         peer_conn::{PeerConn, PeerConnId},
         peer_map::{PeerMap, direct_peer_info},
         peer_session::{ADMISSION_TIMEOUT, PeerSessionStore},
@@ -1606,6 +1607,28 @@ impl PeerManagerCore {
         }
     }
 
+    fn get_peer_by_id(&self, peer_id: PeerId) -> Option<Arc<Peer>> {
+        self.peers.get_peer_by_id(peer_id).or_else(|| {
+            self.foreign_network_client
+                .get_peer_map()
+                .get_peer_by_id(peer_id)
+        })
+    }
+
+    pub(crate) fn has_directly_connected_conn_with_priority_at_most(
+        &self,
+        peer_id: PeerId,
+        priority: u32,
+    ) -> bool {
+        self.get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.has_directly_connected_conn_with_priority_at_most(priority))
+    }
+
+    pub(crate) fn has_conn_with_priority_at_most(&self, peer_id: PeerId, priority: u32) -> bool {
+        self.get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.has_conn_with_priority_at_most(priority))
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1620,8 +1643,29 @@ impl PeerManagerCore {
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
     ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_client_tunnel_with_peer_id_hint_and_priority(
+            tunnel,
+            origin,
+            peer_id_hint,
+            DEFAULT_CONNECTION_PRIORITY,
+        )
+        .await
+    }
+
+    pub(crate) async fn add_client_tunnel_with_peer_id_hint_and_priority(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+        priority: u32,
+    ) -> Result<(PeerId, PeerConnId), Error> {
         self.peer_connection_admission
-            .add_client_tunnel_with_peer_id_hint(tunnel, origin, peer_id_hint)
+            .add_client_tunnel_with_peer_id_hint_and_priority(
+                tunnel,
+                origin,
+                peer_id_hint,
+                priority,
+            )
             .await
     }
 
@@ -2024,15 +2068,16 @@ impl PeerConnectionAdmission {
         }
     }
 
-    pub async fn add_client_tunnel_with_peer_id_hint(
+    pub async fn add_client_tunnel_with_peer_id_hint_and_priority(
         &self,
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
+        priority: u32,
     ) -> Result<(PeerId, PeerConnId), Error> {
         crate::foundation::time::timeout(
             ADMISSION_TIMEOUT,
-            self.admit_client(tunnel, origin, peer_id_hint),
+            self.admit_client(tunnel, origin, peer_id_hint, priority),
         )
         .await?
     }
@@ -2042,6 +2087,7 @@ impl PeerConnectionAdmission {
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
+        priority: u32,
     ) -> Result<(PeerId, PeerConnId), Error> {
         let mut peer = PeerConn::new_with_peer_id_hint_and_origin(
             self.my_peer_id,
@@ -2051,6 +2097,7 @@ impl PeerConnectionAdmission {
             self.peer_session_store.clone(),
             origin,
         );
+        peer.set_priority(priority);
         peer.do_handshake_as_client().await?;
         let conn_id = peer.get_conn_id();
         let peer_id = peer.get_peer_id();
