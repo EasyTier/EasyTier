@@ -859,13 +859,17 @@ impl NetworkOptions {
 
             let existing = cfg.get_vpn_portal_config();
             let wireguard_listen = match self.vpn_portal.as_deref() {
-                Some(value) => Self::parse_vpn_portal_listener(value)?,
-                None => existing
-                    .as_ref()
-                    .map(|portal| portal.wireguard_listen)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("--vpn-portal is required when no vpn_portal_config exists")
-                    })?,
+                Some(value) => Some(Self::parse_vpn_portal_listener(value)?),
+                None => Some(
+                    existing
+                        .as_ref()
+                        .and_then(|portal| portal.wireguard_listen)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--vpn-portal is required when no vpn_portal_config exists"
+                            )
+                        })?,
+                ),
             };
             let wireguard_private_key = self
                 .vpn_portal_private_key
@@ -876,6 +880,9 @@ impl NetworkOptions {
             } else {
                 existing.as_ref().and_then(|portal| portal.enabled)
             };
+            let external_clients = existing
+                .as_ref()
+                .map_or_else(Vec::new, |portal| portal.external_clients.clone());
             let clients = if self.vpn_portal_clients.is_empty() {
                 existing.map_or_else(Vec::new, |portal| portal.clients)
             } else {
@@ -887,6 +894,7 @@ impl NetworkOptions {
                 wireguard_listen,
                 wireguard_private_key,
                 clients,
+                external_clients,
             });
         }
 

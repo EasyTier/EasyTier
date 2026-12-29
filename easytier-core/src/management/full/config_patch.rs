@@ -4,6 +4,7 @@ use anyhow::Context as _;
 use easytier_proto::api::config::{
     self, AclPatch, ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, Patchable,
     PortForwardPatch, ProxyNetworkPatch, RoutePatch, UrlPatch, VpnPortalClientPatch,
+    WireGuardClientPatch,
 };
 use easytier_proto::common::FlagsPatch;
 use optionize::Optionized as _;
@@ -165,6 +166,36 @@ where
                         return Err(error.context(format!(
                             "failed to restore durable configuration after VPN portal update: \
                              {rollback_error:#}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+            #[cfg(not(feature = "vpn-portal"))]
+            {
+                let _ = normalized;
+            }
+            config.replace_from_snapshot(&candidate);
+        }
+
+        if let Some(wg_patch) = patch.wireguard_client {
+            let previous = config.detached_snapshot();
+            apply_wireguard_client_patch(&candidate, wg_patch)?;
+            let normalized = validate_candidate(instance, &candidate)?;
+            persist_candidate_if_changed(instance, &config, &candidate, persistence).await?;
+            #[cfg(feature = "vpn-portal")]
+            {
+                if let Err(error) = instance
+                    .update_wireguard_clients(normalized.wireguard_clients.clone())
+                    .await
+                {
+                    if let Some(persistence) = persistence
+                        && let Err(rollback_error) =
+                            persistence.persist(instance.instance_id(), &previous).await
+                    {
+                        return Err(error.context(format!(
+                            "failed to restore durable configuration after WireGuard client \
+                             update: {rollback_error:#}"
                         )));
                     }
                     return Err(error);
@@ -626,6 +657,83 @@ pub(super) fn apply_vpn_portal_client_patches(
     Ok(())
 }
 
+/// Applies an outbound WireGuard client patch to the candidate TOML model.
+pub(super) fn apply_wireguard_client_patch(
+    config: &TomlConfig,
+    patch: WireGuardClientPatch,
+) -> anyhow::Result<()> {
+    match ConfigPatchAction::try_from(patch.action) {
+        Ok(ConfigPatchAction::Add) => {
+            let wg = patch
+                .config
+                .ok_or_else(|| anyhow::anyhow!("WireGuard client add patch missing config"))?;
+            let parsed = crate::config::api_input::parse_manage_wireguard_client(&wg, true)?;
+            let mut current = config.get_wireguard_client_configs();
+            if let Some(parsed) = parsed {
+                let target_name = parsed.normalized_name().to_owned();
+                if let Some(existing) = current
+                    .iter_mut()
+                    .find(|item| item.normalized_name() == target_name)
+                {
+                    *existing = parsed;
+                } else {
+                    current.push(parsed);
+                }
+                crate::config::wireguard_client::validate_wireguard_clients(&current)?;
+                config.set_wireguard_client_configs(current);
+            } else {
+                let target_name = if !patch.name.trim().is_empty() {
+                    patch.name.trim().to_owned()
+                } else if !wg.name.trim().is_empty() {
+                    wg.name.trim().to_owned()
+                } else {
+                    crate::config::wireguard_client::DEFAULT_WIREGUARD_CLIENT_NAME.to_owned()
+                };
+                current.retain(|item| item.normalized_name() != target_name);
+                config.set_wireguard_client_configs(current);
+            }
+        }
+        Ok(ConfigPatchAction::Remove) => {
+            let target_name = if !patch.name.trim().is_empty() {
+                Some(patch.name.trim().to_owned())
+            } else {
+                patch
+                    .config
+                    .as_ref()
+                    .map(|wg| wg.name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+            };
+            let mut current = config.get_wireguard_client_configs();
+            if let Some(name) = target_name {
+                let before = current.len();
+                current.retain(|item| item.normalized_name() != name);
+                if current.len() == before {
+                    anyhow::bail!("WireGuard client not found: {name}");
+                }
+            } else if current.len() <= 1 {
+                current.clear();
+            } else {
+                let before = current.len();
+                current.retain(|item| {
+                    item.normalized_name()
+                        != crate::config::wireguard_client::DEFAULT_WIREGUARD_CLIENT_NAME
+                });
+                if current.len() == before {
+                    anyhow::bail!("WireGuard client remove patch missing name");
+                }
+            }
+            config.set_wireguard_client_configs(current);
+        }
+        Ok(ConfigPatchAction::Clear) => {
+            config.set_wireguard_client_configs(Vec::new());
+        }
+        Err(_) => {
+            anyhow::bail!("invalid WireGuard client patch action: {}", patch.action);
+        }
+    }
+    Ok(())
+}
+
 fn patch_connectors<H>(instance: &CoreInstance<H>, patches: Vec<UrlPatch>) -> anyhow::Result<()>
 where
     H: CoreInstanceHost,
@@ -701,13 +809,14 @@ mod tests {
         let config = TomlConfig::default();
         config.set_vpn_portal_config(VpnPortalConfig {
             enabled: None,
-            wireguard_listen: "0.0.0.0:51820".parse().unwrap(),
+            wireguard_listen: Some("0.0.0.0:51820".parse().unwrap()),
             wireguard_private_key: None,
             clients: vec![VpnPortalClientConfig {
                 name: "alice".to_owned(),
                 virtual_ip: "10.0.0.2/24".parse().unwrap(),
                 groups: Vec::new(),
             }],
+            external_clients: Vec::new(),
         });
         config
     }

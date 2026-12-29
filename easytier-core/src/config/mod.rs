@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod peers;
 pub mod runtime;
 pub mod toml;
+pub mod wireguard_client;
 
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;

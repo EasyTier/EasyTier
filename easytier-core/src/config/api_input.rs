@@ -16,7 +16,7 @@ use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
         ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, PortForwardRule,
-        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig,
+        TomlConfigLoader, VpnPortalClientConfig, VpnPortalConfig, WireGuardClientConfig,
     },
 };
 
@@ -410,14 +410,38 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         if let Some(vpn_config) = &self.vpn_portal_config {
-            cfg.set_vpn_portal_config(VpnPortalConfig {
-                enabled: vpn_config.enabled,
-                wireguard_listen: vpn_config.wireguard_listen.parse().with_context(|| {
+            let listen_raw = vpn_config.wireguard_listen.trim();
+            let wireguard_listen = if listen_raw.is_empty() {
+                None
+            } else {
+                Some(listen_raw.parse().with_context(|| {
                     format!(
                         "failed to parse vpn portal wireguard listen address: {}",
                         vpn_config.wireguard_listen
                     )
-                })?,
+                })?)
+            };
+            let portal_enabled = vpn_config.enabled != Some(false);
+            let mut external_clients: Vec<WireGuardClientConfig> = Vec::new();
+            for wg in &vpn_config.external_clients {
+                if let Some(parsed) = parse_manage_wireguard_client(wg, portal_enabled)? {
+                    if let Some(existing) = external_clients
+                        .iter_mut()
+                        .find(|item| item.name == parsed.name)
+                    {
+                        *existing = parsed;
+                    } else {
+                        external_clients.push(parsed);
+                    }
+                }
+            }
+            if portal_enabled && !external_clients.is_empty() {
+                crate::config::wireguard_client::validate_wireguard_clients(&external_clients)
+                    .context("failed to validate [vpn_portal_config.external_clients] config")?;
+            }
+            cfg.set_vpn_portal_config(VpnPortalConfig {
+                enabled: vpn_config.enabled,
+                wireguard_listen,
                 wireguard_private_key: vpn_config.wireguard_private_key.clone(),
                 clients: vpn_config
                     .clients
@@ -435,6 +459,7 @@ impl NetworkConfigExt for NetworkConfig {
                         })
                     })
                     .collect::<Result<Vec<_>, anyhow::Error>>()?,
+                external_clients,
             });
         }
 
@@ -667,7 +692,10 @@ impl NetworkConfigExt for NetworkConfig {
         if let Some(vpn_config) = config.get_vpn_portal_config() {
             result.vpn_portal_config = Some(manage::VpnPortalConfig {
                 enabled: vpn_config.enabled,
-                wireguard_listen: vpn_config.wireguard_listen.to_string(),
+                wireguard_listen: vpn_config
+                    .wireguard_listen
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_default(),
                 wireguard_private_key: vpn_config.wireguard_private_key,
                 clients: vpn_config
                     .clients
@@ -677,6 +705,11 @@ impl NetworkConfigExt for NetworkConfig {
                         virtual_ip: client.virtual_ip.to_string(),
                         groups: client.groups,
                     })
+                    .collect(),
+                external_clients: vpn_config
+                    .external_clients
+                    .into_iter()
+                    .map(wireguard_client_to_manage)
                     .collect(),
             });
         }
@@ -714,6 +747,116 @@ impl NetworkConfigExt for NetworkConfig {
         result.acl = config.get_acl();
 
         Ok(result)
+    }
+}
+
+pub(crate) fn parse_manage_wireguard_client(
+    wg_client: &manage::WireGuardClientConfig,
+    portal_enabled: bool,
+) -> anyhow::Result<Option<WireGuardClientConfig>> {
+    let is_enabled = wg_client.enabled != Some(false);
+    let address_raw = wg_client.address.trim();
+    let has_any_field = !wg_client.private_key.trim().is_empty()
+        || !address_raw.is_empty()
+        || !wg_client.peer_public_key.trim().is_empty()
+        || wg_client
+            .preshared_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        || !wg_client.endpoint.trim().is_empty()
+        || wg_client.allowed_ips.iter().any(|ip| !ip.trim().is_empty())
+        || wg_client.persistent_keepalive.is_some()
+        || wg_client.mtu.is_some();
+
+    if !is_enabled && !has_any_field {
+        return Ok(None);
+    }
+
+    let address = address_raw.parse().with_context(|| {
+        format!(
+            "failed to parse wireguard client address: {}",
+            wg_client.address
+        )
+    })?;
+    let allowed_ips = wg_client
+        .allowed_ips
+        .iter()
+        .map(|cidr| cidr.trim())
+        .filter(|cidr| !cidr.is_empty())
+        .map(|cidr| {
+            cidr.parse().with_context(|| {
+                format!("failed to parse wireguard client allowed_ips entry: {cidr}")
+            })
+        })
+        .collect::<Result<Vec<_>, anyhow::Error>>()?;
+    let persistent_keepalive = wg_client
+        .persistent_keepalive
+        .map(|value| {
+            u16::try_from(value).with_context(|| {
+                format!("wireguard client persistent_keepalive out of range: {value}")
+            })
+        })
+        .transpose()?;
+    let mtu = wg_client
+        .mtu
+        .map(|value| {
+            u16::try_from(value)
+                .with_context(|| format!("wireguard client mtu out of range: {value}"))
+        })
+        .transpose()?;
+    let preshared_key = wg_client
+        .preshared_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+
+    let parsed = WireGuardClientConfig {
+        name: {
+            let trimmed = wg_client.name.trim();
+            if trimmed.is_empty() {
+                crate::config::wireguard_client::DEFAULT_WIREGUARD_CLIENT_NAME.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        },
+        enabled: wg_client.enabled,
+        private_key: wg_client.private_key.trim().to_owned(),
+        address,
+        peer_public_key: wg_client.peer_public_key.trim().to_owned(),
+        preshared_key,
+        endpoint: wg_client.endpoint.trim().to_owned(),
+        allowed_ips,
+        persistent_keepalive,
+        mtu,
+    };
+    if portal_enabled && parsed.is_enabled() {
+        parsed
+            .validate()
+            .context("failed to validate [vpn_portal_config.client] config")?;
+    }
+    Ok(Some(parsed))
+}
+
+pub(crate) fn wireguard_client_to_manage(
+    wg_client: WireGuardClientConfig,
+) -> manage::WireGuardClientConfig {
+    let name = wg_client.normalized_name();
+    manage::WireGuardClientConfig {
+        name,
+        enabled: wg_client.enabled,
+        private_key: wg_client.private_key,
+        address: wg_client.address.to_string(),
+        peer_public_key: wg_client.peer_public_key,
+        preshared_key: wg_client.preshared_key,
+        endpoint: wg_client.endpoint,
+        allowed_ips: wg_client
+            .allowed_ips
+            .into_iter()
+            .map(|cidr| cidr.to_string())
+            .collect(),
+        persistent_keepalive: wg_client.persistent_keepalive.map(u32::from),
+        mtu: wg_client.mtu.map(u32::from),
     }
 }
 
@@ -949,6 +1092,7 @@ records = [
                 virtual_ip: "10.144.144.10/16".to_owned(),
                 groups: vec!["staff".to_owned()],
             }],
+            external_clients: Vec::new(),
         }
     }
 
@@ -1237,7 +1381,10 @@ records = [
 
         let config = input.gen_config().unwrap();
         let portal = config.get_vpn_portal_config().unwrap();
-        assert_eq!(portal.wireguard_listen, "0.0.0.0:51820".parse().unwrap());
+        assert_eq!(
+            portal.wireguard_listen,
+            Some("0.0.0.0:51820".parse().unwrap())
+        );
         assert_eq!(
             portal.wireguard_private_key.as_deref(),
             Some("server-private-key")
@@ -1275,6 +1422,103 @@ records = [
         restored.set_vpn_portal_config(portal);
         let runtime = crate::instance::CoreInstanceConfig::from_toml(&restored).unwrap();
         assert_eq!(runtime.vpn_portal.unwrap().clients[0].name, "alice");
+    }
+
+    #[test]
+    fn wireguard_client_api_config_round_trips_through_toml_model() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+        let client_secret = x25519_dalek::StaticSecret::from([15u8; 32]);
+        let server_secret = x25519_dalek::StaticSecret::from([27u8; 32]);
+        let server_public = x25519_dalek::PublicKey::from(&server_secret);
+
+        let wg_client = manage::WireGuardClientConfig {
+            name: "office".to_owned(),
+            enabled: Some(true),
+            private_key: BASE64_STANDARD.encode(client_secret.to_bytes()),
+            address: "10.8.0.2/24".to_owned(),
+            peer_public_key: BASE64_STANDARD.encode(server_public.as_bytes()),
+            preshared_key: Some(BASE64_STANDARD.encode([3u8; 32])),
+            endpoint: "wg.example.com:51820".to_owned(),
+            allowed_ips: vec!["10.8.0.1/32".to_owned(), "192.168.50.0/24".to_owned()],
+            persistent_keepalive: Some(25),
+            mtu: Some(1380),
+        };
+        let input = NetworkConfig {
+            vpn_portal_config: Some(manage::VpnPortalConfig {
+                enabled: Some(true),
+                wireguard_listen: String::new(),
+                wireguard_private_key: None,
+                clients: Vec::new(),
+                external_clients: vec![wg_client.clone()],
+            }),
+            ..standalone_config()
+        };
+
+        let config = input.gen_config().unwrap();
+        let parsed = config.get_wireguard_client_configs().pop().unwrap();
+        assert!(parsed.is_enabled());
+        assert_eq!(parsed.name, "office");
+        assert_eq!(parsed.address.to_string(), "10.8.0.2/24");
+        assert_eq!(parsed.endpoint, "wg.example.com:51820");
+        assert_eq!(parsed.persistent_keepalive, Some(25));
+        assert_eq!(parsed.mtu, Some(1380));
+
+        let output = NetworkConfig::new_from_config(&config).unwrap();
+        let expected = manage::WireGuardClientConfig {
+            allowed_ips: vec!["10.8.0.1".to_owned(), "192.168.50.0/24".to_owned()],
+            ..wg_client
+        };
+        assert_eq!(
+            output
+                .vpn_portal_config
+                .as_ref()
+                .map(|p| p.external_clients.clone()),
+            Some(vec![expected])
+        );
+        assert_eq!(
+            output.gen_config().unwrap().get_wireguard_client_configs(),
+            vec![parsed]
+        );
+    }
+
+    #[test]
+    fn disabled_empty_wireguard_client_is_omitted_and_invalid_enabled_is_rejected() {
+        let disabled_empty = NetworkConfig {
+            vpn_portal_config: Some(manage::VpnPortalConfig {
+                enabled: Some(true),
+                wireguard_listen: String::new(),
+                wireguard_private_key: None,
+                clients: Vec::new(),
+                external_clients: vec![manage::WireGuardClientConfig {
+                    enabled: Some(false),
+                    ..Default::default()
+                }],
+            }),
+            ..standalone_config()
+        };
+        let config = disabled_empty.gen_config().unwrap();
+        assert!(config.get_wireguard_client_configs().is_empty());
+
+        let invalid_enabled = NetworkConfig {
+            vpn_portal_config: Some(manage::VpnPortalConfig {
+                enabled: Some(true),
+                wireguard_listen: String::new(),
+                wireguard_private_key: None,
+                clients: Vec::new(),
+                external_clients: vec![manage::WireGuardClientConfig {
+                    enabled: Some(true),
+                    address: "10.8.0.2/24".to_owned(),
+                    private_key: "bad-key".to_owned(),
+                    peer_public_key: "bad-peer".to_owned(),
+                    endpoint: "wg.example.com:51820".to_owned(),
+                    allowed_ips: vec!["10.8.0.1/32".to_owned()],
+                    ..Default::default()
+                }],
+            }),
+            ..standalone_config()
+        };
+        assert!(invalid_enabled.gen_config().is_err());
     }
 
     #[test]

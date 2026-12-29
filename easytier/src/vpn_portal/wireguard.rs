@@ -330,14 +330,17 @@ impl PortalHost for WireGuardPortalHost {
             .setup
             .as_ref()
             .map_err(|error| anyhow::anyhow!(error.clone()))?;
+        let wireguard_listen = self
+            .config
+            .wireguard_listen
+            .ok_or_else(|| anyhow::anyhow!("WireGuard VPN portal listen address is not set"))?;
         let primary = self
-            .bind_socket(self.config.wireguard_listen, false)
+            .bind_socket(wireguard_listen, false)
             .await
             .context("failed to bind WireGuard VPN portal")?;
         let local = primary.options.local_addr.unwrap();
         let mut sockets = vec![primary];
-        if let Some(v6_address) =
-            secondary_ipv6_bind_address(self.config.wireguard_listen, local.port())
+        if let Some(v6_address) = secondary_ipv6_bind_address(wireguard_listen, local.port())
             && let Ok(v6) = self.bind_socket(v6_address, true).await
         {
             sockets.push(v6);
@@ -515,9 +518,10 @@ mod tests {
         let key = [9; 32];
         let config = VpnPortalConfig {
             enabled: None,
-            wireguard_listen: "127.0.0.1:51820".parse().unwrap(),
+            wireguard_listen: Some("127.0.0.1:51820".parse().unwrap()),
             wireguard_private_key: Some(BASE64_STANDARD.encode(key)),
             clients: Vec::new(),
+            external_clients: Vec::new(),
         };
         assert_eq!(portal_master_and_server_key(&config).unwrap(), (key, key));
     }
@@ -526,9 +530,10 @@ mod tests {
     fn portal_key_has_no_network_secret_fallback() {
         let config = VpnPortalConfig {
             enabled: None,
-            wireguard_listen: "127.0.0.1:51820".parse().unwrap(),
+            wireguard_listen: Some("127.0.0.1:51820".parse().unwrap()),
             wireguard_private_key: None,
             clients: Vec::new(),
+            external_clients: Vec::new(),
         };
         assert!(
             portal_master_and_server_key(&config)

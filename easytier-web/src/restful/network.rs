@@ -7,7 +7,7 @@ use axum::{Extension, Json, Router, extract::State, routing::get};
 use easytier::common::config::{
     ConfigSource as RuntimeConfigSource, NetworkConfig, config_source_from_rpc,
 };
-use easytier::proto::api::config::VpnPortalClientPatch;
+use easytier::proto::api::config::{VpnPortalClientPatch, WireGuardClientPatch};
 use easytier::proto::common::Void;
 use easytier::proto::{api::manage::*, web::*};
 use easytier_core::management::remote_client::{
@@ -103,6 +103,11 @@ struct SaveNetworkJsonReq {
 #[derive(Debug, serde::Deserialize)]
 struct PatchVpnPortalClientsJsonReq {
     patches: Vec<VpnPortalClientPatch>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PatchWireGuardClientJsonReq {
+    patch: WireGuardClientPatch,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -687,6 +692,29 @@ impl NetworkApi {
         result.map_err(convert_error)
     }
 
+    async fn handle_patch_wireguard_client(
+        auth_session: AuthSession,
+        State(client_mgr): AppState,
+        Extension(network_service): Extension<Arc<CentralNetworkService>>,
+        Path((machine_id, inst_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+        Json(payload): Json<PatchWireGuardClientJsonReq>,
+    ) -> Result<(), HttpHandleError> {
+        let user_id = super::authed_user_id(&auth_session).await?;
+        let _mutation = network_service.lock_mutations().await;
+        ensure_direct_mutation_allowed(&network_service, user_id, machine_id, inst_id, None)
+            .await?;
+        client_mgr
+            .invalidate_applied_config_revision(user_id, machine_id)
+            .await;
+        let result = client_mgr
+            .handle_patch_wireguard_client((user_id, machine_id), inst_id, payload.patch)
+            .await;
+        client_mgr
+            .invalidate_applied_config_revision(user_id, machine_id)
+            .await;
+        result.map_err(convert_error)
+    }
+
     // --- Token-authenticated machine-scoped handlers (no AuthSession) ---
 
     async fn handle_run_network_instance_internal(
@@ -875,6 +903,10 @@ impl NetworkApi {
             .route(
                 "/api/v1/machines/{machine-id}/networks/{inst-id}/vpn-portal-clients",
                 axum::routing::patch(Self::handle_patch_vpn_portal_clients),
+            )
+            .route(
+                "/api/v1/machines/{machine-id}/networks/{inst-id}/wireguard-client",
+                axum::routing::patch(Self::handle_patch_wireguard_client),
             )
             .route(
                 "/api/v1/machines/{machine-id}/networks/metas",

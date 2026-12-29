@@ -11,6 +11,7 @@ export function createVpnPortalConfig(): VpnPortalConfig {
     wireguard_listen: '0.0.0.0:22022',
     wireguard_private_key: btoa(String.fromCharCode(...key)),
     clients: [],
+    external_clients: [],
   }
 }
 

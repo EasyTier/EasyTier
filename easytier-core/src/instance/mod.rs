@@ -86,6 +86,7 @@ use crate::{
     socket::{tcp::VirtualTcpSocketFactory, udp::VirtualUdpSocketFactory},
 };
 
+use crate::config::wireguard_client::WireGuardClientConfig;
 use crate::gateway::proxy::cidr_table::{ProxyCidrSnapshot, ProxyCidrTable};
 #[cfg(feature = "proxy-packet")]
 use crate::gateway::proxy::icmp_host::IcmpProxyHost;
@@ -94,6 +95,10 @@ use crate::gateway::proxy::wrapped_transport::WrappedTransportEngines;
 #[cfg(feature = "vpn-portal")]
 use crate::gateway::vpn_portal::PortalHost;
 use crate::gateway::vpn_portal::PortalRuntimeConfig;
+#[cfg(feature = "vpn-portal")]
+use crate::gateway::wg_client::{
+    WireGuardBridgeModule, WireGuardBridgeStatus, WireGuardClientHost,
+};
 
 #[cfg(feature = "public-ipv6-provider")]
 use crate::peers::public_ipv6::provider::PublicIpv6ProviderPlatform;
@@ -212,6 +217,8 @@ pub struct CoreInstanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_portal: Option<PortalRuntimeConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireguard_clients: Vec<WireGuardClientConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_credentials: Vec<crate::config::toml::ManagedCredentialConfig>,
 }
 
@@ -327,6 +334,8 @@ where
     pub public_ipv6_provider: Option<Arc<dyn PublicIpv6ProviderPlatform>>,
     #[cfg(feature = "vpn-portal")]
     pub vpn_portal: Option<Arc<dyn PortalHost>>,
+    #[cfg(feature = "vpn-portal")]
+    pub wireguard_client: Option<Arc<dyn WireGuardClientHost>>,
 }
 
 impl<H> CoreHostAdapters<H>
@@ -385,6 +394,8 @@ where
             public_ipv6_provider: None,
             #[cfg(feature = "vpn-portal")]
             vpn_portal: None,
+            #[cfg(feature = "vpn-portal")]
+            wireguard_client: None,
         }
     }
 }
@@ -448,6 +459,8 @@ where
     public_ipv6_provider: PublicIpv6ProviderRuntime,
     #[cfg(feature = "vpn-portal")]
     vpn_portal: Arc<PortalModule>,
+    #[cfg(feature = "vpn-portal")]
+    wireguard_bridge: Arc<WireGuardBridgeModule>,
     #[cfg(feature = "proxy-packet")]
     pub(super) startup_plan: CoreInstanceStartupPlan,
     pub(super) runtime_config: CoreRuntimeConfigStore,
@@ -511,6 +524,8 @@ where
         let instance_name = config.instance_name;
         #[cfg(feature = "vpn-portal")]
         let vpn_portal_config = config.vpn_portal.clone();
+        #[cfg(feature = "vpn-portal")]
+        let wireguard_client_configs = config.wireguard_clients.clone();
         let (packet_tx, packet_rx) = host_packet_channel();
         let runtime_config = CoreRuntimeConfigStore::new(
             config.connectivity.runtime.clone(),
@@ -599,6 +614,8 @@ where
             public_ipv6_provider,
             #[cfg(feature = "vpn-portal")]
             vpn_portal,
+            #[cfg(feature = "vpn-portal")]
+            wireguard_client,
         } = adapters;
         let host_listener_registrations = if connectivity_mode == CoreConnectivityMode::OutboundOnly
         {
@@ -851,6 +868,13 @@ where
             vpn_portal,
             events.clone(),
         )?;
+        #[cfg(feature = "vpn-portal")]
+        let wireguard_bridge = WireGuardBridgeModule::new(
+            peer_manager.clone(),
+            runtime_config.clone(),
+            wireguard_client_configs,
+            wireguard_client,
+        )?;
         #[cfg(feature = "proxy-cidr-monitor")]
         let proxy_cidr_monitor =
             ProxyCidrMonitorRuntime::new(proxy_cidr_monitor_enabled, events.clone());
@@ -907,6 +931,8 @@ where
             public_ipv6_provider,
             #[cfg(feature = "vpn-portal")]
             vpn_portal,
+            #[cfg(feature = "vpn-portal")]
+            wireguard_bridge,
             #[cfg(feature = "proxy-packet")]
             startup_plan,
             runtime_config,
@@ -923,6 +949,12 @@ where
     /// regular listener path, such as the shared Web listener.
     pub fn peer_manager(&self) -> &Arc<PeerManagerCore> {
         &self.peer_manager
+    }
+
+    /// Returns status snapshots for all running external WireGuard client bridges.
+    #[cfg(feature = "vpn-portal")]
+    pub fn wireguard_bridge_statuses(&self) -> Vec<WireGuardBridgeStatus> {
+        self.wireguard_bridge.statuses()
     }
 
     fn set_state(&self, state: CoreInstanceState) {

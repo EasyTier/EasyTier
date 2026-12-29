@@ -152,6 +152,8 @@ fn build_attached_services(
     credential_peer: bool,
 ) -> CoreRuntimeConfig {
     let mut services = network.clone();
+    services.wg_bridge_advertised_cidrs.clear();
+    services.wg_bridge_local_tun_cidrs.clear();
     if credential_peer {
         services.acl = services.acl.for_credential_peer();
     }

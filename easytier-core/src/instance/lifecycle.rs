@@ -163,6 +163,8 @@ where
             .await;
         #[cfg(feature = "vpn-portal")]
         self.vpn_portal.start().await?;
+        #[cfg(feature = "vpn-portal")]
+        self.wireguard_bridge.start().await?;
         #[cfg(feature = "proxy-smoltcp-stack")]
         self.data_plane_runtime.start_runtime().await?;
         #[cfg(feature = "proxy-smoltcp-stack")]
@@ -191,6 +193,8 @@ where
 
         #[cfg(feature = "vpn-portal")]
         self.vpn_portal.stop().await;
+        #[cfg(feature = "vpn-portal")]
+        self.wireguard_bridge.stop().await;
         #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.stop().await;
         #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]

@@ -144,6 +144,21 @@ message VpnPortalConfig {
   repeated VpnPortalClientConfig clients = 3;
   // Omitted in existing configurations, where the portal is enabled.
   optional bool enabled = 4;
+  repeated WireGuardClientConfig external_clients = 5;
+}
+
+message WireGuardClientConfig {
+  // Omitted in existing configurations, where the client bridge is enabled.
+  optional bool enabled = 1;
+  string private_key = 2;
+  string address = 3;
+  string peer_public_key = 4;
+  optional string preshared_key = 5;
+  string endpoint = 6;
+  repeated string allowed_ips = 7;
+  optional uint32 persistent_keepalive = 8;
+  optional uint32 mtu = 9;
+  string name = 10;
 }
 
 message NetworkPeerConfig {

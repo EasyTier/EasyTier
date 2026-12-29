@@ -286,6 +286,8 @@ fn retain_runtime_owned_peer_state(
     if current.services.dhcp_ipv6 && next.services.dhcp_ipv6 {
         next_peer.runtime.core.routes.ipv6 = current.peer.runtime.core.routes.ipv6.clone();
     }
+    next.services.wg_bridge_advertised_cidrs = current.services.wg_bridge_advertised_cidrs.clone();
+    next.services.wg_bridge_local_tun_cidrs = current.services.wg_bridge_local_tun_cidrs.clone();
 }
 
 fn validate_portable_routes(routes: &crate::config::RouteConfig) -> anyhow::Result<()> {
@@ -617,7 +619,7 @@ fn managed_peer_pipeline_entry(
     )
 }
 
-#[cfg(any(feature = "proxy-packet", test))]
+#[cfg(any(feature = "proxy-packet", feature = "vpn-portal", test))]
 fn managed_nic_pipeline_entry(
     filter: BoxNicPacketFilter,
     pipeline: &NicPacketPipeline,
@@ -1683,7 +1685,7 @@ impl PeerManagerCore {
         guard
     }
 
-    #[cfg(feature = "proxy-packet")]
+    #[cfg(any(feature = "proxy-packet", feature = "vpn-portal"))]
     pub(crate) async fn add_managed_nic_packet_process_pipeline(
         &self,
         pipeline: BoxNicPacketFilter,

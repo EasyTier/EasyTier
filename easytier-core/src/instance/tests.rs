@@ -218,6 +218,7 @@ fn core_instance_config_round_trips_as_normalized_json() {
         peer,
         connectivity: CoreConnectivityConfig::default(),
         vpn_portal: None,
+        wireguard_clients: Vec::new(),
         managed_credentials: Vec::new(),
     };
 
@@ -377,6 +378,7 @@ pub(super) mod portable_runtime {
             peer,
             connectivity,
             vpn_portal: None,
+            wireguard_clients: Vec::new(),
             managed_credentials: Vec::new(),
         }
     }
@@ -4544,5 +4546,582 @@ virtual_ip = "10.82.0.2/24"
         assert!(instance.running_listeners().is_empty());
 
         instance.stop().await;
+    }
+
+    #[cfg(feature = "vpn-portal")]
+    mod wg_bridge_tests {
+        use std::collections::BTreeSet;
+        use std::net::Ipv4Addr;
+
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use super::*;
+        use crate::{
+            config::wireguard_client::{ValidatedWireGuardClientConfig, WireGuardClientConfig},
+            gateway::wg_client::{
+                WireGuardClientHost, WireGuardClientSession, WireGuardClientState,
+                WireGuardClientStatusTracker,
+            },
+            host::packet::HostPacket,
+        };
+
+        fn internet_checksum(data: &[u8]) -> u16 {
+            let mut sum = 0u32;
+            let mut chunks = data.chunks_exact(2);
+            for chunk in &mut chunks {
+                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+            }
+            if let Some(&byte) = chunks.remainder().first() {
+                sum += u32::from(u16::from_be_bytes([byte, 0]));
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        struct MockEchoWireGuardHost {
+            cancel_observed: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+            seen_sources: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+        }
+
+        impl MockEchoWireGuardHost {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    cancel_observed: Arc::new(std::sync::Mutex::new(None)),
+                    seen_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl WireGuardClientHost for MockEchoWireGuardHost {
+            async fn start(
+                &self,
+                config: ValidatedWireGuardClientConfig,
+            ) -> anyhow::Result<WireGuardClientSession> {
+                let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+                let tracker = WireGuardClientStatusTracker::new(&config);
+                tracker.set_state(WireGuardClientState::Connected);
+                tracker.record_handshake_now();
+                let cancel = CancellationToken::new();
+                *self.cancel_observed.lock().unwrap() = Some(cancel.clone());
+
+                let seen_sources = self.seen_sources.clone();
+                let task_cancel = cancel.clone();
+                let task_tracker = tracker.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let pkt = tokio::select! {
+                            _ = task_cancel.cancelled() => break,
+                            pkt = out_rx.recv() => match pkt {
+                                Some(pkt) => pkt,
+                                None => break,
+                            }
+                        };
+                        task_tracker.record_tx(pkt.len());
+                        if pkt.len() < 20 {
+                            continue;
+                        }
+                        let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+                        seen_sources.lock().unwrap().push(src);
+                        if let Some(reply) = build_echo_reply(&pkt) {
+                            task_tracker.record_rx(reply.len());
+                            let _ = in_tx.send(reply).await;
+                        }
+                    }
+                });
+
+                Ok(WireGuardClientSession::new(out_tx, in_rx, tracker, cancel))
+            }
+        }
+
+        fn build_echo_reply(req: &[u8]) -> Option<Vec<u8>> {
+            if req.len() < 20 || (req[0] >> 4) != 4 {
+                return None;
+            }
+            let ihl = usize::from(req[0] & 0x0f) * 4;
+            if req.len() < ihl {
+                return None;
+            }
+            let proto = req[9];
+            let src = Ipv4Addr::new(req[12], req[13], req[14], req[15]);
+            let dst = Ipv4Addr::new(req[16], req[17], req[18], req[19]);
+            let mut reply = req.to_vec();
+            reply[12..16].copy_from_slice(&dst.octets());
+            reply[16..20].copy_from_slice(&src.octets());
+            reply[10] = 0;
+            reply[11] = 0;
+            let ip_csum = internet_checksum(&reply[..ihl]).to_be_bytes();
+            reply[10] = ip_csum[0];
+            reply[11] = ip_csum[1];
+
+            match proto {
+                1 if reply.len() >= ihl + 8 => {
+                    reply[ihl] = 0; // Echo Reply
+                    reply[ihl + 2] = 0;
+                    reply[ihl + 3] = 0;
+                    let csum = internet_checksum(&reply[ihl..]).to_be_bytes();
+                    reply[ihl + 2] = csum[0];
+                    reply[ihl + 3] = csum[1];
+                }
+                6 if reply.len() >= ihl + 20 => {
+                    let (p0, p1, p2, p3) =
+                        (reply[ihl], reply[ihl + 1], reply[ihl + 2], reply[ihl + 3]);
+                    reply[ihl] = p2;
+                    reply[ihl + 1] = p3;
+                    reply[ihl + 2] = p0;
+                    reply[ihl + 3] = p1;
+                    reply[ihl + 13] |= 0x10; // ACK
+                    reply[ihl + 16] = 0;
+                    reply[ihl + 17] = 0;
+                    let csum = ipv4_l4_checksum(dst, src, 6, &reply[ihl..]).to_be_bytes();
+                    reply[ihl + 16] = csum[0];
+                    reply[ihl + 17] = csum[1];
+                }
+                17 if reply.len() >= ihl + 8 => {
+                    let (p0, p1, p2, p3) =
+                        (reply[ihl], reply[ihl + 1], reply[ihl + 2], reply[ihl + 3]);
+                    reply[ihl] = p2;
+                    reply[ihl + 1] = p3;
+                    reply[ihl + 2] = p0;
+                    reply[ihl + 3] = p1;
+                    reply[ihl + 6] = 0;
+                    reply[ihl + 7] = 0;
+                    let mut csum = ipv4_l4_checksum(dst, src, 17, &reply[ihl..]);
+                    if csum == 0 {
+                        csum = 0xffff;
+                    }
+                    let csum = csum.to_be_bytes();
+                    reply[ihl + 6] = csum[0];
+                    reply[ihl + 7] = csum[1];
+                }
+                _ => return None,
+            }
+            Some(reply)
+        }
+
+        fn ipv4_l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
+            let mut buf = Vec::with_capacity(12 + l4.len());
+            buf.extend_from_slice(&src.octets());
+            buf.extend_from_slice(&dst.octets());
+            buf.push(0);
+            buf.push(proto);
+            buf.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+            buf.extend_from_slice(l4);
+            internet_checksum(&buf)
+        }
+
+        fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> Vec<u8> {
+            let total_len = 20 + l4.len();
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = proto;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            let ip_csum = internet_checksum(&pkt[..20]).to_be_bytes();
+            pkt[10] = ip_csum[0];
+            pkt[11] = ip_csum[1];
+            pkt[20..].copy_from_slice(l4);
+            pkt
+        }
+
+        fn udp_packet(
+            src: Ipv4Addr,
+            src_port: u16,
+            dst: Ipv4Addr,
+            dst_port: u16,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let len = 8 + payload.len();
+            let mut udp = vec![0u8; len];
+            udp[0..2].copy_from_slice(&src_port.to_be_bytes());
+            udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+            udp[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            udp[8..].copy_from_slice(payload);
+            let mut csum = ipv4_l4_checksum(src, dst, 17, &udp);
+            if csum == 0 {
+                csum = 0xffff;
+            }
+            udp[6..8].copy_from_slice(&csum.to_be_bytes());
+            ipv4_packet(src, dst, 17, &udp)
+        }
+
+        fn tcp_syn_packet(
+            src: Ipv4Addr,
+            src_port: u16,
+            dst: Ipv4Addr,
+            dst_port: u16,
+            mss: u16,
+        ) -> Vec<u8> {
+            let mut tcp = vec![0u8; 24];
+            tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+            tcp[12] = 6 << 4;
+            tcp[13] = 0x02; // SYN
+            tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+            tcp[20] = 2;
+            tcp[21] = 4;
+            tcp[22..24].copy_from_slice(&mss.to_be_bytes());
+            let csum = ipv4_l4_checksum(src, dst, 6, &tcp);
+            tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+            ipv4_packet(src, dst, 6, &tcp)
+        }
+
+        fn icmp_echo_packet(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16) -> Vec<u8> {
+            let mut icmp = vec![0u8; 12];
+            icmp[0] = 8; // Echo Request
+            icmp[4..6].copy_from_slice(&id.to_be_bytes());
+            icmp[6..8].copy_from_slice(&seq.to_be_bytes());
+            icmp[8..12].copy_from_slice(b"ping");
+            let csum = internet_checksum(&icmp);
+            icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+            ipv4_packet(src, dst, 1, &icmp)
+        }
+
+        fn sample_wg_config() -> WireGuardClientConfig {
+            let client_secret = x25519_dalek::StaticSecret::from([13u8; 32]);
+            let server_secret = x25519_dalek::StaticSecret::from([29u8; 32]);
+            let server_public = x25519_dalek::PublicKey::from(&server_secret);
+            WireGuardClientConfig {
+                name: "default".to_owned(),
+                enabled: Some(true),
+                private_key: BASE64_STANDARD.encode(client_secret.to_bytes()),
+                address: "10.8.0.2/24".parse().unwrap(),
+                peer_public_key: BASE64_STANDARD.encode(server_public.as_bytes()),
+                preshared_key: None,
+                endpoint: "198.51.100.10:51820".to_owned(),
+                allowed_ips: vec![
+                    "10.8.0.1/32".parse().unwrap(),
+                    "192.168.50.0/24".parse().unwrap(),
+                ],
+                persistent_keepalive: Some(25),
+                mtu: Some(1420),
+            }
+        }
+
+        #[tokio::test]
+        async fn wireguard_bridge_advertises_routes_and_forwards_remote_and_local_traffic() {
+            let mut bridge_cfg = test_config("wg-bridge-mesh");
+            bridge_cfg.peer.snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
+                address: "10.144.0.1".parse().unwrap(),
+                prefix_len: 24,
+            });
+            bridge_cfg.wireguard_clients = vec![sample_wg_config()];
+
+            let (bridge_sink, mut bridge_tun_rx) = mpsc::channel(32);
+            let wg_host = MockEchoWireGuardHost::new();
+            let mut bridge_adapters = adapters(None, Arc::new(bridge_sink));
+            #[cfg(feature = "proxy-cidr-monitor")]
+            {
+                bridge_adapters.proxy_cidr_monitor_enabled = true;
+            }
+            bridge_adapters.wireguard_client = Some(wg_host.clone());
+            let bridge = CoreInstance::new(bridge_cfg.clone(), bridge_adapters).unwrap();
+
+            let mut remote_cfg = test_config("wg-bridge-mesh");
+            remote_cfg.peer.snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
+                address: "10.144.0.2".parse().unwrap(),
+                prefix_len: 24,
+            });
+            let (remote_sink, mut remote_tun_rx) = mpsc::channel(32);
+            let mut remote_adapters = adapters(None, Arc::new(remote_sink));
+            #[cfg(feature = "proxy-cidr-monitor")]
+            {
+                remote_adapters.proxy_cidr_monitor_enabled = true;
+            }
+            let remote = CoreInstance::new(remote_cfg, remote_adapters).unwrap();
+
+            bridge.start().await.unwrap();
+            remote.start().await.unwrap();
+
+            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (client_res, server_res) = tokio::join!(
+                remote.peer_manager.add_client_tunnel(client),
+                bridge.peer_manager.add_tunnel_as_server(server),
+            );
+            client_res.unwrap();
+            server_res.unwrap();
+
+            let expected_cidrs: BTreeSet<cidr::Ipv4Cidr> = [
+                "10.8.0.1/32".parse().unwrap(),
+                "192.168.50.0/24".parse().unwrap(),
+            ]
+            .into_iter()
+            .collect();
+
+            // Wait for OSPF to propagate WG allowed_ips from bridge -> remote.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let cidrs = remote.peer_manager.get_route().list_proxy_cidrs().await;
+                    if cidrs == expected_cidrs {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("remote peer did not learn WireGuard allowed_ips via OSPF");
+
+            let (dst_peers, is_exit) = remote
+                .peer_manager
+                .get_msg_dst_peer_ipv4(&Ipv4Addr::new(192, 168, 50, 10))
+                .await;
+            assert_eq!(dst_peers, vec![bridge.peer_id()]);
+            assert!(!is_exit);
+
+            // Bridge node's local TUN diff should also include safe allowed_ips.
+            #[cfg(feature = "proxy-cidr-monitor")]
+            {
+                let bridge_diff = bridge
+                    .packet_plane()
+                    .proxy_cidr_diff(&BTreeSet::new())
+                    .await
+                    .unwrap();
+                assert_eq!(bridge_diff.current, expected_cidrs);
+            }
+
+            // 1. Remote EasyTier node -> external WG server (ICMP) & backend LAN (UDP + TCP).
+            let remote_ip = Ipv4Addr::new(10, 144, 0, 2);
+            let wg_server_ip = Ipv4Addr::new(10, 8, 0, 1);
+            let backend_ip = Ipv4Addr::new(192, 168, 50, 10);
+
+            remote
+                .packet_plane()
+                .send_ip_packet(HostPacket::copy_from_payload(&icmp_echo_packet(
+                    remote_ip,
+                    wg_server_ip,
+                    7,
+                    1,
+                )))
+                .await
+                .unwrap();
+            let icmp_reply = tokio::time::timeout(Duration::from_secs(5), remote_tun_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = icmp_reply.as_slice();
+            assert_eq!(payload[9], 1);
+            assert_eq!(&payload[12..16], &wg_server_ip.octets());
+            assert_eq!(&payload[16..20], &remote_ip.octets());
+            assert_eq!(payload[20], 0); // Echo Reply
+            assert_eq!(u16::from_be_bytes([payload[24], payload[25]]), 7);
+            assert_eq!(internet_checksum(&payload[..20]), 0);
+            assert_eq!(internet_checksum(&payload[20..]), 0);
+
+            remote
+                .packet_plane()
+                .send_ip_packet(HostPacket::copy_from_payload(&udp_packet(
+                    remote_ip,
+                    45000,
+                    backend_ip,
+                    53,
+                    b"hello-wg",
+                )))
+                .await
+                .unwrap();
+            let udp_reply = tokio::time::timeout(Duration::from_secs(5), remote_tun_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = udp_reply.as_slice();
+            assert_eq!(payload[9], 17);
+            assert_eq!(&payload[12..16], &backend_ip.octets());
+            assert_eq!(&payload[16..20], &remote_ip.octets());
+            assert_eq!(u16::from_be_bytes([payload[22], payload[23]]), 45000);
+            assert_eq!(&payload[28..], b"hello-wg");
+            assert_eq!(internet_checksum(&payload[..20]), 0);
+            assert_eq!(
+                ipv4_l4_checksum(backend_ip, remote_ip, 17, &payload[20..]),
+                0
+            );
+
+            remote
+                .packet_plane()
+                .send_ip_packet(HostPacket::copy_from_payload(&tcp_syn_packet(
+                    remote_ip, 50000, backend_ip, 443, 1460,
+                )))
+                .await
+                .unwrap();
+            let tcp_reply = tokio::time::timeout(Duration::from_secs(5), remote_tun_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = tcp_reply.as_slice();
+            assert_eq!(payload[9], 6);
+            assert_eq!(&payload[12..16], &backend_ip.octets());
+            assert_eq!(&payload[16..20], &remote_ip.octets());
+            assert_eq!(u16::from_be_bytes([payload[22], payload[23]]), 50000);
+            assert_eq!(u16::from_be_bytes([payload[42], payload[43]]), 1380); // MSS clamped to mtu - 40
+            assert_eq!(internet_checksum(&payload[..20]), 0);
+            assert_eq!(
+                ipv4_l4_checksum(backend_ip, remote_ip, 6, &payload[20..]),
+                0
+            );
+
+            // 2. Local bridge node -> external WG server (via NicPacketFilter).
+            let bridge_ip = Ipv4Addr::new(10, 144, 0, 1);
+            bridge
+                .packet_plane()
+                .send_ip_packet(HostPacket::copy_from_payload(&udp_packet(
+                    bridge_ip,
+                    46000,
+                    wg_server_ip,
+                    5353,
+                    b"from-bridge",
+                )))
+                .await
+                .unwrap();
+            let local_reply = tokio::time::timeout(Duration::from_secs(5), bridge_tun_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = local_reply.as_slice();
+            assert_eq!(&payload[12..16], &wg_server_ip.octets());
+            assert_eq!(&payload[16..20], &bridge_ip.octets());
+            assert_eq!(u16::from_be_bytes([payload[22], payload[23]]), 46000);
+            assert_eq!(&payload[28..], b"from-bridge");
+
+            // SNAT rewrites EasyTier peer source IPs to the WireGuard local tunnel IP.
+            let wg_local_ip = Ipv4Addr::new(10, 8, 0, 2);
+            let seen = wg_host.seen_sources.lock().unwrap().clone();
+            assert_eq!(seen, vec![wg_local_ip; 4]);
+
+            // 3. Local bridge host -> own WireGuard local tunnel IP (ICMP liveness check).
+            bridge
+                .packet_plane()
+                .send_ip_packet(HostPacket::copy_from_payload(&icmp_echo_packet(
+                    bridge_ip,
+                    wg_local_ip,
+                    99,
+                    1,
+                )))
+                .await
+                .unwrap();
+            let self_ping_reply =
+                tokio::time::timeout(Duration::from_secs(5), bridge_tun_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let payload = self_ping_reply.as_slice();
+            assert_eq!(payload[9], 1);
+            assert_eq!(&payload[12..16], &wg_local_ip.octets());
+            assert_eq!(&payload[16..20], &bridge_ip.octets());
+            assert_eq!(payload[20], 0); // Echo Reply
+            assert_eq!(u16::from_be_bytes([payload[24], payload[25]]), 99);
+            assert_eq!(internet_checksum(&payload[..20]), 0);
+            assert_eq!(internet_checksum(&payload[20..]), 0);
+
+            // Runtime config updates must preserve active WG bridge routes.
+            let mut updated = runtime_snapshot(&bridge_cfg);
+            Arc::make_mut(&mut updated.peer).runtime.core.node.hostname =
+                Some("renamed-bridge".to_owned());
+            bridge.update_runtime_config(updated).await.unwrap();
+            assert_eq!(
+                bridge
+                    .runtime_config
+                    .snapshot()
+                    .services
+                    .wg_bridge_advertised_cidrs,
+                vec![
+                    "10.8.0.1/32".parse().unwrap(),
+                    "192.168.50.0/24".parse().unwrap(),
+                ]
+            );
+
+            let status = bridge
+                .wireguard_bridge_statuses()
+                .into_iter()
+                .next()
+                .expect("bridge status");
+            assert_eq!(status.tunnel.state, WireGuardClientState::Connected);
+            assert_eq!(status.tunnel.tx_packets, 4);
+            assert_eq!(status.tunnel.rx_packets, 4);
+
+            // Hot-adding a second WireGuard client preserves the first connection and merges routes.
+            let mut second_wg = sample_wg_config();
+            second_wg.name = "branch".to_owned();
+            second_wg.address = "10.9.0.2/24".parse().unwrap();
+            second_wg.endpoint = "198.51.100.11:51820".to_owned();
+            second_wg.allowed_ips = vec!["172.20.0.0/24".parse().unwrap()];
+            bridge
+                .update_wireguard_clients(vec![sample_wg_config(), second_wg.clone()])
+                .await
+                .unwrap();
+            let statuses = bridge.wireguard_bridge_statuses();
+            assert_eq!(statuses.len(), 2);
+            let first_after = statuses.iter().find(|s| s.name == "default").unwrap();
+            assert_eq!(first_after.tunnel.tx_packets, 4);
+            assert!(
+                bridge
+                    .runtime_config
+                    .snapshot()
+                    .services
+                    .wg_bridge_advertised_cidrs
+                    .contains(&"172.20.0.0/24".parse().unwrap())
+            );
+
+            // Hot-updating to empty tears down the bridge and withdraws routes.
+            bridge.update_wireguard_clients(Vec::new()).await.unwrap();
+            assert!(bridge.wireguard_bridge_statuses().is_empty());
+            assert!(
+                bridge
+                    .runtime_config
+                    .snapshot()
+                    .services
+                    .wg_bridge_advertised_cidrs
+                    .is_empty()
+            );
+
+            // Hot-enabling again brings the bridge back without restarting the instance.
+            bridge
+                .update_wireguard_clients(vec![sample_wg_config()])
+                .await
+                .unwrap();
+            assert_eq!(bridge.wireguard_bridge_statuses().len(), 1);
+
+            remote.stop().await;
+            bridge.stop().await;
+            assert!(bridge.wireguard_bridge_statuses().is_empty());
+            assert!(
+                wg_host
+                    .cancel_observed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .is_cancelled()
+            );
+        }
+
+        #[tokio::test]
+        async fn wireguard_bridge_requires_host_adapter_when_enabled() {
+            let mut config = test_config("wg-bridge-missing-host");
+            config.wireguard_clients = vec![sample_wg_config()];
+            let instance = build_instance(config).unwrap();
+            let err = instance.start().await.unwrap_err();
+            assert!(
+                err.to_string().contains("no host adapter exists"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        #[tokio::test]
+        async fn wireguard_bridge_disabled_config_is_noop() {
+            let mut wg = sample_wg_config();
+            wg.enabled = Some(false);
+            let mut config = test_config("wg-bridge-disabled");
+            config.wireguard_clients = vec![wg];
+            let instance = build_instance(config).unwrap();
+            instance.start().await.unwrap();
+            assert!(instance.wireguard_bridge_statuses().is_empty());
+            instance.stop().await;
+        }
     }
 }

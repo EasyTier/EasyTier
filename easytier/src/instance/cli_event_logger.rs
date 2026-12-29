@@ -217,7 +217,20 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
         }
         #[cfg(feature = "management")]
         GlobalCtxEvent::ConfigPatched(patch) => {
-            event!(info, ?patch, "[{}] config patched", instance_id);
+            let mut sanitized = patch.clone();
+            if let Some(cfg) = sanitized
+                .wireguard_client
+                .as_mut()
+                .and_then(|wg| wg.config.as_mut())
+            {
+                if !cfg.private_key.is_empty() {
+                    cfg.private_key = "<redacted>".to_owned();
+                }
+                if cfg.preshared_key.as_ref().is_some_and(|k| !k.is_empty()) {
+                    cfg.preshared_key = Some("<redacted>".to_owned());
+                }
+            }
+            event!(info, patch = ?sanitized, "[{}] config patched", instance_id);
         }
         GlobalCtxEvent::ProxyCidrsUpdated(added, removed) => {
             event!(

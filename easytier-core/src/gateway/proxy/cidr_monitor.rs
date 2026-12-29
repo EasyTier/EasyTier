@@ -100,7 +100,8 @@ pub(crate) async fn collect_proxy_cidrs(
     peer_manager: &PeerManagerCore,
     config: &CoreInstanceRuntimeConfig,
 ) -> BTreeSet<Ipv4Cidr> {
-    let peer_routes = peer_manager.get_route().list_proxy_cidrs().await;
+    let mut peer_routes = peer_manager.get_route().list_proxy_cidrs().await;
+    peer_routes.extend(config.services.wg_bridge_local_tun_cidrs.iter().copied());
     resolve_proxy_cidrs_from_runtime(peer_routes, config)
 }
 

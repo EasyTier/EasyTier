@@ -7,6 +7,7 @@ import {
   type PortForwardConfig,
   type VpnPortalClientConfig,
   type VpnPortalConfig,
+  type WireGuardClientConfig,
 } from '../generated/proto/api_manage'
 import { ScalarType } from '@protobuf-ts/runtime'
 import { DnsRecordType, type DnsRecordRaw } from '../generated/proto/core_config'
@@ -14,8 +15,10 @@ import type { FlagMeta } from '../generated/proto/annotations'
 import {
   VpnPortalClientState,
   VpnPortalInfo as VpnPortalInfoPb,
+  WireGuardClientStatePb,
   type VpnPortalClientInfo,
   type VpnPortalInfo,
+  type WireGuardClientInfo,
 } from '../generated/proto/api_instance'
 import {
   Action as AclAction,
@@ -39,8 +42,8 @@ import {
 import { prepareNetworkConfigForProtoJson } from './networkCompat'
 
 export { AclAction, AclChainType, AclProtocol, CompressionAlgoPb, DnsRecordType, NatType, NetworkingMethod }
-export { VpnPortalClientState }
-export type { Acl, AclChain, AclRule, AclV1, GroupIdentity, GroupInfo, NetworkPeerConfig, PeerFeatureFlag, PortForwardConfig, SecureModeConfig, VpnPortalClientConfig, VpnPortalClientInfo, VpnPortalConfig, VpnPortalInfo }
+export { VpnPortalClientState, WireGuardClientStatePb }
+export type { Acl, AclChain, AclRule, AclV1, GroupIdentity, GroupInfo, NetworkPeerConfig, PeerFeatureFlag, PortForwardConfig, SecureModeConfig, VpnPortalClientConfig, VpnPortalClientInfo, VpnPortalConfig, VpnPortalInfo, WireGuardClientConfig, WireGuardClientInfo }
 
 export const PEER_PROTOCOLS: { [proto: string]: number } = {
   tcp: 11010,
@@ -399,6 +402,11 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
     normalized.vpn_portal_config.clients.forEach((client) => {
       client.groups ??= []
     })
+    normalized.vpn_portal_config.external_clients ??= []
+    normalized.vpn_portal_config.external_clients.forEach((item) => {
+      item.name = item.name?.trim() || 'default'
+      item.allowed_ips ??= []
+    })
   }
   normalized.acl = config.acl === undefined ? undefined : normalizeAcl(normalized.acl)
 
@@ -426,6 +434,32 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   if (config.acl === undefined || isAclEmpty(config.acl)) {
     backend.acl = undefined
   }
+  if (backend.vpn_portal_config?.external_clients?.length) {
+    backend.vpn_portal_config.external_clients = backend.vpn_portal_config.external_clients
+      .map((wg) => {
+        wg.name = (wg.name ?? '').trim()
+        wg.private_key = wg.private_key.trim()
+        wg.address = wg.address.trim()
+        wg.peer_public_key = wg.peer_public_key.trim()
+        wg.endpoint = wg.endpoint.trim()
+        wg.allowed_ips = (wg.allowed_ips ?? []).map((ip) => ip.trim()).filter((ip) => ip.length > 0)
+        const psk = wg.preshared_key?.trim()
+        wg.preshared_key = psk ? psk : undefined
+        if (wg.enabled === false
+          && !wg.private_key
+          && !wg.address
+          && !wg.peer_public_key
+          && !wg.preshared_key
+          && !wg.endpoint
+          && wg.allowed_ips.length === 0
+          && wg.persistent_keepalive === undefined
+          && wg.mtu === undefined) {
+          return undefined
+        }
+        return wg
+      })
+      .filter((item): item is WireGuardClientConfig => item !== undefined)
+  }
 
   // The form credential field compiles into the credential-identity shape:
   // empty network secret plus secure mode keyed by the credential (the CLI
@@ -444,7 +478,40 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
 }
 
 export function normalizeVpnPortalInfo(info: unknown): VpnPortalInfo {
+  if (info && typeof info === 'object') {
+    const record = { ...(info as Record<string, unknown>) }
+    if (Array.isArray(record.wireguard_clients)) {
+      record.wireguard_clients = record.wireguard_clients
+        .filter((item) => item && typeof item === 'object')
+        .map((raw) => {
+          const wg = { ...(raw as Record<string, unknown>) }
+          if ('state' in wg) wg.state = normalizeWireGuardClientStateValue(wg.state)
+          for (const [key, value] of Object.entries(wg)) {
+            if (typeof value === 'bigint') wg[key] = value.toString()
+          }
+          return wg
+        })
+    }
+    return VpnPortalInfoPb.fromJson(record as any, { ignoreUnknownFields: true })
+  }
   return VpnPortalInfoPb.fromJson(info as any, { ignoreUnknownFields: true })
+}
+
+function normalizeWireGuardClientStateValue(state: unknown): number {
+  if (typeof state === 'number' && Number.isFinite(state)) return state
+  if (typeof state === 'string') {
+    const normalized = state.toLowerCase().replace(/^wire_?guard_client_state_pb_/, '')
+    switch (normalized) {
+      case 'disconnected': return WireGuardClientStatePb.DISCONNECTED
+      case 'connecting': return WireGuardClientStatePb.CONNECTING
+      case 'connected': return WireGuardClientStatePb.CONNECTED
+      case 'error': return WireGuardClientStatePb.ERROR
+      case 'unspecified': return WireGuardClientStatePb.UNSPECIFIED
+    }
+    const parsed = Number(state)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return WireGuardClientStatePb.UNSPECIFIED
 }
 
 export interface NetworkInstance {

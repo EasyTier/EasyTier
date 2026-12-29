@@ -590,6 +590,28 @@ class WebRemoteClient implements Api.RemoteClient {
             ? NetworkTypes.normalizeVpnPortalInfo(response.vpn_portal_info)
             : undefined;
     }
+    async set_wireguard_client(inst_id: string, config: NetworkTypes.WireGuardClientConfig): Promise<undefined> {
+        await this.client.patch(
+            `/machines/${this.machine_id}/networks/${inst_id}/wireguard-client`,
+            {
+                patch: {
+                    action: 'ADD',
+                    config,
+                },
+            },
+        );
+    }
+    async remove_wireguard_client(inst_id: string, name?: string): Promise<undefined> {
+        await this.client.patch(
+            `/machines/${this.machine_id}/networks/${inst_id}/wireguard-client`,
+            {
+                patch: {
+                    action: 'REMOVE',
+                    ...(name ? { name } : {}),
+                },
+            },
+        );
+    }
     async patch_vpn_portal_clients(inst_id: string, patches: Array<Record<string, any>>): Promise<undefined> {
         await this.client.patch(
             `/machines/${this.machine_id}/networks/${inst_id}/vpn-portal-clients`,

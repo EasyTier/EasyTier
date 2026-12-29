@@ -2126,13 +2126,14 @@ pub async fn wireguard_vpn_portal(#[values(true, false)] test_v6: bool) {
                 config.set_exit_nodes(vec!["10.144.144.1".parse().unwrap()]);
                 config.set_vpn_portal_config(VpnPortalConfig {
                     enabled: None,
-                    wireguard_listen: "0.0.0.0:22121".parse().unwrap(),
+                    wireguard_listen: Some("0.0.0.0:22121".parse().unwrap()),
                     wireguard_private_key: Some(BASE64_STANDARD.encode([42u8; 32])),
                     clients: vec![VpnPortalClientConfig {
                         name: "test-client".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
                     }],
+                    external_clients: Vec::new(),
                 });
             }
             config
@@ -2242,7 +2243,7 @@ pub async fn wireguard_vpn_portal_multi_client() {
             if config.get_inst_name() == "inst3" {
                 config.set_vpn_portal_config(VpnPortalConfig {
                     enabled: None,
-                    wireguard_listen: "0.0.0.0:22121".parse().unwrap(),
+                    wireguard_listen: Some("0.0.0.0:22121".parse().unwrap()),
                     wireguard_private_key: Some(BASE64_STANDARD.encode([42u8; 32])),
                     clients: vec![
                         VpnPortalClientConfig {
@@ -2256,6 +2257,7 @@ pub async fn wireguard_vpn_portal_multi_client() {
                             groups: Vec::new(),
                         },
                     ],
+                    external_clients: Vec::new(),
                 });
             }
             config
@@ -2387,13 +2389,14 @@ pub async fn wireguard_vpn_portal_client_roaming() {
             if config.get_inst_name() == "inst3" {
                 config.set_vpn_portal_config(VpnPortalConfig {
                     enabled: None,
-                    wireguard_listen: "0.0.0.0:22121".parse().unwrap(),
+                    wireguard_listen: Some("0.0.0.0:22121".parse().unwrap()),
                     wireguard_private_key: Some(BASE64_STANDARD.encode([42u8; 32])),
                     clients: vec![VpnPortalClientConfig {
                         name: "roaming-client".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
                     }],
+                    external_clients: Vec::new(),
                 });
             }
             config
@@ -2540,13 +2543,14 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
             if config.get_inst_name() == "inst3" {
                 config.set_vpn_portal_config(VpnPortalConfig {
                     enabled: None,
-                    wireguard_listen: "0.0.0.0:22121".parse().unwrap(),
+                    wireguard_listen: Some("0.0.0.0:22121".parse().unwrap()),
                     wireguard_private_key: Some(BASE64_STANDARD.encode([42u8; 32])),
                     clients: vec![VpnPortalClientConfig {
                         name: "client-a".to_owned(),
                         virtual_ip: "10.144.144.4/24".parse().unwrap(),
                         groups: Vec::new(),
                     }],
+                    external_clients: Vec::new(),
                 });
             }
             config

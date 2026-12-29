@@ -363,6 +363,8 @@ impl CoreInstanceConfig {
                     .flatten(),
                 provider_supported: host.public_ipv6_provider_supported,
             },
+            wg_bridge_advertised_cidrs: Vec::new(),
+            wg_bridge_local_tun_cidrs: Vec::new(),
         };
         let stun_servers = config.get_stun_servers();
         let default_stun = StunServerConfig::default();
@@ -385,7 +387,7 @@ impl CoreInstanceConfig {
             vpn_portal: (!host.ignore_unsupported_config || host.vpn_portal_enabled)
                 .then(|| config.get_vpn_portal_config())
                 .flatten()
-                .filter(|config| config.enabled != Some(false))
+                .filter(|config| config.enabled != Some(false) && config.wireguard_listen.is_some())
                 .map(|config| PortalRuntimeConfig {
                     clients: config
                         .clients
@@ -397,6 +399,14 @@ impl CoreInstanceConfig {
                         })
                         .collect(),
                 }),
+            wireguard_clients: if !host.ignore_unsupported_config || host.vpn_portal_enabled {
+                config.get_wireguard_client_configs()
+            } else {
+                Vec::new()
+            }
+            .into_iter()
+            .filter(|config| config.is_enabled())
+            .collect(),
             connectivity: CoreConnectivityConfig {
                 initial_peers: peers
                     .into_iter()

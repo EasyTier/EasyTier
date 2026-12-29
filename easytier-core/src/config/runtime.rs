@@ -29,6 +29,12 @@ pub struct CoreRuntimeConfig {
     #[serde(default)]
     pub public_ipv6_auto: bool,
     pub public_ipv6_provider: PublicIpv6ProviderConfig,
+    /// IPv4 CIDRs currently advertised into OSPF by an active WireGuard client bridge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wg_bridge_advertised_cidrs: Vec<Ipv4Cidr>,
+    /// Safe subset of WireGuard bridge CIDRs to install on the bridge node's local TUN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wg_bridge_local_tun_cidrs: Vec<Ipv4Cidr>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -48,6 +54,8 @@ impl Default for CoreRuntimeConfig {
                 configured_prefix: None,
                 provider_supported: false,
             },
+            wg_bridge_advertised_cidrs: Vec::new(),
+            wg_bridge_local_tun_cidrs: Vec::new(),
         }
     }
 }
@@ -126,6 +134,30 @@ impl CoreRuntimeConfigStore {
         let mut config = self.inner.snapshot.load_full().as_ref().clone();
         update(&mut config.services);
         self.inner.snapshot.store(Arc::new(config));
+        self.inner
+            .service_changes
+            .send_modify(|version| *version += 1);
+    }
+
+    /// Updates WireGuard bridge advertised and local TUN routes atomically and
+    /// wakes both OSPF (`peer_changes`) and local route monitors (`service_changes`).
+    #[cfg(feature = "vpn-portal")]
+    pub(crate) fn set_wg_bridge_routes(
+        &self,
+        advertised_cidrs: Vec<Ipv4Cidr>,
+        local_tun_cidrs: Vec<Ipv4Cidr>,
+    ) {
+        let _update = self.inner.update.lock();
+        let mut config = self.inner.snapshot.load_full().as_ref().clone();
+        if config.services.wg_bridge_advertised_cidrs == advertised_cidrs
+            && config.services.wg_bridge_local_tun_cidrs == local_tun_cidrs
+        {
+            return;
+        }
+        config.services.wg_bridge_advertised_cidrs = advertised_cidrs;
+        config.services.wg_bridge_local_tun_cidrs = local_tun_cidrs;
+        self.inner.snapshot.store(Arc::new(config));
+        self.inner.peer_changes.send_modify(|version| *version += 1);
         self.inner
             .service_changes
             .send_modify(|version| *version += 1);

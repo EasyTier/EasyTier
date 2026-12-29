@@ -1,5 +1,5 @@
 import { UUID } from './utils';
-import { NetworkConfig, NetworkInstanceRunningInfo, VpnPortalInfo } from '../types/network';
+import { NetworkConfig, NetworkInstanceRunningInfo, VpnPortalInfo, WireGuardClientConfig } from '../types/network';
 
 export interface ValidateConfigResponse {
     toml_config: string;
@@ -62,6 +62,8 @@ export interface RemoteClient extends DerpMapApi {
     run_network(config: NetworkConfig, save: boolean): Promise<undefined>;
     get_network_info(inst_id: string): Promise<NetworkInstanceRunningInfo | undefined>;
     get_vpn_portal_info(inst_id: string): Promise<VpnPortalInfo | undefined>;
+    set_wireguard_client?(inst_id: string, config: WireGuardClientConfig): Promise<undefined>;
+    remove_wireguard_client?(inst_id: string, name?: string): Promise<undefined>;
     add_vpn_portal_client(inst_id: string, client: { name: string, virtual_ip: string, groups: string[] }): Promise<undefined>;
     remove_vpn_portal_client(inst_id: string, name: string): Promise<undefined>;
     clear_vpn_portal_clients(inst_id: string): Promise<undefined>;

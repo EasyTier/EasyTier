@@ -10,6 +10,8 @@ mod gateway;
 mod host_runtime;
 pub mod instance;
 mod vpn_portal;
+#[cfg(feature = "wireguard")]
+pub mod wg_client;
 
 pub mod common;
 #[cfg(feature = "management")]
