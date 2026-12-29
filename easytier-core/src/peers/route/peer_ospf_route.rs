@@ -3141,7 +3141,10 @@ impl PeerRouteServiceImpl {
                 continue;
             }
 
-            included_peer_ids.insert(*peer_id);
+            // Each map has unique keys. Only the overlap with retries needs deduplication.
+            if unreachable_peers_for_peer_info.contains_key(peer_id) {
+                included_peer_ids.insert(*peer_id);
+            }
             route_infos.push(peer_info.clone());
         }
 
@@ -3155,8 +3158,8 @@ impl PeerRouteServiceImpl {
                 return false;
             };
 
-            if self.route_table.topology_peer_reachable(*peer_id)
-                && included_peer_ids.insert(*peer_id)
+            if !included_peer_ids.contains(peer_id)
+                && self.route_table.topology_peer_reachable(*peer_id)
             {
                 route_infos.push(peer_info.clone());
             }
@@ -3186,9 +3189,6 @@ impl PeerRouteServiceImpl {
         let mut unreachable_peers_for_conn_info = session.unreachable_peers_for_conn_info.lock();
 
         let mut add_to_conn_peer_list = |peer_id: PeerId, conn_info: &RouteConnInfo| {
-            if !included_peer_ids.insert(peer_id) {
-                return;
-            }
             peer_conn_infos.push(PeerConnInfo {
                 peer_id: Some(PeerIdVersion {
                     peer_id,
@@ -3216,6 +3216,9 @@ impl PeerRouteServiceImpl {
                 continue;
             }
 
+            if unreachable_peers_for_conn_info.contains_key(peer_id) {
+                included_peer_ids.insert(*peer_id);
+            }
             add_to_conn_peer_list(*peer_id, conn_info);
         }
 
@@ -3229,7 +3232,9 @@ impl PeerRouteServiceImpl {
                 return false;
             };
 
-            if self.route_table.topology_peer_reachable(*peer_id) {
+            if !included_peer_ids.contains(peer_id)
+                && self.route_table.topology_peer_reachable(*peer_id)
+            {
                 add_to_conn_peer_list(*peer_id, conn_info);
             }
 
@@ -3258,6 +3263,9 @@ impl PeerRouteServiceImpl {
         &self,
         session: &SyncRouteSession,
     ) -> Option<RouteForeignNetworkInfos> {
+        if self.synced_route_info.foreign_network.is_empty() {
+            return None;
+        }
         let mut foreign_networks = RouteForeignNetworkInfos::default();
         for item in self.synced_route_info.foreign_network.iter() {
             if session.check_saved_foreign_network_version_update_to_date(
@@ -3422,7 +3430,10 @@ impl PeerRouteServiceImpl {
         session: &SyncRouteSession,
         dst_peer_id: PeerId,
     ) -> Option<crate::proto::peer_rpc::sync_route_info_request::ConnInfo> {
-        // Check if destination peer supports selective peer list sync
+        let mut conn_list_estimated_size = 0;
+        let peer_list = self.build_conn_peer_list(session, &mut conn_list_estimated_size)?;
+
+        // Only check the destination's capabilities when there are rows to send.
         let dst_supports_peer_list = self
             .synced_route_info
             .peer_infos
@@ -3433,12 +3444,7 @@ impl PeerRouteServiceImpl {
             .unwrap_or(false)
             || FORCE_USE_CONN_LIST.load(Ordering::Relaxed);
 
-        // Both formats are supported, choose the more efficient one
-        let mut conn_list_estimated_size = 0;
-        let peer_list = self.build_conn_peer_list(session, &mut conn_list_estimated_size)?;
-        let bitmap_size = self.estimate_conn_bitmap_size();
-
-        if conn_list_estimated_size < bitmap_size && dst_supports_peer_list {
+        if dst_supports_peer_list && conn_list_estimated_size < self.estimate_conn_bitmap_size() {
             Some(peer_list.into())
         } else {
             Some(self.build_conn_bitmap().into())
@@ -5903,6 +5909,28 @@ mod tests {
         );
         assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
         assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn foreign_network_sync_picks_up_first_entry_and_retries_until_ack() {
+        let sender = test_service_impl(1);
+        let session = SyncRouteSession::new(1, 2);
+        assert!(sender.build_foreign_network_info(&session).is_none());
+        sender.synced_route_info.foreign_network.insert(
+            ForeignNetworkRouteInfoKey {
+                peer_id: 1,
+                ..Default::default()
+            },
+            ForeignNetworkRouteInfoEntry {
+                version: 1,
+                ..Default::default()
+            },
+        );
+        let update = sender.build_foreign_network_info(&session).unwrap();
+        assert_eq!(update.infos.len(), 1);
+        assert_eq!(sender.build_foreign_network_info(&session).unwrap(), update);
+        session.update_dst_saved_foreign_network_version(&update, 2);
+        assert!(sender.build_foreign_network_info(&session).is_none());
     }
 
     #[tokio::test]
