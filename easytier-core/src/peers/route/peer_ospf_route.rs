@@ -1386,10 +1386,9 @@ impl SyncedRouteInfo {
             if info.peer_route_id != my_peer_route_id
                 && info.version > self.get_peer_info_version_with_default(info.peer_id)
             {
-                // if dst peer send to us with higher version info of my peer, our peer id is duplicated
-                // TODO: handle this better. restart peer manager?
-                panic!("my peer id is duplicated");
-                // return Err(Error::DuplicatePeerId);
+                // Honest peers never send our own info back to us, so refuse the message
+                // instead of treating it as proof that our peer id is duplicated.
+                return Err(Error::DuplicatePeerId);
             }
         } else if info.peer_id == dst_peer_id {
             let Some(dst_peer_route_id) = dst_peer_route_id else {
@@ -1415,10 +1414,8 @@ impl SyncedRouteInfo {
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
     ) -> Result<(), Error> {
-        let mut need_inc_version = false;
-        for (idx, route_info) in peer_infos.iter().enumerate() {
-            let mut route_info = route_info.clone();
-            let raw_route_info = &raw_peer_infos[idx];
+        // Check the whole batch first, so that a refused message changes nothing.
+        for route_info in peer_infos {
             self.check_duplicate_peer_id(
                 my_peer_id,
                 my_peer_route_id,
@@ -1431,8 +1428,14 @@ impl SyncedRouteInfo {
                 } else {
                     None
                 },
-                &route_info,
+                route_info,
             )?;
+        }
+
+        let mut need_inc_version = false;
+        for (idx, route_info) in peer_infos.iter().enumerate() {
+            let mut route_info = route_info.clone();
+            let raw_route_info = &raw_peer_infos[idx];
 
             let mut guard = self.peer_infos.write();
             // time between peers may not be synchronized, so update last_update to local now.
@@ -3636,11 +3639,9 @@ impl PeerRouteServiceImpl {
                             ?cleared,
                             "stale non-initiator route sync rejected"
                         );
-                    } else if err == Error::DuplicatePeerId as i32 {
-                        if !self.context.feature_flags().is_public_server {
-                            panic!("duplicate peer id");
-                        }
                     } else {
+                        // DuplicatePeerId is handled here too: the code comes from the remote
+                        // peer, so report it and retry instead of exiting.
                         tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");
                         session
                             .need_sync_initiator_info
@@ -3726,6 +3727,34 @@ impl Debug for RouteSessionManager {
     }
 }
 
+/// Refuses a route message whose fields don't fit together, before any of it is applied.
+fn check_sync_route_info_request(
+    request: &SyncRouteInfoRequest,
+) -> Result<(), rpc_types::error::Error> {
+    if let Some(ConnInfo::ConnBitmap(conn_bitmap)) = &request.conn_info {
+        let peer_count = conn_bitmap.peer_ids.len() as u64;
+        let required_len = peer_count.saturating_mul(peer_count).div_ceil(8);
+        if (conn_bitmap.bitmap.len() as u64) < required_len {
+            return Err(rpc_types::error::Error::MalformatRpcPacket(
+                "OSPF connection bitmap is too short for its peers".to_owned(),
+            ));
+        }
+    }
+
+    if let Some(foreign_network) = &request.foreign_network_infos
+        && foreign_network
+            .infos
+            .iter()
+            .any(|info| info.key.is_none() || info.value.is_none())
+    {
+        return Err(rpc_types::error::Error::MalformatRpcPacket(
+            "OSPF foreign network info is missing its key or value".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl OspfRouteRpc for RouteSessionManager {
     type Controller = BaseController;
@@ -3734,6 +3763,8 @@ impl OspfRouteRpc for RouteSessionManager {
         ctrl: BaseController,
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+        check_sync_route_info_request(&request)?;
+
         let from_peer_id = request.my_peer_id;
         let from_session_id = request.my_session_id;
         let is_initiator = request.is_initiator;
@@ -4327,9 +4358,11 @@ impl PublicIpv6RouteControl for OspfPublicIpv6RouteHandle {
                     .unwrap_or(false),
                 prefix: info
                     .ipv6_public_addr_prefix
-                    .map(Into::into)
-                    .map(|prefix: Ipv6Inet| prefix.network()),
-                lease: info.ipv6_public_addr_lease.map(Into::into),
+                    .and_then(|prefix| Ipv6Inet::try_from(prefix).ok())
+                    .map(|prefix| prefix.network()),
+                lease: info
+                    .ipv6_public_addr_lease
+                    .and_then(|lease| lease.try_into().ok()),
                 reachable: *peer_id == service_impl.my_peer_id
                     || service_impl.route_table.peer_reachable(*peer_id),
             })
@@ -6440,6 +6473,233 @@ mod tests {
         );
 
         route.stop().await;
+    }
+
+    async fn sync_from_peer(
+        route: &PeerRoute,
+        request: SyncRouteInfoRequest,
+    ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+        let request = SyncRouteInfoRequest {
+            my_peer_id: 2,
+            my_session_id: 22,
+            is_initiator: true,
+            ..request
+        };
+        let mut ctrl = BaseController::default();
+        ctrl.set_raw_input(request.encode_to_vec().into());
+        route.session_mgr.sync_route_info(ctrl, request).await
+    }
+
+    fn peer_infos_request(items: Vec<RoutePeerInfo>) -> SyncRouteInfoRequest {
+        SyncRouteInfoRequest {
+            peer_infos: Some(RoutePeerInfos { items }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn inconsistent_route_messages_are_refused() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let bitmap = |bitmap: &[u8]| SyncRouteInfoRequest {
+            conn_info: Some(ConnInfo::ConnBitmap(RouteConnBitmap {
+                peer_ids: [2, 3, 4]
+                    .map(|peer_id| PeerIdVersion {
+                        peer_id,
+                        version: 1,
+                    })
+                    .to_vec(),
+                bitmap: bitmap.to_vec(),
+            })),
+            ..Default::default()
+        };
+        let foreign = |key, value| SyncRouteInfoRequest {
+            foreign_network_infos: Some(RouteForeignNetworkInfos {
+                infos: vec![route_foreign_network_infos::Info { key, value }],
+            }),
+            ..Default::default()
+        };
+        let key = || {
+            Some(ForeignNetworkRouteInfoKey {
+                peer_id: 3,
+                network_name: "net".to_owned(),
+            })
+        };
+        let value = || Some(ForeignNetworkRouteInfoEntry::default());
+
+        for request in [
+            bitmap(&[]),
+            bitmap(&[0]),
+            foreign(None, value()),
+            foreign(key(), None),
+            foreign(None, None),
+        ] {
+            let ret = sync_from_peer(&route, request).await;
+            assert!(ret.is_err(), "{ret:?}");
+        }
+        let synced = &route.service_impl.synced_route_info;
+        assert!(synced.conn_map.read().is_empty());
+        assert!(synced.foreign_network.is_empty());
+
+        // Nine bits for three peers.
+        for request in [bitmap(&[0, 0]), foreign(key(), value())] {
+            let ret = sync_from_peer(&route, request).await.unwrap();
+            assert_eq!(ret.error, None);
+        }
+        assert!(synced.conn_map.read().contains_key(&3));
+        assert_eq!(synced.foreign_network.len(), 1);
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn own_peer_info_from_a_peer_refuses_the_whole_batch() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let row = |peer_id, version| RoutePeerInfo {
+            peer_id,
+            version,
+            peer_route_id: route.service_impl.my_peer_route_id.wrapping_add(1),
+            ..Default::default()
+        };
+        let synced = &route.service_impl.synced_route_info;
+        let version = synced.version.get();
+
+        let ret = sync_from_peer(&route, peer_infos_request(vec![row(3, 1), row(1, 1000)]))
+            .await
+            .unwrap();
+        assert_eq!(ret.error, Some(Error::DuplicatePeerId as i32));
+        assert!(!synced.peer_infos.read().contains_key(&3));
+        assert!(!synced.peer_infos.read().contains_key(&1));
+        assert_eq!(synced.version.get(), version);
+
+        let ret = sync_from_peer(&route, peer_infos_request(vec![row(2, 1), row(3, 1)]))
+            .await
+            .unwrap();
+        assert_eq!(ret.error, None);
+        assert!(synced.peer_infos.read().contains_key(&3));
+        route.stop().await;
+    }
+
+    #[test]
+    fn peer_info_of_the_receiver_is_never_sent() {
+        let service = test_service_impl(1);
+        let session = SyncRouteSession::new(1, 2);
+        assert!(session.check_saved_peer_info_update_to_date(2, 1000));
+        assert!(!session.check_saved_peer_info_update_to_date(3, 1000));
+
+        service
+            .synced_route_info
+            .fill_empty_peer_info(&BTreeSet::from([2]));
+        for info in service.synced_route_info.peer_infos.write().values_mut() {
+            info.version = 1000;
+        }
+        assert!(service.build_route_info(&session).is_none());
+    }
+
+    #[tokio::test]
+    async fn out_of_range_public_ipv6_prefixes_are_ignored() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let row = |peer_id, network_length| {
+            let inet = crate::proto::common::Ipv6Inet {
+                address: Some("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()),
+                network_length,
+            };
+            RoutePeerInfo {
+                peer_id,
+                version: 1,
+                ipv6_public_addr_prefix: Some(inet),
+                ipv6_public_addr_lease: Some(inet),
+                ..Default::default()
+            }
+        };
+
+        let ret = sync_from_peer(&route, peer_infos_request(vec![row(2, 200), row(3, 64)]))
+            .await
+            .unwrap();
+        assert_eq!(ret.error, None);
+
+        let snapshot = OspfPublicIpv6RouteHandle {
+            service_impl: Arc::downgrade(&route.service_impl),
+        }
+        .peer_route_snapshot();
+        let peer = |peer_id| snapshot.iter().find(|p| p.peer_id == peer_id).unwrap();
+        assert_eq!((peer(2).prefix, peer(2).lease), (None, None));
+        assert_eq!(peer(3).prefix, Some("2001:db8::/64".parse().unwrap()));
+        assert_eq!(peer(3).lease, Some("2001:db8::1/64".parse().unwrap()));
+        route.stop().await;
+    }
+
+    struct PairedPeerRpcTransport {
+        my_peer_id: PeerId,
+        tx: tokio::sync::mpsc::UnboundedSender<ZCPacket>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ZCPacket>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerRpcManagerTransport for PairedPeerRpcTransport {
+        fn my_peer_id(&self) -> PeerId {
+            self.my_peer_id
+        }
+
+        async fn send(&self, msg: ZCPacket, _dst_peer_id: PeerId) -> anyhow::Result<()> {
+            Ok(self.tx.send(msg)?)
+        }
+
+        async fn recv(&self) -> anyhow::Result<ZCPacket> {
+            let packet = self.rx.lock().await.recv().await;
+            packet.ok_or_else(|| anyhow::anyhow!("transport closed"))
+        }
+    }
+
+    #[derive(Clone)]
+    struct DuplicatePeerIdResponder;
+
+    #[async_trait::async_trait]
+    impl OspfRouteRpc for DuplicatePeerIdResponder {
+        type Controller = BaseController;
+
+        async fn sync_route_info(
+            &self,
+            _: BaseController,
+            _: SyncRouteInfoRequest,
+        ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+            Ok(SyncRouteInfoResponse {
+                error: Some(Error::DuplicatePeerId as i32),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_id_response_is_retried_like_other_errors() {
+        let (client_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (server_tx, client_rx) = tokio::sync::mpsc::unbounded_channel();
+        let start_rpc = |my_peer_id, tx, rx| {
+            let rpc = Arc::new(PeerRpcManager::new(PairedPeerRpcTransport {
+                my_peer_id,
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }));
+            rpc.run();
+            rpc
+        };
+        let client = start_rpc(1, client_tx, client_rx);
+        let server = start_rpc(2, server_tx, server_rx);
+        let service = test_service_impl(1);
+        server.rpc_server().registry().register(
+            OspfRouteRpcServer::new(DuplicatePeerIdResponder),
+            &service.context.network_name(),
+        );
+        let session = service.get_or_create_session(2);
+        session
+            .need_sync_initiator_info
+            .store(true, Ordering::Relaxed);
+
+        let outcome = service.sync_route_with_peer(2, client, true).await;
+        assert!(matches!(outcome, SyncOutcome::Failed));
+        assert!(session.need_sync_initiator_info.load(Ordering::Relaxed));
+        assert_eq!(session.rpc_tx_count.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

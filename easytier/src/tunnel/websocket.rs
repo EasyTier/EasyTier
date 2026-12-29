@@ -1167,4 +1167,41 @@ pub mod tests {
             .unwrap();
         SocketAddr::new(ip, port)
     }
+
+    #[tokio::test]
+    async fn oversized_messages_and_urls_are_errors() {
+        let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let local_url: url::Url = format!("ws://{addr}/").parse().unwrap();
+
+        for announced_len in [64 * 1024 * 1024 + 1, u64::MAX] {
+            let (client, accepted) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), tcp_listener.accept());
+            let client = RuntimeTcpSocket::new(client.unwrap());
+            let server = RuntimeTcpSocket::new(accepted.unwrap().0);
+            let (client, server) = tokio::join!(
+                connect_websocket_upgrade(client, &local_url),
+                upgrade_accepted(server, local_url.clone())
+            );
+            // A final binary frame with a 64-bit length and an all-zero mask.
+            let mut frame = vec![0x82, 0xff];
+            frame.extend_from_slice(&announced_len.to_be_bytes());
+            frame.extend_from_slice(&[0; 4]);
+            let mut client = client.unwrap();
+            client.write_all(&frame).await.unwrap();
+
+            let (mut packets, _sink) = server.unwrap().split();
+            let packet = timeout(Duration::from_secs(3), packets.next())
+                .await
+                .expect("the length should be refused at once");
+            assert!(matches!(packet, Some(Err(_))), "{packet:?}");
+        }
+
+        // An http::Uri is limited to 65,534 bytes, a url::Url is not.
+        let remote_url = format!("ws://{addr}/{}", "p".repeat(65_535));
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ret =
+            upgrade_connected(RuntimeTcpSocket::new(client), remote_url.parse().unwrap()).await;
+        assert!(ret.is_err());
+    }
 }

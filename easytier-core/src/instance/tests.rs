@@ -1092,6 +1092,150 @@ network_secret = "network-secret"
 
     #[cfg(feature = "management")]
     #[tokio::test]
+    async fn manual_route_patch_with_an_invalid_prefix_changes_nothing() {
+        use easytier_proto::{
+            api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch},
+            common::Ipv4Inet,
+        };
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            "routes = ['10.20.0.0/24']\n\
+             [network_identity]\nnetwork_name = 'manual-routes'\nnetwork_secret = 'secret'",
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+        let patch = |action, network_length| RoutePatch {
+            action: action as i32,
+            cidr: Some(Ipv4Inet {
+                address: Some(std::net::Ipv4Addr::new(10, 30, 0, 0).into()),
+                network_length,
+            }),
+        };
+        let clear = RoutePatch {
+            action: ConfigPatchAction::Clear as i32,
+            ..Default::default()
+        };
+        let expected = Some(vec!["10.20.0.0/24".parse::<cidr::Ipv4Cidr>().unwrap()]);
+
+        for mode in [Some(true), Some(false), None] {
+            for routes in [
+                vec![clear, patch(ConfigPatchAction::Add, 33)],
+                vec![
+                    clear,
+                    patch(ConfigPatchAction::Add, 24),
+                    patch(ConfigPatchAction::Add, 256),
+                ],
+                vec![patch(ConfigPatchAction::Remove, 33)],
+            ] {
+                let ret = crate::management::apply_config_patch(
+                    &instance,
+                    InstanceConfigPatch {
+                        enable_manual_routes: mode,
+                        routes,
+                        ..Default::default()
+                    },
+                    Some(&persistence),
+                )
+                .await;
+                assert!(ret.is_err(), "{mode:?}");
+                assert_eq!(instance.toml_config().unwrap().get_routes(), expected);
+                assert_eq!(
+                    instance.runtime_config.snapshot().services.manual_routes,
+                    expected
+                        .as_ref()
+                        .map(|routes| routes.iter().copied().collect())
+                );
+                assert!(persistence.writes.lock().unwrap().is_empty());
+            }
+        }
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
+    async fn proxy_network_patch_with_an_invalid_prefix_changes_nothing() {
+        use easytier_proto::{
+            api::config::{ConfigPatchAction, InstanceConfigPatch, ProxyNetworkPatch},
+            common::Ipv4Inet,
+        };
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            "[[proxy_network]]\ncidr = '10.20.0.0/24'\n\
+             [network_identity]\nnetwork_name = 'proxy-networks'\nnetwork_secret = 'secret'",
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+        let inet = |network_length| Ipv4Inet {
+            address: Some(std::net::Ipv4Addr::new(10, 30, 0, 0).into()),
+            network_length,
+        };
+        let patch = |action, cidr: Option<u32>, mapped_cidr: Option<u32>| ProxyNetworkPatch {
+            action: action as i32,
+            cidr: cidr.map(inet),
+            mapped_cidr: mapped_cidr.map(inet),
+        };
+        let clear = patch(ConfigPatchAction::Clear, None, None);
+        let add = |cidr, mapped_cidr| patch(ConfigPatchAction::Add, cidr, mapped_cidr);
+        let apply = |proxy_networks| {
+            crate::management::apply_config_patch(
+                &instance,
+                InstanceConfigPatch {
+                    proxy_networks,
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+        };
+        let configured = || instance.toml_config().unwrap().get_proxy_cidrs();
+        let running = || {
+            let snapshot = instance.runtime_config.snapshot();
+            snapshot.peer.runtime.core.routes.proxy_networks.clone()
+        };
+        let initial = configured();
+        assert_eq!(running(), [proxy_network("10.20.0.0/24", None)]);
+
+        for patches in [
+            vec![clear, add(Some(33), None)],
+            vec![clear, add(Some(24), Some(33))],
+            vec![clear, add(Some(24), None), add(Some(256), None)],
+            vec![clear, patch(ConfigPatchAction::Remove, Some(33), None)],
+        ] {
+            assert!(apply(patches.clone()).await.is_err(), "{patches:?}");
+            assert_eq!(configured(), initial, "{patches:?}");
+            assert_eq!(running(), [proxy_network("10.20.0.0/24", None)]);
+            assert!(persistence.writes.lock().unwrap().is_empty());
+        }
+
+        // Prefixes that an action doesn't use are ignored, and valid patches apply in order.
+        apply(vec![
+            add(Some(16), None),
+            patch(ConfigPatchAction::Clear, Some(33), None),
+            add(None, Some(33)),
+            add(Some(24), None),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(running(), [proxy_network("10.30.0.0/24", None)]);
+        assert_eq!(persistence.writes.lock().unwrap().len(), 1);
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
     async fn managed_credential_patch_is_durable_atomic_and_does_not_restart() {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
         use easytier_proto::api::{
@@ -3435,6 +3579,8 @@ virtual_ip = "10.82.0.2/24"
         let mut config = test_config("wrapped-destination");
         config.peer.snapshot.flags.enable_kcp_proxy = false;
         config.peer.snapshot.flags.disable_kcp_input = false;
+        config.peer.snapshot.runtime.core.routes.proxy_networks =
+            vec![proxy_network("10.1.0.0/24", None)];
         let engine = Arc::new(RecordingProxyService::default());
         let (connections, mut connection_receiver) = tokio::sync::mpsc::unbounded_channel();
         let host = Arc::new(TestHost {
@@ -3455,7 +3601,7 @@ virtual_ip = "10.82.0.2/24"
             WrappedTransportRole::Destination,
         ));
 
-        let destination: SocketAddr = "127.0.0.1:20100".parse().unwrap();
+        let destination: SocketAddr = "10.1.0.5:20100".parse().unwrap();
         let ingress = engine
             .destination_ingress()
             .expect("core should inject a destination ingress");
@@ -3463,6 +3609,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    src_peer_id: 2,
                     src: "10.0.0.2:40000".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -3517,6 +3664,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    src_peer_id: 2,
                     src: "10.0.0.2:40001".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -3562,6 +3710,7 @@ virtual_ip = "10.82.0.2/24"
             ingress
                 .submit(
                     crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                        src_peer_id: 2,
                         src: "10.0.0.2:40002".parse().unwrap(),
                         dst: destination,
                         initial_acl_packet_size: 16,

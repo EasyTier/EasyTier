@@ -3394,9 +3394,19 @@ pub(crate) async fn try_handle_foreign_network_packet(
         return Ok(());
     }
 
-    let foreign_hdr = packet.foreign_network_hdr().unwrap();
-    let foreign_network_name = foreign_hdr.get_network_name(packet.payload());
-    let foreign_peer_id = foreign_hdr.get_dst_peer_id();
+    let Some((foreign_network_name, foreign_peer_id)) =
+        packet.foreign_network_hdr().and_then(|foreign_hdr| {
+            let network_name = foreign_hdr.get_network_name(packet.payload())?;
+            Some((network_name, foreign_hdr.get_dst_peer_id()))
+        })
+    else {
+        tracing::debug!(
+            ?from_peer_id,
+            ?to_peer_id,
+            "drop malformed foreign network packet"
+        );
+        return Ok(());
+    };
 
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
@@ -3417,16 +3427,20 @@ pub(crate) async fn try_handle_foreign_network_packet(
     // NOTICE: the to peer id is modified by the src from foreign network my peer id to the origin my peer id
     if to_peer_id == my_peer_id {
         // packet sent from other peer to me, extract the inner packet and forward it
+        let Some(inner_packet) = packet.foreign_network_packet() else {
+            tracing::debug!(
+                ?from_peer_id,
+                ?foreign_network_name,
+                "drop foreign network packet without a valid inner packet"
+            );
+            return Ok(());
+        };
         add_counter(
             MetricName::TrafficBytesForeignForwardRx,
             MetricName::TrafficPacketsForeignForwardRx,
         );
         if let Err(e) = foreign_network_manager
-            .forward_foreign_network_packet(
-                &foreign_network_name,
-                foreign_peer_id,
-                packet.foreign_network_packet(),
-            )
+            .forward_foreign_network_packet(&foreign_network_name, foreign_peer_id, inner_packet)
             .await
         {
             tracing::debug!(
@@ -5275,5 +5289,237 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+
+    #[tokio::test]
+    async fn malformed_foreign_network_packets_are_dropped() {
+        let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        let mut inner = ZCPacket::new_with_payload(b"inner");
+        inner.fill_peer_manager_hdr(3, 4, PacketType::Data as u8);
+        let valid = ZCPacket::new_for_foreign_network(&"foreign".to_owned(), 4, &inner);
+        let valid = valid.payload();
+        let patched = |offset: usize, value: &[u8]| {
+            let mut payload = valid.to_vec();
+            payload[offset..offset + value.len()].copy_from_slice(value);
+            payload
+        };
+        let max = u16::MAX.to_ne_bytes();
+
+        for (case, payload, has_name, has_inner) in [
+            ("valid", valid.to_vec(), true, true),
+            ("empty", Vec::new(), false, false),
+            ("short header", vec![0; 4], false, false),
+            ("name offset", patched(6, &max), false, true),
+            ("name length", patched(8, &max), false, true),
+            ("name encoding", patched(12, &[0xff]), false, true),
+            ("header length", patched(0, &max), true, false),
+            ("short inner packet", valid[..20].to_vec(), true, false),
+        ] {
+            for is_local in [true, false] {
+                let to_peer_id = core.my_peer_id.wrapping_add(!is_local as u32);
+                let mut packet = ZCPacket::new_with_payload(&payload);
+                packet.fill_peer_manager_hdr(2, to_peer_id, PacketType::ForeignNetworkPacket as u8);
+                assert_eq!(
+                    packet.clone().foreign_network_packet().is_some(),
+                    has_inner,
+                    "{case}"
+                );
+                let ret = try_handle_foreign_network_packet(
+                    packet,
+                    core.my_peer_id,
+                    &core.peers,
+                    &core.foreign_network_manager,
+                    &StatsManager::new(),
+                    false,
+                )
+                .await;
+                // An envelope for another peer is handed back only if its name is readable.
+                assert_eq!(ret.is_err(), !is_local && has_name, "{case}");
+            }
+        }
+        core.clear_resources().await;
+    }
+
+    async fn connect_over_ring(client: &PeerManagerCore, server: &PeerManagerCore) {
+        client.run().await.unwrap();
+        server.run().await.unwrap();
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (client_ret, server_ret) = tokio::join!(
+            client.add_client_tunnel(left),
+            server.add_tunnel_as_server(right)
+        );
+        client_ret.unwrap();
+        server_ret.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_name_that_does_not_fit_the_relay_header_is_refused() {
+        // Each length is used by a network of its own; the header is ten bytes long.
+        for (len, is_allowed) in [(65_525, true), (65_526, false), (65_536, false)] {
+            let network_name = "n".repeat(len);
+            let mut config = PortablePeerManagerConfig::new(portable_runtime_config("relay-net"));
+            config.snapshot.flags.relay_network_whitelist = "*".to_owned();
+            let relay = build_portable_config_for_test(config).unwrap();
+            let client = build_portable_for_test(portable_runtime_config(&network_name)).unwrap();
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (_, admitted) = tokio::join!(
+                client.add_client_tunnel(left),
+                relay.add_tunnel_as_server(right)
+            );
+            assert_eq!(admitted.is_ok(), is_allowed, "{len}: {admitted:?}");
+            assert_eq!(
+                relay
+                    .foreign_network_manager
+                    .get_network_peer_id(&network_name)
+                    .is_some(),
+                is_allowed
+            );
+
+            if is_allowed {
+                let mut inner = ZCPacket::new_with_payload(b"inner");
+                inner.fill_peer_manager_hdr(3, 4, PacketType::RpcReq as u8);
+                let packet = ZCPacket::new_for_foreign_network(&network_name, 4, &inner);
+                let header = packet.foreign_network_hdr().unwrap();
+                assert_eq!(
+                    header.get_network_name(packet.payload()),
+                    Some(network_name)
+                );
+                assert!(packet.foreign_network_packet().is_some());
+            }
+            client.clear_resources().await;
+            relay.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn relayed_network_gets_an_error_for_an_out_of_range_lease_prefix() {
+        use crate::proto::{
+            peer_rpc::{
+                PublicIpv6AddrRpc, PublicIpv6AddrRpcClientFactory, RenewIpv6PublicAddrLeaseRequest,
+            },
+            rpc_types::controller::{BaseController, Controller},
+        };
+
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("relay-net"));
+        config.snapshot.flags.relay_network_whitelist = "*".to_owned();
+        let relay = build_portable_config_for_test(config).unwrap();
+        let client = build_portable_for_test(portable_runtime_config("client-net")).unwrap();
+        connect_over_ring(&client, &relay).await;
+        let relay_peer_id = relay
+            .foreign_network_manager
+            .get_network_peer_id("client-net")
+            .unwrap();
+
+        for network_length in [128, 129, 200, 256] {
+            let mut ctrl = BaseController::default();
+            ctrl.set_timeout_ms(3000);
+            let error = client
+                .peer_rpc_mgr
+                .rpc_client()
+                .scoped_client::<PublicIpv6AddrRpcClientFactory<BaseController>>(
+                    client.my_peer_id,
+                    relay_peer_id,
+                    "client-net".to_owned(),
+                )
+                .renew_lease(
+                    ctrl,
+                    RenewIpv6PublicAddrLeaseRequest {
+                        peer_id: client.my_peer_id,
+                        inst_id: Some(uuid::Uuid::from_u128(1).into()),
+                        leased_addr: Some(crate::proto::common::Ipv6Inet {
+                            address: None,
+                            network_length,
+                        }),
+                    },
+                )
+                .await
+                .unwrap_err();
+            // The relay has no provider, so a valid request also ends with an error.
+            assert!(
+                !matches!(error, crate::proto::rpc_types::error::Error::Timeout(_)),
+                "no answer for /{network_length}: {error:?}"
+            );
+        }
+        client.clear_resources().await;
+        relay.clear_resources().await;
+    }
+
+    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+    #[tokio::test]
+    async fn dhcp_ignores_peer_addresses_with_an_out_of_range_prefix() {
+        use crate::{
+            gateway::dhcp::DhcpRouteSource as _,
+            proto::{
+                peer_rpc::{
+                    OspfRouteRpc, OspfRouteRpcClientFactory, RoutePeerInfo, RoutePeerInfos,
+                    SyncRouteInfoRequest,
+                },
+                rpc_types::controller::BaseController,
+            },
+        };
+
+        let node = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        let peer = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        connect_over_ring(&peer, &node).await;
+
+        for (session, (v4_len, v6_len, is_valid)) in
+            [(24, 64, true), (200, 200, false)].into_iter().enumerate()
+        {
+            let version = 1000 + session as u32;
+            let info = RoutePeerInfo {
+                peer_id: peer.my_peer_id,
+                version,
+                ipv4_addr: Some(std::net::Ipv4Addr::new(10, 0, 0, 2).into()),
+                network_length: v4_len,
+                ipv6_addr: Some(crate::proto::common::Ipv6Inet {
+                    address: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+                    network_length: v6_len,
+                }),
+                ..Default::default()
+            };
+            // A separate sender id keeps the peer's own route session untouched.
+            let response = peer
+                .peer_rpc_mgr
+                .rpc_client()
+                .scoped_client::<OspfRouteRpcClientFactory<BaseController>>(
+                    peer.my_peer_id,
+                    node.my_peer_id,
+                    "portable-net".to_owned(),
+                )
+                .sync_route_info(
+                    BaseController::default(),
+                    SyncRouteInfoRequest {
+                        my_peer_id: u32::MAX - version,
+                        my_session_id: 1,
+                        is_initiator: true,
+                        peer_infos: Some(RoutePeerInfos { items: vec![info] }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.error, None);
+
+            let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let routes = node.get_route().list_routes().await;
+                    if routes.iter().any(|route| {
+                        route
+                            .ipv4_addr
+                            .is_some_and(|addr| addr.network_length == v4_len)
+                    }) {
+                        break node.dhcp_route_snapshot().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the peer must become reachable");
+            assert!(snapshot.has_routes);
+            assert_eq!(snapshot.used_ipv4.len(), is_valid as usize);
+            assert_eq!(snapshot.used_ipv6.len(), is_valid as usize);
+        }
+        peer.clear_resources().await;
+        node.clear_resources().await;
     }
 }

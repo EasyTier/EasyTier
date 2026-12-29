@@ -92,7 +92,8 @@ impl IcmpProxyEngine {
         let mapped_destination = ipv4.dst_addr();
         let real_destination = self.cidr_table.lookup_v4(mapped_destination);
         let is_local_no_tun = context.no_tun && mapped_destination == virtual_ipv4;
-        if real_destination.is_none() && !header.is_exit_node() && !is_local_no_tun {
+        let is_exit_node = context.enable_exit_node && header.is_exit_node();
+        if real_destination.is_none() && !is_exit_node && !is_local_no_tun {
             return IcmpProxyAction::Pass;
         }
 
@@ -317,6 +318,33 @@ mod tests {
             ),
             IcmpProxyAction::Pass
         ));
+    }
+
+    #[test]
+    fn exit_node_flag_needs_an_enabled_exit_node() {
+        let engine = engine(Some(ProxyCidrRule {
+            cidr: "10.10.0.0/16".parse().unwrap(),
+            mapped_cidr: None,
+        }));
+        let mut packet = echo_request("10.0.0.2".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        packet
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        for enable_exit_node in [false, true] {
+            let action = engine.handle_peer_packet(
+                &packet,
+                IcmpProxyContext {
+                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                    enable_exit_node,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                matches!(action, IcmpProxyAction::SendToSocket { .. }),
+                enable_exit_node
+            );
+        }
     }
 
     #[test]

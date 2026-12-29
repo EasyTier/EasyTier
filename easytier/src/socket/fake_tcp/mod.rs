@@ -423,11 +423,13 @@ impl FakeTcpSocketListener {
                 stack::State::Established,
             );
             let Some(socket) = socket else {
-                tracing::warn!(
-                    interface_name = res.interface_name,
-                    "fake_tcp stack closed while accepting connection, dropping accepted socket"
-                );
-                self.stack_map.remove(&res.interface_name);
+                if stack.is_closed() {
+                    tracing::warn!(
+                        interface_name = res.interface_name,
+                        "fake_tcp stack closed while accepting connection, dropping accepted socket"
+                    );
+                    self.stack_map.remove(&res.interface_name);
+                }
                 continue;
             };
             break (res, stack, socket);

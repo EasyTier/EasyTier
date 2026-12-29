@@ -321,6 +321,9 @@ pub struct ForeignNetworkPacketHeader {
 }
 
 impl ForeignNetworkPacketHeader {
+    /// `header_len` covers this header and the name, and has to fit its 16 bits.
+    pub const MAX_NETWORK_NAME_LEN: usize = u16::MAX as usize - std::mem::size_of::<Self>();
+
     pub fn new(dst_peer_id: u32, network_name: &str) -> Self {
         let network_name_offset = std::mem::size_of::<ForeignNetworkPacketHeader>() as u16;
         let network_name_len = network_name.len() as u16;
@@ -333,12 +336,12 @@ impl ForeignNetworkPacketHeader {
         }
     }
 
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
+    /// Returns `None` if the name lies outside of the payload or isn't valid UTF-8.
+    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> Option<String> {
         let offset = self.network_name_offset.get() as usize;
         let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
+        let name = zc_packet_payload.get(offset..offset + len)?;
+        std::str::from_utf8(name).ok().map(str::to_owned)
     }
 
     pub fn get_dst_peer_id(&self) -> u32 {
@@ -836,6 +839,20 @@ impl ZCPacket {
         self.inner.len()
     }
 
+    /// Drops trailing payload bytes beyond `len`.
+    ///
+    /// A packet read from a host TUN device may carry trailing bytes that are
+    /// not part of the IP packet (e.g. the Ethernet minimum-frame padding that
+    /// the Linux flow offload fast path leaves on the skb), so the host
+    /// adapter trims the payload down to the IP packet before forwarding it.
+    pub fn truncate_payload(&mut self, len: usize) {
+        let new_len = self
+            .payload_offset()
+            .saturating_add(len)
+            .min(self.inner.len());
+        self.inner.truncate(new_len);
+    }
+
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.for_each_packet_mut(|packet| {
             let payload_len = packet.payload_len();
@@ -974,10 +991,11 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
-    pub fn foreign_network_packet(mut self) -> Self {
+    /// Extracts the inner packet. Returns `None` if the envelope doesn't hold one.
+    pub fn foreign_network_packet(mut self) -> Option<Self> {
+        self.foreign_network_inner_packet_info()?;
         let batch = self.batch.take();
-        let hdr = self.foreign_network_hdr().unwrap();
-        let foreign_hdr_len = hdr.get_header_len();
+        let foreign_hdr_len = self.foreign_network_hdr()?.get_header_len();
 
         let mut packet = Self::new_from_buf(
             {
@@ -987,15 +1005,16 @@ impl ZCPacket {
             ZCPacketType::DummyTunnel,
         );
         packet.flow_hash = self.flow_hash;
-        packet.batch = batch.map(|rest| {
-            Box::new(
+        packet.batch = match batch {
+            Some(rest) => Some(Box::new(
                 (*rest)
                     .into_iter()
                     .map(Self::foreign_network_packet)
-                    .collect(),
-            )
-        });
-        packet
+                    .collect::<Option<_>>()?,
+            )),
+            None => None,
+        };
+        Some(packet)
     }
 
     pub fn get_src_peer_id(&self) -> Option<u32> {
@@ -1033,6 +1052,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn truncate_payload_drops_trailing_bytes() {
+        let mut packet = ZCPacket::new_with_payload(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(packet.payload_len(), 6);
+
+        packet.truncate_payload(3);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+
+        // Asking for a longer payload keeps the packet unchanged, even when
+        // the addition of the payload offset would overflow.
+        packet.truncate_payload(10);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+        packet.truncate_payload(usize::MAX);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+    }
+
     #[cfg(feature = "aes-gcm")]
     #[test]
     fn rpc_batch_foreign_wrapping_preserves_each_wire_packet() {
@@ -1066,6 +1101,7 @@ mod tests {
         }
         let restored: Vec<_> = wrapped
             .foreign_network_packet()
+            .unwrap()
             .into_batch()
             .map(|mut packet| {
                 assert!(packet.peer_manager_header().unwrap().is_encrypted());

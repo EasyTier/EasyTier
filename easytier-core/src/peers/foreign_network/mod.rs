@@ -29,7 +29,7 @@ use crate::{
         task::reap_joinset_background,
         token_bucket::ArcByteLimiter,
     },
-    packet::{PacketType, ZCPacket},
+    packet::{ForeignNetworkPacketHeader, PacketType, ZCPacket},
     peers::peer_center::instance::{PeerCenterInstance, PeerCenterPeerManagerTrait},
     peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_from_chan},
     proto::core_peer::peer::{PeerConnInfo, Route as CoreRoute},
@@ -1011,6 +1011,14 @@ impl ForeignNetworkManager {
     }
 
     fn relay_data_allowed(&self, network_name: &str) -> Result<bool, Error> {
+        if network_name.len() > ForeignNetworkPacketHeader::MAX_NETWORK_NAME_LEN {
+            return Err(anyhow::anyhow!(
+                "foreign network name is too long: {} bytes",
+                network_name.len()
+            )
+            .into());
+        }
+
         let flags = self.parent_context.flags();
         let allowed =
             check_network_in_relay_whitelist(&flags.relay_network_whitelist, network_name);

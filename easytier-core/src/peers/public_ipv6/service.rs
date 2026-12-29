@@ -533,38 +533,45 @@ impl PublicIpv6Service {
                 .await
         };
 
-        let mut state_changed = state_changed;
+        self.apply_lease_reply(provider, reply, state_changed)
+    }
 
-        match reply {
-            Ok(reply) if reply.error_msg.is_none() => {
-                let Some(leased_addr) = reply.leased_addr.map(Into::into) else {
-                    return false;
-                };
-                let valid_until = reply
-                    .valid_until
-                    .and_then(|ts| SystemTime::try_from(ts).ok())
-                    .unwrap_or_else(|| SystemTime::now() + PUBLIC_IPV6_LEASE_TTL);
-                let next_state = PublicIpv6ClientState {
-                    provider: provider.clone(),
-                    lease: PublicIpv6ProviderLease {
-                        peer_id: self.my_peer_id(),
-                        inst_id,
-                        addr: leased_addr,
-                        valid_until,
-                        reused: reply.reused,
-                    },
-                    last_error: None,
-                };
-                state_changed |= self.set_client_state(Some(next_state));
-            }
-            Ok(_) | Err(_) => {
-                let should_clear = current
-                    .as_ref()
-                    .map(|state| state.lease.valid_until <= SystemTime::now())
-                    .unwrap_or(true);
-                if should_clear {
-                    state_changed |= self.set_client_state(None);
-                }
+    /// Update the client state from the reply to an acquire or renew request, and publish it if
+    /// it has changed. Returns whether the local peer info has changed.
+    pub(super) fn apply_lease_reply(
+        &self,
+        provider: PublicIpv6Provider,
+        reply: rpc_types::error::Result<Ipv6PublicAddrLeaseReply>,
+        mut state_changed: bool,
+    ) -> bool {
+        if let Ok(reply) = reply
+            && reply.error_msg.is_none()
+            && let Some(leased_addr) = reply.leased_addr.and_then(|addr| addr.try_into().ok())
+        {
+            let valid_until = reply
+                .valid_until
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                .unwrap_or_else(|| SystemTime::now() + PUBLIC_IPV6_LEASE_TTL);
+            let next_state = PublicIpv6ClientState {
+                provider,
+                lease: PublicIpv6ProviderLease {
+                    peer_id: self.my_peer_id(),
+                    inst_id: self.runtime.instance_id(),
+                    addr: leased_addr,
+                    valid_until,
+                    reused: reply.reused,
+                },
+                last_error: None,
+            };
+            state_changed |= self.set_client_state(Some(next_state));
+        } else {
+            // A reply without a usable address is a failed request, too. Keep the current lease
+            // until it expires.
+            let expired = self
+                .current_client_state()
+                .is_some_and(|state| state.lease.valid_until <= SystemTime::now());
+            if expired {
+                state_changed |= self.set_client_state(None);
             }
         }
 
@@ -696,7 +703,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
             .inst_id
             .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
             .into();
-        let requested_addr = request.leased_addr.map(Into::into);
+        let requested_addr = request.leased_addr.map(TryInto::try_into).transpose()?;
 
         match service
             .acquire_lease(request.peer_id, inst_id, true, requested_addr)

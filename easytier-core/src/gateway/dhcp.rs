@@ -234,11 +234,11 @@ impl DhcpRouteSource for PeerManagerCore {
             has_routes: !routes.is_empty(),
             used_ipv4: routes
                 .iter()
-                .filter_map(|route| route.ipv4_addr.map(Into::into))
+                .filter_map(|route| route.ipv4_addr?.try_into().ok())
                 .collect(),
             used_ipv6: routes
                 .iter()
-                .filter_map(|route| route.ipv6_addr.map(Ipv6Inet::from))
+                .filter_map(|route| route.ipv6_addr?.try_into().ok())
                 .collect(),
         }
     }

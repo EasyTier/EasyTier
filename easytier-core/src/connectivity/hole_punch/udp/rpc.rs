@@ -1,4 +1,8 @@
-use std::{fmt, net::SocketAddr, sync::Arc};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 
@@ -29,6 +33,16 @@ use crate::{
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
+
+// Another peer decides how many packets we send, and where. These limits are well above
+// what the hole punch client asks for: 2 packets in each of 5 batches every 400 ms, the
+// public addresses found by STUN, 50 ports and 25 sockets.
+const MAX_PACKETS_PER_BATCH: u32 = 10;
+const MAX_PACKET_BATCHES: u32 = 20;
+const MAX_PACKET_INTERVAL_MS: u32 = 2000;
+const MAX_PUBLIC_IPS: usize = 8;
+const MAX_PORTS: u32 = 256;
+const MAX_UDP_SOCKETS: u32 = 100;
 
 fn cone_controller() -> BaseController {
     BaseController {
@@ -378,10 +392,18 @@ fn cone_request_from_rpc(
         listener_mapped_addr: listener_addr.into(),
         dest_addr: dest_addr.into(),
         transaction_id: input.transaction_id,
-        packet_count_per_batch: input.packet_count_per_batch,
-        packet_batch_count: input.packet_batch_count,
-        packet_interval_ms: input.packet_interval_ms,
+        packet_count_per_batch: input.packet_count_per_batch.min(MAX_PACKETS_PER_BATCH),
+        packet_batch_count: input.packet_batch_count.min(MAX_PACKET_BATCHES),
+        packet_interval_ms: input.packet_interval_ms.min(MAX_PACKET_INTERVAL_MS),
     })
+}
+
+fn public_ips_from_rpc(public_ips: Vec<crate::proto::common::Ipv4Addr>) -> Vec<Ipv4Addr> {
+    public_ips
+        .into_iter()
+        .take(MAX_PUBLIC_IPS)
+        .map(Into::into)
+        .collect()
 }
 
 fn hard_symmetric_request_from_rpc(
@@ -392,7 +414,7 @@ fn hard_symmetric_request_from_rpc(
     ))?;
     Ok(SendPunchPacketHardSym {
         listener_mapped_addr: listener_addr.into(),
-        public_ips: input.public_ips.into_iter().map(Into::into).collect(),
+        public_ips: public_ips_from_rpc(input.public_ips),
         transaction_id: input.transaction_id,
         port_index: input.port_index,
         round: input.round,
@@ -407,10 +429,10 @@ fn easy_symmetric_request_from_rpc(
     ))?;
     Ok(SendPunchPacketEasySym {
         listener_mapped_addr: listener_addr.into(),
-        public_ips: input.public_ips.into_iter().map(Into::into).collect(),
+        public_ips: public_ips_from_rpc(input.public_ips),
         transaction_id: input.transaction_id,
         base_port_num: input.base_port_num,
-        max_port_num: input.max_port_num,
+        max_port_num: input.max_port_num.min(MAX_PORTS),
         is_incremental: input.is_incremental,
     })
 }
@@ -425,7 +447,7 @@ fn both_easy_symmetric_request_from_rpc(
         transaction_id: input.transaction_id,
         public_ip: public_ip.into(),
         dst_port_num: input.dst_port_num,
-        udp_socket_count: input.udp_socket_count,
+        udp_socket_count: input.udp_socket_count.min(MAX_UDP_SOCKETS),
         wait_time_ms: input.wait_time_ms,
     })
 }
@@ -765,6 +787,49 @@ mod tests {
         assert_eq!(rpc.dst_port_num, 34000);
         assert_eq!(rpc.wait_time_ms, 2500);
         assert_eq!(both_easy_symmetric_request_from_rpc(rpc).unwrap(), request);
+    }
+
+    #[test]
+    fn requests_from_peers_are_limited() {
+        let addr = Some("198.51.100.2:31002".parse::<SocketAddr>().unwrap().into());
+        let cone = cone_request_from_rpc(SendPunchPacketConeRequest {
+            listener_mapped_addr: addr,
+            dest_addr: addr,
+            packet_count_per_batch: u32::MAX,
+            packet_batch_count: u32::MAX,
+            packet_interval_ms: u32::MAX,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cone.packet_count_per_batch, MAX_PACKETS_PER_BATCH);
+        assert_eq!(cone.packet_batch_count, MAX_PACKET_BATCHES);
+        assert_eq!(cone.packet_interval_ms, MAX_PACKET_INTERVAL_MS);
+
+        let public_ips = vec![Ipv4Addr::new(203, 0, 113, 3).into(); 1000];
+        let hard = hard_symmetric_request_from_rpc(SendPunchPacketHardSymRequest {
+            listener_mapped_addr: addr,
+            public_ips: public_ips.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(hard.public_ips.len(), MAX_PUBLIC_IPS);
+        let easy = easy_symmetric_request_from_rpc(SendPunchPacketEasySymRequest {
+            listener_mapped_addr: addr,
+            public_ips,
+            max_port_num: u32::MAX,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(easy.public_ips.len(), MAX_PUBLIC_IPS);
+        assert_eq!(easy.max_port_num, MAX_PORTS);
+
+        let both = both_easy_symmetric_request_from_rpc(SendPunchPacketBothEasySymRequest {
+            public_ip: Some(Ipv4Addr::new(203, 0, 113, 3).into()),
+            udp_socket_count: u32::MAX,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(both.udp_socket_count, MAX_UDP_SOCKETS);
     }
 
     #[test]

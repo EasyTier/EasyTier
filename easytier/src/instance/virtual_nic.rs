@@ -46,6 +46,36 @@ use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
+#[cfg(any(target_os = "macos", test))]
+fn complete_ipv6_self_checksum(bytes: &mut [u8], local: Option<Ipv6Addr>) -> bool {
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv6Packet, TcpPacket, UdpPacket};
+
+    let Some(local) = local else { return false };
+    let Ok(mut ip) = Ipv6Packet::new_checked(bytes) else {
+        return false;
+    };
+    if ip.version() != 6 || ip.src_addr() != local || ip.dst_addr() != local {
+        return false;
+    }
+    let address = IpAddress::Ipv6(local);
+    match ip.next_header() {
+        IpProtocol::Tcp => {
+            let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) else {
+                return false;
+            };
+            tcp.fill_checksum(&address, &address);
+        }
+        IpProtocol::Udp => {
+            let Ok(mut udp) = UdpPacket::new_checked(ip.payload_mut()) else {
+                return false;
+            };
+            udp.fill_checksum(&address, &address);
+        }
+        _ => return false,
+    }
+    true
+}
+
 pin_project! {
     pub struct TunStream {
         #[pin]
@@ -99,7 +129,16 @@ impl Stream for TunStream {
         ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
 
         match ret {
-            Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
+            Ok(_) => {
+                let mut packet = ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC);
+                // Platforms that prepend packet information keep their own layout.
+                if !*self_mut.has_packet_info
+                    && let Some(ip_len) = ip_packet_len(packet.payload())
+                {
+                    packet.truncate_payload(ip_len);
+                }
+                Poll::Ready(Some(Ok(packet)))
+            }
             Err(err) => {
                 tracing::error!("tun stream error: {:?}", err);
                 Poll::Ready(None)
@@ -150,6 +189,41 @@ fn infer_proto(buf: &[u8]) -> PacketProtocol {
         4 => PacketProtocol::IPv4,
         6 => PacketProtocol::IPv6,
         _ => PacketProtocol::Other,
+    }
+}
+
+/// Returns the IP packet length carried by `buf`, excluding any trailing
+/// link-layer padding.
+///
+/// Linux keeps the Ethernet minimum-frame padding when a short packet is
+/// forwarded through the flow offload fast path, so a packet read from a TUN
+/// device can be longer than the length declared in its IP header.
+fn ip_packet_len(buf: &[u8]) -> Option<usize> {
+    match buf.first()? >> 4 {
+        4 => {
+            if buf.len() < 20 {
+                return None;
+            }
+            let header_len = usize::from(buf[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if header_len < 20 || total_len < header_len || total_len > buf.len() {
+                return None;
+            }
+            Some(total_len)
+        }
+        6 => {
+            if buf.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+            // A zero payload length is a jumbogram, which a TUN read cannot carry.
+            if payload_len == 0 {
+                return None;
+            }
+            let total_len = 40 + payload_len;
+            (total_len <= buf.len()).then_some(total_len)
+        }
+        _ => None,
     }
 }
 
@@ -593,7 +667,13 @@ impl VirtualNic {
         config.up();
 
         let _g = self.config.net_ns.guard();
-        Ok(tun::create(&config)?)
+        let device = tun::create(&config)?;
+        #[cfg(all(target_os = "macos", not(feature = "macos-ne")))]
+        {
+            // tun-easytier seeds an IPv4 alias even when the instance only configures IPv6.
+            self.ifcfg.remove_ip(&device.tun_name()?, None).await?;
+        }
+        Ok(device)
     }
 
     #[cfg(any(mobile, all(test, unix)))]
@@ -1268,6 +1348,8 @@ impl NicCtx {
     ) -> Result<(), Error> {
         // read from nic and write to corresponding tunnel
         let packet_plane = self.packet_plane.clone();
+        #[cfg(target_os = "macos")]
+        let global_ctx = self.global_ctx.clone();
         let close_notifier = self.close_notifier.clone();
         self.tasks.spawn(async move {
             while let Some(ret) = stream.next().await {
@@ -1275,7 +1357,18 @@ impl NicCtx {
                     tracing::error!("read from nic failed: {:?}", ret);
                     break;
                 }
-                Self::do_forward_nic_to_peers(ret.unwrap(), packet_plane.as_ref()).await;
+                let packet = ret.unwrap();
+                #[cfg(target_os = "macos")]
+                let packet = {
+                    // macOS exports self-addressed utun traffic with only a partial L4 checksum.
+                    let mut packet = packet;
+                    complete_ipv6_self_checksum(
+                        packet.mut_payload(),
+                        global_ctx.get_ipv6().map(|ip| ip.address()),
+                    );
+                    packet
+                };
+                Self::do_forward_nic_to_peers(packet, packet_plane.as_ref()).await;
             }
             close_notifier.notify_one();
             tracing::error!("nic closed when recving from it");
@@ -1760,7 +1853,7 @@ impl NicCtx {
 mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
-    use super::{NicCtx, VirtualNic};
+    use super::{NicCtx, VirtualNic, ip_packet_len};
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {
@@ -1780,6 +1873,37 @@ mod tests {
             assert_eq!(NicCtx::virtual_nic_config(&global_ctx).mtu(), expected);
             assert_eq!(global_ctx.get_flags().mtu, 1380);
         }
+    }
+
+    #[test]
+    fn ip_packet_len_ignores_trailing_padding() {
+        let mut ipv4 = vec![0u8; 20];
+        ipv4[0] = 0x45;
+        ipv4[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(ip_packet_len(&ipv4), Some(20));
+
+        // Flow offload keeps the Ethernet minimum-frame padding on short packets.
+        let mut padded_v4 = ipv4.clone();
+        padded_v4.extend_from_slice(&[0u8; 8]);
+        assert_eq!(ip_packet_len(&padded_v4), Some(20));
+        assert_eq!(ip_packet_len(&padded_v4[..19]), None);
+
+        let mut ipv6 = vec![0u8; 48];
+        ipv6[0] = 0x60;
+        ipv6[4..6].copy_from_slice(&8u16.to_be_bytes());
+        assert_eq!(ip_packet_len(&ipv6), Some(48));
+
+        let mut padded_v6 = ipv6.clone();
+        padded_v6.extend_from_slice(&[0u8; 8]);
+        assert_eq!(ip_packet_len(&padded_v6), Some(48));
+
+        // payload_len == 0 is a jumbogram, which a TUN read cannot carry.
+        let mut jumbogram = vec![0u8; 64];
+        jumbogram[0] = 0x60;
+        assert_eq!(ip_packet_len(&jumbogram), None);
+
+        assert_eq!(ip_packet_len(&[]), None);
+        assert_eq!(ip_packet_len(&[0x70; 20]), None);
     }
 
     #[cfg(target_os = "windows")]
@@ -2066,5 +2190,95 @@ mod tests {
         //     let tmp = EthernetPacket::new(tmp.get_bytes());
         //     println!("ret: {:?}", tmp.unwrap());
         // }
+    }
+}
+
+#[cfg(test)]
+mod self_checksum_tests {
+    use super::complete_ipv6_self_checksum;
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv6Packet, TcpPacket, UdpPacket};
+    use std::net::Ipv6Addr;
+
+    fn packet(protocol: IpProtocol) -> (Vec<u8>, Ipv6Addr) {
+        let local: Ipv6Addr = "fd77:244::6".parse().unwrap();
+        let mut bytes = vec![0u8; 84];
+        let mut ip = Ipv6Packet::new_unchecked(&mut bytes);
+        ip.set_version(6);
+        ip.set_payload_len(44);
+        ip.set_next_header(protocol);
+        ip.set_hop_limit(64);
+        ip.set_src_addr(local);
+        ip.set_dst_addr(local);
+        (bytes, local)
+    }
+
+    #[test]
+    fn tcp_self_checksum_covers_handshake_data_and_close() {
+        for flags in [
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let (mut bytes, local) = packet(IpProtocol::Tcp);
+            let address = IpAddress::Ipv6(local);
+            let mut tcp = TcpPacket::new_unchecked(&mut bytes[40..]);
+            tcp.set_header_len(20);
+            tcp.set_src_port(54543);
+            tcp.set_dst_port(51825);
+            tcp.set_syn(flags.0);
+            tcp.set_ack(flags.1);
+            tcp.set_fin(flags.2);
+            tcp.set_checksum(0xffb5);
+            assert!(!tcp.verify_checksum(&address, &address));
+            assert!(complete_ipv6_self_checksum(&mut bytes, Some(local)));
+            assert!(
+                TcpPacket::new_checked(&bytes[40..])
+                    .unwrap()
+                    .verify_checksum(&address, &address)
+            );
+        }
+    }
+
+    #[test]
+    fn udp_self_checksum_is_completed() {
+        let (mut bytes, local) = packet(IpProtocol::Udp);
+        let mut udp = UdpPacket::new_unchecked(&mut bytes[40..]);
+        udp.set_len(44);
+        udp.set_src_port(54543);
+        udp.set_dst_port(51825);
+        udp.set_checksum(0xffb5);
+        assert!(complete_ipv6_self_checksum(&mut bytes, Some(local)));
+        assert!(
+            UdpPacket::new_checked(&bytes[40..])
+                .unwrap()
+                .verify_checksum(&local.into(), &local.into())
+        );
+    }
+
+    #[test]
+    fn remote_inbound_and_other_protocols_are_unchanged() {
+        for protocol in [IpProtocol::Tcp, IpProtocol::Icmpv6, IpProtocol::Ipv6Frag] {
+            let (mut bytes, local) = packet(protocol);
+            if protocol == IpProtocol::Tcp {
+                Ipv6Packet::new_unchecked(&mut bytes).set_src_addr("fd77:244::7".parse().unwrap());
+            }
+            let original = bytes.clone();
+            assert!(!complete_ipv6_self_checksum(&mut bytes, Some(local)));
+            assert_eq!(bytes, original);
+        }
+    }
+
+    #[test]
+    fn missing_local_address_and_truncated_packets_are_unchanged() {
+        let (bytes, local) = packet(IpProtocol::Tcp);
+        for len in [0, 20, 39, 40, 59, 83] {
+            let mut short = bytes[..len].to_vec();
+            let original = short.clone();
+            assert!(!complete_ipv6_self_checksum(&mut short, Some(local)));
+            assert_eq!(short, original);
+        }
+        let mut no_local = bytes.clone();
+        assert!(!complete_ipv6_self_checksum(&mut no_local, None));
+        assert_eq!(no_local, bytes);
     }
 }

@@ -154,7 +154,7 @@ mod tests {
         assert!(received.flow_hash.is_none());
         let wrapped = ZCPacket::new_for_foreign_network(&"network".to_owned(), 2, &original);
         assert_eq!(wrapped.flow_hash, key);
-        let unwrapped = wrapped.foreign_network_packet();
+        let unwrapped = wrapped.foreign_network_packet().unwrap();
         assert_eq!(unwrapped.flow_hash, key);
         assert_eq!(unwrapped.payload(), original.payload());
     }

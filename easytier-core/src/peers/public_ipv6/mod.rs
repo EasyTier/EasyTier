@@ -305,7 +305,7 @@ mod tests {
         CorePublicIpv6Runtime, PublicIpv6Host, PublicIpv6PeerRouteInfo, PublicIpv6ProviderConfig,
         PublicIpv6ProviderConfigError, PublicIpv6ProviderResolution, PublicIpv6RouteControl,
         PublicIpv6Runtime, PublicIpv6Service, PublicIpv6SyncTrigger, resolve_public_ipv6_provider,
-        service::allocate_public_ipv6_leases,
+        service::{PublicIpv6Provider, allocate_public_ipv6_leases},
     };
 
     struct TestRouteControl {
@@ -322,8 +322,14 @@ mod tests {
             self.peers.lock().unwrap().clone()
         }
 
-        fn publish_self_public_ipv6_lease(&self, _lease: Option<Ipv6Inet>) -> bool {
-            false
+        fn publish_self_public_ipv6_lease(&self, lease: Option<Ipv6Inet>) -> bool {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(info) = peers.iter_mut().find(|i| i.peer_id == self.my_peer_id) else {
+                return false;
+            };
+            let changed = info.lease != lease;
+            info.lease = lease;
+            changed
         }
     }
 
@@ -624,6 +630,75 @@ mod tests {
         service.reconcile_runtime();
 
         assert_eq!(*runtime.lease.lock().unwrap(), Some(public_addr));
+    }
+
+    #[test]
+    fn renewal_with_an_invalid_address_keeps_the_lease_until_it_expires() {
+        use std::time::{Duration, SystemTime};
+
+        use crate::proto::peer_rpc::Ipv6PublicAddrLeaseReply;
+
+        let leased_addr = "2001:db8::123/128".parse::<Ipv6Inet>().unwrap();
+        let provider = PublicIpv6Provider {
+            peer_id: 2,
+            inst_id: uuid::Uuid::from_u128(2),
+            prefix: "2001:db8::/64".parse().unwrap(),
+        };
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+
+        for (valid_until, expected) in [(now + hour, Some(leased_addr)), (now - hour, None)] {
+            for network_length in [Some(129), Some(256), None] {
+                let runtime = Arc::new(TestRuntime::new(true));
+                let route_control = Arc::new(TestRouteControl {
+                    my_peer_id: 1,
+                    peers: Mutex::new(vec![PublicIpv6PeerRouteInfo {
+                        peer_id: 1,
+                        inst_id: Some(runtime.inst_id),
+                        is_provider: false,
+                        prefix: None,
+                        lease: None,
+                        reachable: true,
+                    }]),
+                });
+                let service = PublicIpv6Service::new(
+                    runtime.clone(),
+                    std::sync::Weak::<PeerRpcManager>::new(),
+                    route_control.clone(),
+                    Arc::new(TestSyncTrigger),
+                );
+                let published = || route_control.peer_route_snapshot()[0].lease;
+
+                let reply = Ipv6PublicAddrLeaseReply {
+                    leased_addr: Some(leased_addr.into()),
+                    valid_until: Some(valid_until.into()),
+                    ..Default::default()
+                };
+                assert!(service.apply_lease_reply(provider.clone(), Ok(reply.clone()), false));
+                assert_eq!(published(), Some(leased_addr));
+                assert_eq!(*runtime.lease.lock().unwrap(), Some(leased_addr));
+
+                let invalid_reply = Ipv6PublicAddrLeaseReply {
+                    leased_addr: network_length.map(|network_length| {
+                        crate::proto::common::Ipv6Inet {
+                            network_length,
+                            ..leased_addr.into()
+                        }
+                    }),
+                    valid_until: Some((now + hour).into()),
+                    ..reply
+                };
+                let changed = service.apply_lease_reply(provider.clone(), Ok(invalid_reply), false);
+                assert_eq!(changed, expected.is_none(), "{network_length:?}");
+                assert_eq!(
+                    service.provider_peer_id_for_client(),
+                    expected.map(|_| provider.peer_id)
+                );
+                assert_eq!(published(), expected);
+                assert_eq!(service.my_addr(), expected);
+                assert_eq!(*runtime.lease.lock().unwrap(), expected);
+            }
+        }
     }
 
     #[test]
