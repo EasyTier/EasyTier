@@ -261,6 +261,10 @@ impl Tunnel for ResolvedManualTunnel {
         self.inner.split()
     }
 
+    fn split_with_udp_pacing(&self, rate_bps: u64) -> SplitTunnel {
+        self.inner.split_with_udp_pacing(rate_bps)
+    }
+
     fn info(&self) -> Option<TunnelInfo> {
         Some(self.info.clone())
     }

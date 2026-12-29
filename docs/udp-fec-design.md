@@ -29,6 +29,47 @@ connection, either endpoint's explicit request includes that class in both
 directions. These flags do not activate FEC unless at least one endpoint also
 enables `enable_udp_fec`.
 
+## Fixed-rate UDP pacing
+
+Set `--udp-pacing-rate-bps 95000000` or `udp_pacing_rate_bps = 95000000`
+under `[flags]` to cap each new native UDP tunnel at 95 Mbit/s in the local
+send direction. Zero (the default) disables pacing. This is not an aggregate
+interface limit. It requires no peer support and works with or without FEC.
+The budget includes the encoded tunnel header, data, controls and repairs,
+but not the outer IP and UDP headers. It does not pace separate QUIC or
+WireGuard sockets.
+
+The sender allows one millisecond of burst credit, clamped to 3000–65536
+bytes. A larger datagram can be sent alone and consumes its full size.
+The session ring applies backpressure at about 10 ms of encoded bytes,
+with at most one datagram of overshoot. This does not bound upstream queue
+time. Timer resolution and socket stalls can reduce the achieved rate.
+Choose a rate below the available path capacity; there is no automatic
+bandwidth estimation. Debug logs report bytes, packets and waits at close.
+
+### Pacing measurements and limits
+
+A local Linux namespace comparison used the same release binary with FEC
+enabled, one uncapped CUBIC stream, actual TUN MTU 1300, 100 Mbit/s and a
+128-packet rate queue in each direction, 160 ms RTT and 1% random loss
+(seed 97). Each setting ran twice, in opposite orders, with 3 seconds of
+warm-up and 60 seconds of measurement. Drops and retransmissions include
+warm-up and are totals across both trials.
+
+| Local pacing | TCP goodput, Mbit/s | Forward rate-queue drops | TCP retransmissions | Mean TCP RTT, ms |
+| --- | --- | ---: | ---: | ---: |
+| Off | 43.50, 40.37 | 7134 | 4583 | 162.0 |
+| 95 Mbit/s | 60.65, 55.65 | 0 | 503 | 180.2 |
+| 90 Mbit/s | 53.65, 55.30 | 0 | 385 | 186.3 |
+
+Zero rate-queue drops does not mean zero path loss. Pacing can move
+queueing upstream, where the existing peer queue can expire data or reject
+new packets before FEC encoding. In a separate rate sweep, both 100 Mbit/s
+trials avoided rate-queue drops, but both 105 Mbit/s trials incurred them.
+Neither the configured cap nor these results guarantee a particular wire
+rate or goodput. This single-seed comparison does not replace the earlier
+cross-version FEC acceptance tests.
+
 ## Ownership and data flow
 
 The `peers/conn/fec` Module owns encoding, decoding, duplicate delivery state,
@@ -218,8 +259,9 @@ accounting is not a packet capture, and elapsed coding time is not process CPU
 time. It does not establish overall application performance or product-wide
 acceptance.
 
-This first implementation has no receiver feedback, network-dependent rate
-control, congestion actions, application classification, packing, or pacing.
+The FEC encoder has no receiver feedback, network-dependent rate control,
+congestion actions, application classification or packing. Fixed-rate
+pacing is a separate local transport policy.
 
 The component comparison is an explicitly invoked test, not part of the
 ordinary correctness suite. From the repository root, run it with:

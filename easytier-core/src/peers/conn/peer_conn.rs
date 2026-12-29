@@ -463,7 +463,8 @@ impl PeerConn {
             .is_some_and(|info| info.tunnel_type == "udp")
             .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
-            let mut io = PeerConnFecIo::new(tunnel, filter_chain, fec.clone());
+            let mut io =
+                PeerConnFecIo::new(tunnel, filter_chain, fec.clone(), flags.udp_pacing_rate_bps);
             (io.get_stream(), io.get_sink(), Box::new(io))
         } else {
             let peer_conn_tunnel = TunnelWithFilter::new(tunnel, filter_chain);

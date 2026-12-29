@@ -88,6 +88,11 @@ pub type SplitTunnel = (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>
 #[auto_impl::auto_impl(Box, Arc)]
 pub trait Tunnel: Send {
     fn split(&self) -> SplitTunnel;
+    /// Only native UDP sessions own a datagram scheduler. Transparent
+    /// wrappers must forward this call to preserve the local send policy.
+    fn split_with_udp_pacing(&self, _rate_bps: u64) -> SplitTunnel {
+        self.split()
+    }
     fn info(&self) -> Option<TunnelInfo>;
 }
 

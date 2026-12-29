@@ -212,7 +212,11 @@ where
         std::pin::Pin<Box<dyn ZCPacketStream>>,
         std::pin::Pin<Box<dyn ZCPacketSink>>,
     ) {
-        let (stream, sink) = self.inner.split();
+        self.split_with_udp_pacing(0)
+    }
+
+    fn split_with_udp_pacing(&self, rate_bps: u64) -> super::SplitTunnel {
+        let (stream, sink) = self.inner.split_with_udp_pacing(rate_bps);
         let filter = self.filter.clone();
         (
             Box::pin(Self::wrap_stream(filter.clone(), stream)),

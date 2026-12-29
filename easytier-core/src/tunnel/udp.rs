@@ -14,8 +14,8 @@ use crate::{
     socket::{
         ring::{RingSocketError, RingSocketReceiver, RingSocketSendError, RingSocketSender},
         udp::{
-            UdpSession, UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,
-            UdpSessionTunnelParts,
+            PacingBudget, UdpSession, UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram,
+            UdpSessionOutbound, UdpSessionTunnelParts,
         },
     },
     tunnel::{SinkError, SinkItem, SplitTunnel, StreamItem, Tunnel, TunnelError},
@@ -91,6 +91,8 @@ impl Drop for UdpTunnelStream {
 }
 
 struct UdpTunnelSink {
+    pacing: Option<Arc<PacingBudget>>,
+    start_pacing: bool,
     codec: UdpSessionCodec,
     session_send_tx: RingSocketSender<UdpSessionOutbound>,
     closed: watch::Receiver<bool>,
@@ -104,6 +106,27 @@ impl Sink<SinkItem> for UdpTunnelSink {
         let this = self.get_mut();
         if *this.closed.borrow() {
             return Poll::Ready(Err(TunnelError::Shutdown));
+        }
+        if let Some(budget) = &this.pacing {
+            if this.start_pacing {
+                // Order the policy after any pre-upgrade datagrams, before
+                // the first tunnel packet, even when the ring is busy.
+                std::task::ready!(Pin::new(&mut this.session_send_tx).poll_ready(cx))
+                    .map_err(ring_socket_error_to_tunnel)?;
+                this.session_send_tx
+                    .force_send(UdpSessionOutbound::StartPacing(budget.clone()))
+                    .map_err(ring_send_error_to_tunnel)?;
+                this.start_pacing = false;
+            }
+            if budget.poll_ready(cx).is_pending() {
+                // Shutdown may precede even the first read of StartPacing.
+                this.session_send_tx.register_write_waker(cx);
+                return if *this.closed.borrow() {
+                    Poll::Ready(Err(TunnelError::Shutdown))
+                } else {
+                    Poll::Pending
+                };
+            }
         }
         Pin::new(&mut this.session_send_tx)
             .poll_ready(cx)
@@ -120,6 +143,9 @@ impl Sink<SinkItem> for UdpTunnelSink {
         this.codec
             .validate_payload(packet.udp_payload())
             .map_err(TunnelError::IOError)?;
+        if let Some(budget) = &this.pacing {
+            budget.enqueue(packet.udp_payload().len() + this.codec.header_len());
+        }
         let outbound = UdpSessionOutbound::TunnelPacket(packet);
         this.session_send_tx
             .force_send(outbound)
@@ -202,6 +228,10 @@ impl UdpTunnel {
 
 impl Tunnel for UdpTunnel {
     fn split(&self) -> SplitTunnel {
+        self.split_with_udp_pacing(0)
+    }
+
+    fn split_with_udp_pacing(&self, rate_bps: u64) -> SplitTunnel {
         let parts = self
             .parts
             .lock()
@@ -218,6 +248,8 @@ impl Tunnel for UdpTunnel {
                 session_guard: session_guard.clone(),
             }),
             Box::pin(UdpTunnelSink {
+                pacing: (rate_bps != 0).then(|| Arc::new(PacingBudget::new(rate_bps))),
+                start_pacing: rate_bps != 0,
                 codec: parts.codec,
                 session_send_tx: parts.session_send_tx,
                 closed: parts.closed,
@@ -346,6 +378,45 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_pacing_backpressures_and_shutdown_interrupts_the_wait() {
+        let (_tx, rx) = channel(8);
+        let socket = Arc::new(MockVirtualUdpSocket::new(
+            "127.0.0.1:1".parse().unwrap(),
+            rx,
+        ));
+        let session = UdpSession::identity_standalone(
+            socket.clone(),
+            "127.0.0.1:2".parse().unwrap(),
+            UdpSessionKind::Quic,
+        )
+        .unwrap();
+        let tunnel = UdpTunnelUpgrader::new(TunnelInfo::default())
+            .upgrade(session)
+            .unwrap();
+        let (stream, mut sink) = tunnel.split_with_udp_pacing(80_000);
+        let packet = ZCPacket::new_with_payload(&[0; 1400]);
+        for _ in 0..3 {
+            sink.send(packet.clone()).await.unwrap();
+        }
+        // The third packet exceeds the initial burst. Its outstanding
+        // bytes alone exceed 10 ms, even though the ring has free slots.
+        assert!(
+            timeout(Duration::from_millis(10), sink.send(packet.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(socket.sent().len(), 2);
+        let blocked = sink.send(packet);
+        tokio::pin!(blocked);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        tokio::spawn(async move { drop(stream) });
+        assert!(matches!(
+            timeout(Duration::from_millis(10), blocked).await,
+            Ok(Err(TunnelError::Shutdown))
+        ));
     }
 
     #[tokio::test]
