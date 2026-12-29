@@ -152,9 +152,8 @@ impl IcmpProxyEngine {
         let Ok(ipv4) = Ipv4Packet::new_checked(&*packet) else {
             return Vec::new();
         };
-        if usize::from(ipv4.header_len()) < IPV4_HEADER_LEN
-            || ipv4.payload().len() < ICMP_ECHO_HEADER_LEN
-        {
+        let header_len = usize::from(ipv4.header_len());
+        if header_len < IPV4_HEADER_LEN || ipv4.payload().len() < ICMP_ECHO_HEADER_LEN {
             return Vec::new();
         }
         let reply = Icmpv4Packet::new_unchecked(ipv4.payload());
@@ -169,14 +168,15 @@ impl IcmpProxyEngine {
         let Some((_, entry)) = self.nat_table.remove(&key) else {
             return Vec::new();
         };
-        let Some(payload_len) = packet.len().checked_sub(ipv4.header_len() as usize) else {
+        let Some(payload_len) = packet.len().checked_sub(header_len) else {
             return Vec::new();
         };
         let ip_id = ipv4.ident();
         let mut responses = Vec::new();
         let _ = compose_ipv4_packet(
             ComposeIpv4PacketArgs {
-                buf: packet,
+                // Leave exactly one fixed-size IPv4 header before the ICMP payload.
+                buf: &mut packet[header_len - IPV4_HEADER_LEN..],
                 src_v4: &entry.mapped_destination,
                 dst_v4: &entry.source_ip,
                 next_protocol: IpProtocol::Icmp,
@@ -398,6 +398,11 @@ mod tests {
 
     #[test]
     fn mapped_request_and_socket_reply_round_trip() {
+        check_mapped_round_trip(&[]);
+        check_mapped_round_trip(&[1, 1, 1, 0]);
+    }
+
+    fn check_mapped_round_trip(options: &[u8]) {
         let engine = engine(Some(ProxyCidrRule {
             cidr: "127.0.0.0/24".parse().unwrap(),
             mapped_cidr: Some("10.10.10.0/24".parse().unwrap()),
@@ -424,14 +429,20 @@ mod tests {
         let mut response = echo_request(destination, "10.0.0.1".parse().unwrap())
             .payload()
             .to_vec();
+        response.splice(IPV4_HEADER_LEN..IPV4_HEADER_LEN, options.iter().copied());
+        let header_len = IPV4_HEADER_LEN + options.len();
+        let total_len = response.len() as u16;
         {
             let mut ipv4 = Ipv4Packet::new_unchecked(&mut response);
+            ipv4.set_header_len(header_len as u8);
+            ipv4.set_total_len(total_len);
             let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
             reply.set_msg_type(Icmpv4Message::EchoReply);
             reply.fill_checksum();
             ipv4.set_src_addr(destination);
             ipv4.fill_checksum();
         }
+        let expected_icmp = response[header_len..].to_vec();
         let replies = engine.handle_socket_response(destination, &mut response);
         let [reply] = replies.as_slice() else {
             panic!("expected one socket reply");
@@ -443,6 +454,7 @@ mod tests {
         let ipv4 = Ipv4Packet::new_checked(reply.payload()).unwrap();
         assert_eq!(ipv4.src_addr(), "10.10.10.42".parse::<Ipv4Addr>().unwrap());
         assert_eq!(ipv4.dst_addr(), "10.0.0.2".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(ipv4.payload(), expected_icmp);
     }
 
     #[test]
