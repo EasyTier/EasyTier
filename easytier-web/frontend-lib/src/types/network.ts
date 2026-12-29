@@ -73,6 +73,7 @@ export type NetworkConfig = Omit<
   ProtoNetworkConfig,
   | 'instance_id'
   | 'instance_recv_bps_limit'
+  | 'udp_pacing_rate_bps'
   | 'mtu'
   | 'networking_method'
   | 'dns'
@@ -81,6 +82,7 @@ export type NetworkConfig = Omit<
   dns?: DnsConfig
   mtu: number | null
   instance_recv_bps_limit: number | string | null
+  udp_pacing_rate_bps?: number | string
   networking_method: NetworkingMethod | string
   /// Form-only field: an admin-issued credential secret for joining as a
   /// temporary device. Saved as secure_mode.local_private_key with an empty
@@ -223,6 +225,7 @@ export function DEFAULT_NETWORK_CONFIG(): NetworkConfig {
     socks5_port: 1080,
     mtu: null,
     instance_recv_bps_limit: null,
+    udp_pacing_rate_bps: undefined,
     mapped_listeners: [],
     port_forwards: [],
     acl: emptyAcl(),
@@ -387,6 +390,9 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
   normalized.instance_recv_bps_limit = normalizeUint64ForInput(
     normalized.instance_recv_bps_limit as any,
   )
+  // Desktop stores the whole list as JSON. Keep the protobuf decimal
+  // representation, including explicit zero, without rounding large rates.
+  normalized.udp_pacing_rate_bps = normalized.udp_pacing_rate_bps?.toString()
   normalized.proxy_cidrs ??= []
   normalized.listener_urls ??= []
   normalized.relay_network_whitelist ??= []

@@ -264,6 +264,7 @@ function allFieldFixture() {
     need_p2p: true,
     prefer_peer_relay: true,
     instance_recv_bps_limit: '9007199254740993',
+    udp_pacing_rate_bps: '18446744073709551615',
     disable_upnp: true,
     ipv6_public_addr_provider: true,
     ipv6_public_addr_auto: true,
@@ -289,6 +290,7 @@ function assertFullFieldRoundTrip() {
 
   assert.equal(normalized.peer_urls.join(','), 'tcp://peer-a:11010,udp://peer-b:11010')
   assert.equal(normalized.instance_recv_bps_limit, '9007199254740993')
+  assert.equal(normalized.udp_pacing_rate_bps, '18446744073709551615')
   assert.equal(normalized.data_compress_algo, CompressionAlgoPb.Zstd)
   assert.equal(normalized.acl.acl_v1.chains[0].chain_type, AclChainType.Forward)
   assert.equal(normalized.acl.acl_v1.chains[0].rules[0].protocol, AclProtocol.TCP)
@@ -308,6 +310,7 @@ function assertFullFieldRoundTrip() {
   assert.deepEqual(backend.peers[1], { uri: 'udp://peer-b:11010' })
   assert.equal(backend.data_compress_algo, 'Zstd')
   assert.equal(backend.instance_recv_bps_limit, '9007199254740993')
+  assert.equal(backend.udp_pacing_rate_bps, '18446744073709551615')
   assert.equal(backend.vpn_portal_config.wireguard_listen, '0.0.0.0:23000')
   assert.equal(backend.vpn_portal_config.clients[0].name, 'phone-a')
   assert.deepEqual(backend.vpn_portal_config.clients[0].groups, ['ops'])

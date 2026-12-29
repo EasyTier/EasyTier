@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { NetworkConfig as NetworkConfigPb } from '../src/generated/proto/api_manage'
 import {
+  DEFAULT_NETWORK_CONFIG,
   normalizeNetworkConfig,
   toBackendNetworkConfig,
 } from '../src/types/network'
@@ -11,6 +12,18 @@ import {
 // for saving. int64 fields (managed credential expiry) become protobuf-ts
 // bigints after the first pass; the second pass must still work.
 describe('network config int64 round trip', () => {
+  it.each([undefined, 0, 95000000, '18446744073709551615'])(
+    'preserves UDP pacing %s through desktop JSON storage',
+    (rate) => {
+      const config = normalizeNetworkConfig({
+        ...DEFAULT_NETWORK_CONFIG(),
+        udp_pacing_rate_bps: rate,
+      })
+      const [stored] = JSON.parse(JSON.stringify([{ config }]))
+      expect(toBackendNetworkConfig(stored.config).udp_pacing_rate_bps).toBe(rate?.toString())
+    },
+  )
+
   it('converts bigint form state back to backend JSON', () => {
     const backend: any = {
       network_name: 'test-mesh',
