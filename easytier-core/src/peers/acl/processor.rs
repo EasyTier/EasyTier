@@ -1580,18 +1580,30 @@ mod tests {
         let packet_info = create_test_packet_info();
         let action = |p: &AclProcessor| p.process_packet(&packet_info, ChainType::Inbound).action;
 
-        let processor = AclProcessor::new(config(1, 1));
-        assert_eq!(action(&processor), Action::Allow);
-        assert_eq!(action(&processor), Action::Drop);
+        // True if the packet is dropped, or a stall let a whole token refill
+        let drops = |p: &AclProcessor, since: Instant, rate: u32| {
+            let action = action(p);
+            action == Action::Drop || since.elapsed() >= Duration::from_secs(1) / rate
+        };
 
-        // Same limits: the drained bucket is kept
-        let processor = reload(&processor, config(1, 1));
-        assert_eq!(action(&processor), Action::Drop);
-
-        // Raised limits: the new burst applies at once
-        let processor = reload(&processor, config(10, 10));
-        for _ in 0..10 {
+        // Change the rate alone, then the burst alone
+        for (rate, burst) in [(2, 1), (1, 2)] {
+            let processor = AclProcessor::new(config(1, 1));
+            let started = Instant::now();
             assert_eq!(action(&processor), Action::Allow);
+            assert!(drops(&processor, started, 1));
+
+            // Same limits: the drained bucket is kept
+            let processor = reload(&processor, config(1, 1));
+            assert!(drops(&processor, started, 1));
+
+            // Changed limit: a new bucket with the new burst
+            let processor = reload(&processor, config(rate, burst));
+            let started = Instant::now();
+            for _ in 0..burst {
+                assert_eq!(action(&processor), Action::Allow, "{rate}/{burst}");
+            }
+            assert!(drops(&processor, started, rate), "{rate}/{burst}");
         }
     }
 }
