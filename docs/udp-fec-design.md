@@ -33,8 +33,11 @@ enables `enable_udp_fec`.
 
 Set `--udp-pacing-rate-bps 95000000` or `udp_pacing_rate_bps = 95000000`
 under `[flags]` to cap each new native UDP tunnel at 95 Mbit/s in the local
-send direction. Zero (the default) disables pacing. This is not an aggregate
-interface limit. It requires no peer support and works with or without FEC.
+send direction. Zero (the default) disables pacing. Nonzero rates must be
+at least 65,536 bit/s so that even an 8 KiB datagram consumes at most one
+second of the send budget. Lower rates can stall heartbeats and cause
+write timeouts. This is not an aggregate interface limit. It requires no
+peer support and works with or without FEC.
 The budget includes the encoded tunnel header, data, controls and repairs,
 but not the outer IP and UDP headers. It does not pace separate QUIC or
 WireGuard sockets.

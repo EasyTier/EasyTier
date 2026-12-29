@@ -183,6 +183,17 @@ pub(crate) fn validate_derp_settings(
     Ok(())
 }
 
+pub(crate) fn validate_udp_pacing_rate(rate_bps: u64) -> anyhow::Result<()> {
+    // Keep even a maximum-size datagram within one second of pacing debt,
+    // below the two-second heartbeat and seven-second writer timeouts.
+    const MIN_BPS: u64 = crate::socket::udp::MAX_UDP_SESSION_DATAGRAM_SIZE as u64 * 8;
+    anyhow::ensure!(
+        rate_bps == 0 || rate_bps >= MIN_BPS,
+        "udp_pacing_rate_bps must be 0 (disabled) or at least {MIN_BPS} bit/s, got {rate_bps}"
+    );
+    Ok(())
+}
+
 pub fn validate_derp_config(config: &dyn toml::ConfigLoader) -> anyhow::Result<()> {
     let has_derp_peer = config
         .get_peers()

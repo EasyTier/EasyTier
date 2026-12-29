@@ -584,6 +584,7 @@ impl NetworkConfigExt for NetworkConfig {
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
         });
+        super::validate_udp_pacing_rate(self.udp_pacing_rate_bps.unwrap_or_default())?;
         super::validate_derp_config(&cfg)?;
         Ok(cfg)
     }
@@ -1019,7 +1020,13 @@ records = [
 
     #[test]
     fn udp_pacing_rate_preserves_presence_through_api_and_toml() {
-        for value in [None, Some(0), Some(1), Some(123_456_789), Some(u64::MAX)] {
+        for value in [
+            None,
+            Some(0),
+            Some(65_536),
+            Some(123_456_789),
+            Some(u64::MAX),
+        ] {
             let input = NetworkConfig {
                 udp_pacing_rate_bps: value,
                 ..standalone_config()
@@ -1042,6 +1049,21 @@ records = [
             }
             let output = NetworkConfig::new_from_config(config).unwrap();
             assert_eq!(output.udp_pacing_rate_bps, value);
+        }
+    }
+
+    #[test]
+    fn udp_pacing_rejects_unsafe_rates_in_api_and_toml() {
+        for rate in [1, 1000, 65_535] {
+            let input = NetworkConfig {
+                udp_pacing_rate_bps: Some(rate),
+                ..standalone_config()
+            };
+            let toml = format!("[flags]\nudp_pacing_rate_bps = {rate}");
+            for result in [input.gen_config(), TomlConfigLoader::new_from_str(&toml)] {
+                let error = result.expect_err("unsafe UDP pacing rate accepted");
+                assert!(error.to_string().contains("udp_pacing_rate_bps"));
+            }
         }
     }
 

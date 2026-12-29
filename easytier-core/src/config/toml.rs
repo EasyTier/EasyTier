@@ -635,6 +635,7 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+        super::validate_udp_pacing_rate(config.flags.udp_pacing_rate_bps.unwrap_or_default())?;
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }

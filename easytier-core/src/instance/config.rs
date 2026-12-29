@@ -184,6 +184,7 @@ impl CoreInstanceConfig {
     ) -> anyhow::Result<Self> {
         crate::config::validate_derp_config(config)?;
         let flags = host.runtime_flags(config.get_flags());
+        crate::config::validate_udp_pacing_rate(flags.udp_pacing_rate_bps)?;
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -474,6 +475,27 @@ mod tests {
             flags.mtu = 0;
             config.set_flags(flags);
             assert!(CoreInstanceConfig::from_toml(&config).is_ok());
+        }
+    }
+
+    #[test]
+    fn udp_pacing_validates_effective_flags_with_and_without_fec() {
+        for fec in [false, true] {
+            let config = TomlConfig::default();
+            let mut flags = config.get_flags();
+            flags.enable_udp_fec = fec;
+            for rate in [1_000, 65_535] {
+                flags.udp_pacing_rate_bps = rate;
+                config.set_flags(flags.clone());
+                let error = CoreInstanceConfig::from_toml(&config).unwrap_err();
+                assert!(error.to_string().contains("udp_pacing_rate_bps"));
+            }
+            for rate in [0, 65_536, u64::MAX] {
+                flags.udp_pacing_rate_bps = rate;
+                config.set_flags(flags.clone());
+                let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+                assert_eq!(normalized.peer.snapshot.flags.udp_pacing_rate_bps, rate);
+            }
         }
     }
 
