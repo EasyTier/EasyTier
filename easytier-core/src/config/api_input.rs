@@ -385,22 +385,28 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         if !self.port_forwards.is_empty() {
-            cfg.set_port_forwards(
-                self.port_forwards
-                    .iter()
-                    .filter_map(|pf| {
-                        let (bind_addr, dst_addr) = pf.socket_addrs()?;
-                        Some(PortForwardConfig {
-                            comment: pf.comment.clone(),
-                            rule: PortForwardRule {
-                                bind_addr,
-                                dst_addr,
-                                proto: pf.proto.clone(),
-                            },
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let mut port_forwards = Vec::with_capacity(self.port_forwards.len());
+            for pf in self.port_forwards.iter() {
+                // The form adds new rows with both addresses blank
+                if pf.bind_ip.is_empty() && pf.dst_ip.is_empty() {
+                    continue;
+                }
+                let (bind_addr, dst_addr) = pf.socket_addrs().with_context(|| {
+                    format!(
+                        "failed to parse port forward: {} {}:{} -> {}:{}",
+                        pf.proto, pf.bind_ip, pf.bind_port, pf.dst_ip, pf.dst_port
+                    )
+                })?;
+                port_forwards.push(PortForwardConfig {
+                    comment: pf.comment.clone(),
+                    rule: PortForwardRule {
+                        bind_addr,
+                        dst_addr,
+                        proto: pf.proto.clone(),
+                    },
+                });
+            }
+            cfg.set_port_forwards(port_forwards);
         }
 
         if self.enable_vpn_portal == Some(true) {
@@ -753,6 +759,50 @@ mod tests {
                 vec![restored.get_port_forwards().remove(0).rule]
             );
         }
+    }
+
+    #[test]
+    fn invalid_port_forward_is_an_error() {
+        let gen_config = |bind_ip: &str, bind_port, dst_ip: &str, dst_port| {
+            let valid = manage::PortForwardConfig {
+                bind_ip: "127.0.0.1".into(),
+                bind_port: 8080,
+                dst_ip: "10.0.0.2".into(),
+                dst_port: 80,
+                proto: "tcp".into(),
+                comment: None,
+            };
+            let edited = manage::PortForwardConfig {
+                bind_ip: bind_ip.into(),
+                bind_port,
+                dst_ip: dst_ip.into(),
+                dst_port,
+                ..valid.clone()
+            };
+            NetworkConfig {
+                port_forwards: vec![valid, edited],
+                ..standalone_config()
+            }
+            .gen_config()
+        };
+
+        for (bind_ip, bind_port, dst_ip, dst_port) in [
+            ("localhost", 8081, "10.0.0.2", 80),
+            ("", 8081, "10.0.0.2", 80),
+            ("127.0.0.1", 8081, "nas.local", 80),
+            ("127.0.0.1", 8081, "", 80),
+            ("127.0.0.1", 8081, "10.0.0.2", 65536),
+        ] {
+            let rule = format!("tcp {bind_ip}:{bind_port} -> {dst_ip}:{dst_port}");
+            let Err(error) = gen_config(bind_ip, bind_port, dst_ip, dst_port) else {
+                panic!("accepted {rule}");
+            };
+            assert!(error.to_string().contains(&rule), "{error}");
+        }
+
+        // An untouched new row is skipped
+        let config = gen_config("", 65535, "", 65535).unwrap();
+        assert_eq!(config.get_port_forwards().len(), 1);
     }
 
     #[test]
