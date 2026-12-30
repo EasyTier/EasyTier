@@ -75,7 +75,8 @@ fn runtime_snapshot(
         no_tun: config.services.proxy.no_tun,
         enable_exit_node: config.services.proxy.enable_exit_node,
         smoltcp_enabled,
-        latency_first: config.peer.flags.latency_first && !config.peer.flags.p2p_only,
+        latency_first: (config.peer.flags.latency_first || config.peer.flags.quality_first)
+            && !config.peer.flags.p2p_only,
     }
 }
 

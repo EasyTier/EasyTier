@@ -288,7 +288,11 @@ service TcpHolePunchRpc {
   rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);
 }
 
-message DirectConnectedPeerInfo { int32 latency_ms = 1; }
+message DirectConnectedPeerInfo {
+  int32 latency_ms = 1;
+  optional int32 route_cost = 2;
+  optional uint64 quality_sequence = 3;
+}
 
 message PeerInfoForGlobalMap {
   map<uint32, DirectConnectedPeerInfo> direct_peers = 1;

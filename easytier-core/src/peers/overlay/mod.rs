@@ -263,7 +263,13 @@ impl<Adapter: OverlayAdapter> OverlayPeer<Adapter> {
         let (sender, receiver) = super::create_packet_recv_chan();
         let peers = Arc::new(PeerMap::new(sender, context.clone(), id));
         let sessions = Arc::new(PeerSessionStore::new());
-        let transport = RpcTransport::new(id, Arc::downgrade(&peers), Arc::new(NullCipher), true);
+        let transport = RpcTransport::new(
+            id,
+            Arc::downgrade(&peers),
+            Arc::new(NullCipher),
+            true,
+            context.clone(),
+        );
         let rpc = Arc::new(PeerRpcManager::new_with_stats_manager(
             transport.clone(),
             context.stats_manager(),

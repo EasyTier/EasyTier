@@ -38,6 +38,9 @@ type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
+    if let Some(cost) = conn.route_cost() {
+        return (0, cost as u64);
+    }
     (
         if latency > 0 {
             0
@@ -252,6 +255,7 @@ impl Peer {
         let _update_guard = self.default_conn_update_lock.lock();
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
+            && !self.quality_first()
         {
             return Some(conn);
         }
@@ -265,13 +269,44 @@ impl Peer {
             .min_by_key(|conn| conn_selection_key(conn.value()))
             .map(|conn| conn.value().clone());
 
+        if self.quality_first()
+            && let Some(current) = self.default_conn.load_full()
+            && !current.is_closed()
+            && selected
+                .as_ref()
+                .is_some_and(|best| conn_selection_key(&current) <= conn_selection_key(best))
+        {
+            return Some(current);
+        }
         if let Some(conn) = selected.as_ref() {
             self.default_conn.store(Some(conn.clone()));
         }
         selected
     }
 
+    fn quality_first(&self) -> bool {
+        self.context.flags().quality_first && !self.context.flags().p2p_only
+    }
+
+    pub(crate) fn quality_direct_info(
+        &self,
+    ) -> Option<crate::proto::peer_rpc::DirectConnectedPeerInfo> {
+        if !self.quality_first() {
+            return None;
+        }
+        let conn = self.select_conn()?;
+        let latency_us = conn.get_stats().latency_us;
+        (latency_us > 0).then(|| crate::proto::peer_rpc::DirectConnectedPeerInfo {
+            latency_ms: (latency_us / 1000).max(1).min(i32::MAX as u64) as i32,
+            route_cost: conn.route_cost(),
+            quality_sequence: conn.quality_sequence(),
+        })
+    }
+
     fn select_flow_conn(&self, flow_hash: FlowHash) -> Option<ArcPeerConn> {
+        if self.quality_first() {
+            return self.select_conn();
+        }
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(flow_hash);
         if let Some(binding) = flows.buckets.get_mut(&bucket)
@@ -326,6 +361,7 @@ impl Peer {
         let default_conn = self.default_conn.load();
         if let Some(conn) = default_conn.as_ref()
             && !conn.is_closed()
+            && !self.quality_first()
         {
             conn.send_msg(msg).await?;
             return Ok(None);
@@ -460,7 +496,7 @@ mod tests {
     ) -> (PeerConnId, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
-        let context = Arc::new(NoopPeerContext::default());
+        let context = peer.context.clone();
         let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
         let mut server = PeerConn::new(2, context, right, sessions);
         let (left, right) = tokio::join!(
@@ -481,6 +517,56 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[tokio::test]
+    async fn quality_policy_moves_active_flow_and_reports_the_connection_it_uses() {
+        let flags = easytier_proto::common::Flags {
+            quality_first: true,
+            ..Default::default()
+        };
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let peer = Peer::new(
+            2,
+            sender.clone(),
+            Arc::new(NoopPeerContext::default().with_flags(flags)),
+        );
+        let (bad, _bad_server) = add_connection(&peer, sender.clone(), Some(500)).await;
+        let (good, good_server) = add_connection(&peer, sender, Some(40_000)).await;
+        let bad_conn = peer.conns.get(&bad).unwrap().value().clone();
+        let good_conn = peer.conns.get(&good).unwrap().value().clone();
+        bad_conn.record_quality_for_test(
+            &(0..20)
+                .map(|i| if i % 3 == 0 { None } else { Some(500) })
+                .collect::<Vec<_>>(),
+        );
+        good_conn.record_quality_for_test(&vec![Some(40_000); 20]);
+        peer.default_conn.store(Some(bad_conn));
+        {
+            let mut bindings = peer.flow_bindings.lock();
+            let bucket = bindings.bucket(flow(1234));
+            bindings.bind(bucket, bad, Instant::now());
+        }
+        let selected = peer.select_flow_conn(flow(1234)).unwrap();
+        assert_eq!(selected.get_conn_id(), good);
+        let reported = peer.quality_direct_info().unwrap();
+        assert_eq!(reported.latency_ms, 40);
+        assert_eq!(reported.route_cost, Some(40));
+        let mut packet = ZCPacket::new_with_payload(b"quality selected");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        packet.flow_hash = Some(flow(1234));
+        peer.send_msg(packet).await.unwrap();
+        let envelope = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            envelope.into_parts().1.peer_connection().unwrap().1,
+            good_server.get_conn_id()
+        );
     }
 
     #[tokio::test]

@@ -123,6 +123,8 @@ impl From<Vec<crate::api::instance::PeerInfo>> for PeerInfoForGlobalMap {
 
             let dp_info = DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                route_cost: None,
+                quality_sequence: None,
             };
 
             peer_map.insert(peer.peer_id, dp_info);
@@ -508,5 +510,31 @@ mod tests {
 
         assert!(proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, "sec-1"));
         assert!(!proof.verify_credential_hmac("sec-1"));
+    }
+}
+
+#[cfg(test)]
+mod quality_wire_tests {
+    use super::*;
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyDirectPeer {
+        #[prost(int32, tag = "1")]
+        latency_ms: i32,
+    }
+    #[test]
+    fn quality_fields_are_optional_on_the_wire() {
+        let legacy = LegacyDirectPeer { latency_ms: 1 };
+        let current = DirectConnectedPeerInfo::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(current.latency_ms, 1);
+        assert_eq!(current.route_cost, None);
+        assert_eq!(current.quality_sequence, None);
+        let current = DirectConnectedPeerInfo {
+            latency_ms: 1,
+            route_cost: Some(700),
+            quality_sequence: Some(20),
+        };
+        let legacy = LegacyDirectPeer::decode(current.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(legacy.latency_ms, 1);
     }
 }
