@@ -167,6 +167,7 @@ mod tests {
 
     use crate::{common::MachineIdOptions, instance::factory::native_instance_manager};
 
+    #[cfg(feature = "endpoint-discovery")]
     #[tokio::test]
     async fn config_server_short_link_uses_existing_http_redirect_connector() {
         use super::*;

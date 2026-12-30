@@ -316,18 +316,25 @@ async fn web_client_routine(
     connected: Arc<AtomicBool>,
     connector: Box<dyn TunnelDialer>,
 ) {
+    // Both tunnel metadata and discovery errors can contain the config-server token.
+    let url = connector.remote_url();
+    let server = format!(
+        "{}://{}",
+        url.scheme(),
+        &url[url::Position::BeforeHost..url::Position::AfterPort]
+    );
     loop {
         let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await {
             Ok(connection) => connection,
-            Err(error) => {
-                tracing::warn!(%error, "failed to connect to config server; retrying");
+            Err(_) => {
+                tracing::warn!(%server, "failed to connect to config server; retrying");
                 time::sleep(RETRY_INTERVAL).await;
                 continue;
             }
         };
 
         connected.store(true, Ordering::Release);
-        tracing::info!(?connection, "connected to config server");
+        tracing::info!(%server, "connected to config server");
         let mut session = WebClientSession::new(connection, controller.clone());
         let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
             Ok(Ok(feature)) => feature.support_encryption,
@@ -346,9 +353,9 @@ async fn web_client_routine(
             let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await
             {
                 Ok(connection) => connection,
-                Err(error) => {
+                Err(_) => {
                     connected.store(false, Ordering::Release);
-                    tracing::warn!(%error, "failed to reconnect secure config-server tunnel");
+                    tracing::warn!(%server, "failed to reconnect secure config-server tunnel");
                     time::sleep(RETRY_INTERVAL).await;
                     continue;
                 }
