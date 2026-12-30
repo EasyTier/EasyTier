@@ -3558,9 +3558,11 @@ impl PeerRouteServiceImpl {
         let Some(session) = self.get_session(dst_peer_id) else {
             return SyncOutcome::Idle;
         };
-        let neighbor = self.get_neighbor_identity(dst_peer_id).await;
-        let dst_is_credential =
-            neighbor.is_some_and(|neighbor| neighbor.identity_type == PeerIdentityType::Credential);
+        // A session can outlive the last direct connection to its neighbor.
+        let Some(neighbor) = self.get_neighbor_identity(dst_peer_id).await else {
+            return SyncOutcome::Idle;
+        };
+        let dst_is_credential = neighbor.identity_type == PeerIdentityType::Credential;
 
         let _session_lock = session.lock.lock();
 
@@ -5012,6 +5014,21 @@ mod tests {
         get_peer_identity_type_calls: Arc<AtomicU32>,
     }
 
+    impl CountingInterface {
+        fn with_admin_peer(my_peer_id: PeerId, peer_id: PeerId) -> Self {
+            Self {
+                my_peer_id,
+                peers: Arc::new(Mutex::new(vec![peer_id])),
+                peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                    peer_id,
+                    Some(PeerIdentityType::Admin),
+                )]))),
+                list_peers_calls: Default::default(),
+                get_peer_identity_type_calls: Default::default(),
+            }
+        }
+    }
+
     struct PeriodicRequeryInterface {
         peers: Vec<PeerId>,
         list_peers_calls: Arc<AtomicU32>,
@@ -5114,9 +5131,24 @@ mod tests {
         }
     }
 
+    async fn register_sync_receiver(
+        rpc: &Arc<PeerRpcManager>,
+    ) -> (Arc<PeerRouteServiceImpl>, Arc<SyncRouteSession>) {
+        let remote = Arc::new(test_service_impl(2));
+        *remote.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(2, 1)));
+        let receiver = remote.get_or_create_session(1);
+        let responder = RouteSessionManager::new(remote.clone(), rpc.clone());
+        rpc.rpc_server().registry().register(
+            OspfRouteRpcServer::new(Arc::new(responder)),
+            &remote.context.network_name(),
+        );
+        (remote, receiver)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_failed_route_syncs_increase_backoff() {
         let service = Arc::new(test_service_impl(1));
+        *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
         let session = service.get_or_create_session(2);
         session.update_initiator_flag(true);
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -5127,23 +5159,7 @@ mod tests {
             requests: requests.clone(),
             session: session.clone(),
         }));
-        let remote = Arc::new(test_service_impl(2));
-        *remote.interface.lock().await = Some(Box::new(CountingInterface {
-            my_peer_id: 2,
-            peers: Default::default(),
-            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-                1,
-                Some(PeerIdentityType::Admin),
-            )]))),
-            list_peers_calls: Default::default(),
-            get_peer_identity_type_calls: Default::default(),
-        }));
-        let receiver = remote.get_or_create_session(1);
-        let responder = RouteSessionManager::new(remote.clone(), rpc.clone());
-        rpc.rpc_server().registry().register(
-            OspfRouteRpcServer::new(Arc::new(responder)),
-            &service.context.network_name(),
-        );
+        let (_remote, receiver) = register_sync_receiver(&rpc).await;
         rpc.run();
         let manager = RouteSessionManager::new(service.clone(), rpc.clone());
         manager.start_session_task(&session);
@@ -6817,8 +6833,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn duplicate_peer_id_response_is_retried_like_other_errors() {
+    fn paired_peer_rpc() -> (Arc<PeerRpcManager>, Arc<PeerRpcManager>) {
         let (client_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
         let (server_tx, client_rx) = tokio::sync::mpsc::unbounded_channel();
         let start_rpc = |my_peer_id, tx, rx| {
@@ -6832,7 +6847,51 @@ mod tests {
         };
         let client = start_rpc(1, client_tx, client_rx);
         let server = start_rpc(2, server_tx, server_rx);
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn route_sync_waits_for_neighbor_identity_to_return() {
+        let (client, server) = paired_peer_rpc();
         let service = test_service_impl(1);
+        let interface = CountingInterface::with_admin_peer(1, 2);
+        let identities = interface.peer_identity_types.clone();
+        *service.interface.lock().await = Some(Box::new(interface));
+        let (remote, receiver) = register_sync_receiver(&server).await;
+
+        let session = service.get_or_create_session(2);
+        session.update_initiator_flag(true);
+        let sync = async || service.sync_route_with_peer(2, client.clone(), false).await;
+        assert!(matches!(sync().await, SyncOutcome::Synced));
+
+        service.update_my_infos().await;
+        // The last connection is gone, but the session and the RPC path still exist.
+        identities.lock().clear();
+        let key = ForeignNetworkRouteInfoKey {
+            peer_id: 1,
+            network_name: "foreign".to_owned(),
+        };
+        service.synced_route_info.foreign_network.insert(
+            key.clone(),
+            ForeignNetworkRouteInfoEntry {
+                version: 1,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(sync().await, SyncOutcome::Idle));
+        assert_eq!(receiver.rpc_rx_count.load(Ordering::Relaxed), 1);
+
+        identities.lock().insert(2, Some(PeerIdentityType::Admin));
+        assert!(matches!(sync().await, SyncOutcome::Synced));
+        assert_eq!(receiver.rpc_rx_count.load(Ordering::Relaxed), 2);
+        assert!(remote.synced_route_info.foreign_network.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_id_response_is_retried_like_other_errors() {
+        let (client, server) = paired_peer_rpc();
+        let service = test_service_impl(1);
+        *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
         server.rpc_server().registry().register(
             OspfRouteRpcServer::new(DuplicatePeerIdResponder),
             &service.context.network_name(),
