@@ -1,0 +1,112 @@
+_version: 2
+net_parse:
+  en: "Invalid network TOML (%{file}). Check the syntax and [network_identity]."
+  zh-CN: "网络配置 %{file} 无效，请检查 TOML 语法和 [network_identity]。"
+net_id:
+  en: "Invalid instance_id. Enter a UUID or omit the field."
+  zh-CN: "instance_id 无效，请填写 UUID 或移除该字段。"
+net_name:
+  en: "Network name (network_name)"
+  zh-CN: "请输入网络名称（network_name）"
+net_invalid_name:
+  en: "Enter a nonempty network name without control characters."
+  zh-CN: "网络名称不能为空，不能包含控制字符。"
+net_duplicate:
+  en: "Another network has this name. Use it anyway?"
+  zh-CN: "已有同名网络，仍要使用这个名称吗？"
+net_mode:
+  en: "Virtual IPv4 assignment"
+  zh-CN: "请选择虚拟 IPv4 分配方式"
+net_dhcp:
+  en: "DHCP (automatic)"
+  zh-CN: "DHCP 自动分配"
+net_static:
+  en: "Static IPv4 (CIDR)"
+  zh-CN: "手动指定静态 IPv4（CIDR）"
+net_ipv4:
+  en: "Virtual IPv4 CIDR, e.g. 10.144.144.2/24"
+  zh-CN: "请输入虚拟 IPv4 CIDR，例如 10.144.144.2/24"
+net_bad_ipv4:
+  en: "Invalid IPv4 address. Use CIDR notation, e.g. 10.144.144.2/24."
+  zh-CN: "IPv4 地址无效，请填写 CIDR，例如 10.144.144.2/24。"
+net_secret:
+  en: "Network password (network_secret, hidden)"
+  zh-CN: "请输入网络密码（network_secret，输入不显示）"
+net_secret_edit:
+  en: "New network password (hidden, leave blank twice to keep the current password)"
+  zh-CN: "请输入新网络密码（输入不显示，两次留空保留原密码）"
+net_confirm:
+  en: "Confirm network password"
+  zh-CN: "请再次输入网络密码确认"
+net_mismatch:
+  en: "Passwords do not match. Try again."
+  zh-CN: "两次输入的密码不一致，请重新输入。"
+net_empty_secret:
+  en: "Use an empty network password?"
+  zh-CN: "确定要使用空密码吗？"
+net_peer:
+  en: "Initial peers (optional, space-separated, e.g. tcp://192.0.2.10:11010 udp://192.0.2.11:11010)"
+  zh-CN: "初始节点地址（可留空直接回车，多个地址用空格分隔，例如 tcp://192.0.2.10:11010 udp://192.0.2.11:11010）"
+net_peer_edit:
+  en: "Initial peers (space-separated, Enter to keep, - to clear)"
+  zh-CN: "初始节点地址（多个用空格分隔，回车保留，输入 - 清空）"
+net_auto_tcp:
+  en: "Added tcp:// to %{address}."
+  zh-CN: "已为 %{address} 补全 tcp:// 前缀。"
+net_bad_endpoint:
+  en: "Invalid address #%{index}. Use a supported URL such as tcp://192.0.2.10:11010."
+  zh-CN: "第 %{index} 个地址无效，请使用支持的 URL，例如 tcp://192.0.2.10:11010。"
+net_advanced:
+  en: "Advanced settings (listeners and subnet routes)"
+  zh-CN: "高级选项（监听器 listeners、子网路由 proxy_network）"
+net_skip:
+  en: "Skip and use defaults (recommended)"
+  zh-CN: "跳过，使用默认配置（推荐）"
+net_listen:
+  en: "Listeners (optional faketcp on 11013)"
+  zh-CN: "监听器（可选 faketcp 端口 11013）"
+net_default:
+  en: "Default listeners (TCP/UDP 11010, WG/WS 11011, QUIC/WSS 11012)"
+  zh-CN: "默认监听器（TCP/UDP 11010、WG/WS 11011、QUIC/WSS 11012）"
+net_custom:
+  en: "Custom listener URLs"
+  zh-CN: "自定义监听地址列表"
+net_none:
+  en: "No inbound connections (client only)"
+  zh-CN: "不监听任何入站连接（纯客户端模式）"
+net_keep:
+  en: "Keep current listeners"
+  zh-CN: "保留当前监听器"
+net_listener_urls:
+  en: "Listener URLs (space-separated, e.g. tcp://0.0.0.0:11010 udp://0.0.0.0:11010)"
+  zh-CN: "监听地址（多个用空格分隔，例如 tcp://0.0.0.0:11010 udp://0.0.0.0:11010）"
+net_route:
+  en: "Subnet routes (space-separated CIDRs, e.g. 192.168.10.0/24, blank for none)"
+  zh-CN: "子网路由（多个 CIDR 用空格分隔，例如 192.168.10.0/24，留空不宣告）"
+net_route_edit:
+  en: "Subnet routes (space-separated CIDRs, Enter to keep, - to clear)"
+  zh-CN: "子网路由（多个 CIDR 用空格分隔，回车保留，输入 - 清空）"
+net_bad_route:
+  en: "Invalid subnet %{cidr}. Use a network CIDR such as 192.168.10.0/24."
+  zh-CN: "子网 %{cidr} 无效，请使用网络 CIDR，例如 192.168.10.0/24。"
+net_route_v6:
+  en: "IPv6 subnet routes require support in the target core. The installer will check before saving."
+  zh-CN: "IPv6 子网路由需要目标版本的 core 支持，保存前会检查。"
+net_edit:
+  en: "What do you want to change?"
+  zh-CN: "请选择要修改的内容"
+net_basic:
+  en: "Basic settings (IPv4, name, password, initial peers)"
+  zh-CN: "修改基本参数（IPv4、网络名、密码、初始节点）"
+net_done:
+  en: "Finish without changes"
+  zh-CN: "不修改，直接完成"
+net_summary:
+  en: "%{name} (%{id})  IPv4: %{ip}  Password: %{mask}  Peers: %{peers}  Listeners: %{n}  Subnets: %{routes}"
+  zh-CN: "%{name}（%{id}）  IPv4：%{ip}  密钥：%{mask}  初始节点：%{peers}  监听器：%{n} 项  子网路由：%{routes}"
+net_unset:
+  en: "none"
+  zh-CN: "无"
+net_adopt:
+  en: "Network %{name}, [flags].%{key}: %{old} → %{new}. Adopt this new template default?"
+  zh-CN: "网络 %{name} 的 [flags].%{key} 从 %{old} 变为 %{new}，采用模板中的新默认值吗？"

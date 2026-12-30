@@ -1,0 +1,61 @@
+_version: 2
+job_running:
+  en: "Running locally"
+  zh-CN: "本机已接管"
+job_unknown:
+  en: "Interrupted, result unknown. Inspect before changing anything."
+  zh-CN: "上次执行中断，结果未知。请先核对现场。"
+job_success:
+  en: "Completed"
+  zh-CN: "执行成功"
+job_failed:
+  en: "Failed before switching. Existing service unchanged."
+  zh-CN: "切换前失败，原服务未改动。"
+job_rollback:
+  en: "Failed. Previous installation restored."
+  zh-CN: "执行失败，已恢复原安装。"
+job_recovery:
+  en: "Rollback incomplete. Inspect the recovery directory."
+  zh-CN: "回滚未完成，请核对恢复目录。"
+job_warning:
+  en: "Applied with cleanup or log warnings"
+  zh-CN: "已生效，清理或日志异常"
+job_rejected:
+  en: "Could not hand off to a local executor. No service changes."
+  zh-CN: "本机执行器未受理，服务未改动。"
+job_log_error:
+  en: "Some progress records could not be saved."
+  zh-CN: "部分进度记录未能保存。"
+job_check:
+  en: "Check configurations"
+  zh-CN: "配置预检"
+job_replace:
+  en: "Stop and replace"
+  zh-CN: "停止与替换"
+job_register:
+  en: "Register service"
+  zh-CN: "注册服务"
+job_start:
+  en: "Start service"
+  zh-CN: "启动服务"
+job_observe:
+  en: "Health checks (6 s)"
+  zh-CN: "存活检查（6 秒）"
+job_save:
+  en: "Save installation record"
+  zh-CN: "写入安装记录"
+job_uninstall:
+  en: "Remove service and files"
+  zh-CN: "移除服务和文件"
+job_restore:
+  en: "Restore previous installation"
+  zh-CN: "回滚"
+job_backup:
+  en: "Backup"
+  zh-CN: "备份"
+job_preserve:
+  en: "Kept unrelated file"
+  zh-CN: "保留无关文件"
+job_reboot:
+  en: "Queued for removal on Windows restart"
+  zh-CN: "Windows 重启时删除"

@@ -1,0 +1,86 @@
+_version: 2
+
+pkg_unsupported:
+  en: "%{os} / %{arch} is unsupported. No changes made. Supported systems include Linux (x86_64, aarch64, ARMv6+, riscv64, loongarch64, ppc64le), macOS (Intel or Apple Silicon), Windows 10+ and FreeBSD x86_64. OpenWrt and MIPS are unsupported."
+  zh-CN: "暂不支持 %{os} / %{arch}，未做任何修改。支持 Linux（x86_64、aarch64、ARMv6+、riscv64、loongarch64、ppc64le）、macOS（Intel 或 Apple Silicon）、Windows 10 及以上、FreeBSD x86_64。暂不支持 OpenWrt 和 MIPS。"
+pkg_none:
+  en: "No recent pre-releases found. Select another channel."
+  zh-CN: "未找到近期测试版，请选择其他渠道。"
+pkg_pre:
+  en: "Select a recent pre-release by tag and publication date"
+  zh-CN: "请选择近期测试版（版本、发布日期）"
+pkg_tag:
+  en: "Enter a valid version or release tag."
+  zh-CN: "请输入有效的版本号或发布标签。"
+pkg_old:
+  en: "EasyTier v%{version} is too old. Choose v2.7.0 or later."
+  zh-CN: "EasyTier v%{version} 版本过低，请选择 v2.7.0 或更新版本。"
+pkg_manifest:
+  en: "Invalid SHA256SUMS entry. Check the source or choose another release."
+  zh-CN: "SHA256SUMS 条目格式有误，请检查下载源或更换版本。"
+pkg_missing:
+  en: "No package for %{platform} found in this release. Choose another version."
+  zh-CN: "此版本没有找到适用于 %{platform} 的安装包，请选择其他版本。"
+pkg_url:
+  en: "Enter a full HTTP or HTTPS address."
+  zh-CN: "请输入完整的 HTTP 或 HTTPS 地址。"
+pkg_file:
+  en: "Cannot find the local zip file %{path}. Check the path."
+  zh-CN: "找不到本地 zip 文件 %{path}，请检查路径。"
+pkg_http:
+  en: "Cannot retrieve release metadata. Check the network, tag and download proxy."
+  zh-CN: "无法获取发布信息，请检查网络、版本标签和下载代理。"
+pkg_continue:
+  en: "Cannot verify the integrity of this download. Continue anyway?"
+  zh-CN: "无法校验此安装包的完整性，是否仍要继续？"
+pkg_nohash:
+  en: "No SHA256SUMS available. Choose a different version or use a trusted local zip."
+  zh-CN: "此版本未提供 SHA256SUMS。请选择其他版本或使用可信的本地 zip 包。"
+pkg_skip:
+  en: "Download without verifying the hash (unsafe)"
+  zh-CN: "下载并跳过哈希校验（存在安全风险）"
+pkg_switch:
+  en: "Choose another version (recommended)"
+  zh-CN: "换用其他版本（推荐）"
+pkg_built:
+  en: "Asset updated on %{date}"
+  zh-CN: "安装包更新时间为 %{date}"
+pkg_stage:
+  en: "Cannot stage the zip file. Check disk space and permissions."
+  zh-CN: "无法暂存安装包，请检查磁盘空间和权限。"
+pkg_source:
+  en: "Reading %{source} (%{size})"
+  zh-CN: "正在读取 %{source}（%{size}）"
+pkg_download:
+  en: "Downloading %{version} from %{url}"
+  zh-CN: "正在从 %{url} 下载 %{version}"
+pkg_failed:
+  en: "Download failed. Check the URL or proxy and try again."
+  zh-CN: "下载失败，请检查下载地址或代理并重试。"
+pkg_retry:
+  en: "Download interrupted. Retrying (%{retry}/5)…"
+  zh-CN: "下载中断，正在重试（%{retry}/5）…"
+pkg_mismatch:
+  en: "SHA-256 mismatch. Expected %{expected}, got %{actual}. The download was discarded. Check your source."
+  zh-CN: "SHA-256 校验失败，预期 %{expected}，实际 %{actual}。已丢弃下载文件，请检查下载源。"
+pkg_unpack:
+  en: "Cannot unpack a unique easytier-core and easytier-cli pair. Check the archive and available space."
+  zh-CN: "无法解压出唯一一组 easytier-core 和 easytier-cli，请检查压缩包和磁盘空间。"
+pkg_version:
+  en: "Cannot read easytier-core --version. Check the package and target platform."
+  zh-CN: "无法读取 easytier-core --version，请检查安装包及目标平台。"
+pkg_ready:
+  en: "EasyTier v%{version} unpacked (SHA-256 %{hash})"
+  zh-CN: "已解压 EasyTier v%{version}（SHA-256 %{hash}）"
+pkg_range:
+  en: "Invalid download range. Check the proxy."
+  zh-CN: "续传文件范围有误，请检查代理。"
+pkg_size:
+  en: "Archive size %{size}"
+  zh-CN: "安装包大小 %{size}"
+pkg_progress:
+  en: "Downloaded %{size}"
+  zh-CN: "已下载 %{size}"
+pkg_custom:
+  en: "Downloading from %{url}"
+  zh-CN: "正在从 %{url} 下载安装包"

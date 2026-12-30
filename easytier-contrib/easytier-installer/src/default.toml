@@ -1,0 +1,93 @@
+# 实例 ID 与文件名 <UUID>.toml 一致 / Keep this UUID in sync with the filename.
+instance_id = "00000000-0000-0000-0000-000000000001"
+# 显示名称 / Display name
+instance_name = ""
+# 默认使用系统主机名 / Use the system hostname by default.
+# hostname = ""
+
+# 自动分配 IPv4，静态地址需关闭 DHCP / Turn off DHCP for a static IPv4 address.
+dhcp = true
+# ipv4 = "10.144.144.2/24"
+
+# IPv6 地址及公网前缀 / IPv6 address and public prefix
+# ipv6 = "fd00::2/64"
+ipv6_public_addr_provider = false
+ipv6_public_addr_auto = false
+# ipv6_public_addr_prefix = "fd00::/64"
+
+# 默认监听地址，纯客户端可设为 [] / Default listeners, use [] for outbound only.
+listeners = [
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+    "wg://0.0.0.0:11011",
+    "ws://0.0.0.0:11011/",
+    "quic://0.0.0.0:11012",
+    "wss://0.0.0.0:11012/",
+    # "faketcp://0.0.0.0:11013",
+]
+# 公网映射地址 / Advertised port mappings
+mapped_listeners = []
+# 出口节点 IP / Exit node addresses
+exit_nodes = []
+# 子网路由 / Advertised subnets
+# [[proxy_network]]
+# cidr = "192.168.10.0/24"
+
+# 网络名称和密码 / Network name and secret
+[network_identity]
+network_name = ""
+network_secret = ""
+
+# 初始节点默认为空，不主动连接任何节点 / No initial peers by default.
+# [[peer]]
+# uri = "tcp://192.0.2.10:11010"
+
+# 高级参数，保留默认值注释可在升级时比较差异。
+# Keep the default comments to compare values on upgrade.
+[flags]
+default_protocol = "tcp" # default: "tcp" | 默认连接协议 / Connection protocol
+dev_name = "" # default: "" | 虚拟网卡名，空为自动 / TUN name, empty for automatic selection
+enable_encryption = true # default: true | 加密节点间通信 / Encrypt peer traffic
+enable_ipv6 = true # default: true | 启用 IPv6 / Enable IPv6
+mtu = 1380 # default: 1380 | 虚拟网卡最大传输单元 / Virtual interface MTU
+latency_first = false # default: false | 优先低延迟路径 / Prefer lower latency
+enable_exit_node = false # default: false | 允许用作出口节点 / Allow use as an exit node
+no_tun = false # default: false | 不创建虚拟网卡 / Skip TUN creation
+use_smoltcp = false # default: false | 使用用户态协议栈 / Use the userspace TCP/IP stack
+relay_network_whitelist = "*" # default: "*" | 允许中转的网络，* 为全部 / Allowed relay networks, * for all
+disable_p2p = false # default: false | 禁用直连 / Disable P2P
+relay_all_peer_rpc = false # default: false | 中转所有节点 RPC / Relay all peer RPC
+disable_udp_hole_punching = false # default: false | 禁用 UDP 打洞 / Disable UDP hole punching
+multi_thread = true # default: true | 使用多线程运行时 / Use multiple worker threads
+data_compress_algo = "None" # default: "None" | 数据压缩算法 / Compression algorithm
+bind_device = true # default: true | 绑定网络设备 / Bind to network devices
+enable_kcp_proxy = false # default: false | 使用 KCP 代理 TCP / Proxy TCP over KCP
+disable_kcp_input = false # default: false | 拒绝 KCP 入站 / Disable inbound KCP
+disable_relay_kcp = false # default: false | 禁止中转本网络 KCP / Disable local KCP relay
+proxy_forward_by_system = false # default: false | 由系统转发代理流量 / Forward proxy traffic via the OS
+accept_dns = false # default: false | 启用魔法 DNS / Enable Magic DNS
+private_mode = false # default: false | 私有模式 / Private mode
+enable_quic_proxy = false # default: false | 使用 QUIC 代理 TCP / Proxy TCP over QUIC
+disable_quic_input = false # default: false | 拒绝 QUIC 入站 / Disable inbound QUIC
+foreign_relay_bps_limit = 18446744073709551615 # default: 18446744073709551615 | 外部网络中转上限，默认不限 / Foreign relay bytes/s, unlimited by default
+multi_thread_count = 2 # default: 2 | 工作线程数 / Worker threads
+enable_relay_foreign_network_kcp = false # default: false | 允许中转外部网络 KCP / Allow foreign KCP relay
+encryption_algorithm = "aes-gcm" # default: "aes-gcm" | 加密算法 / Encryption algorithm
+disable_sym_hole_punching = false # default: false | 禁用对称 NAT 打洞 / Disable symmetric NAT hole punching
+tld_dns_zone = "" # default: "" | 已弃用的 DNS 域 / Deprecated DNS zone
+p2p_only = false # default: false | 仅直连 / P2P only
+quic_listen_port = 4294967295 # default: 4294967295 | 已弃用的 QUIC 端口 / Deprecated QUIC port
+disable_tcp_hole_punching = false # default: false | 禁用 TCP 打洞 / Disable TCP hole punching
+disable_relay_quic = false # default: false | 禁止中转本网络 QUIC / Disable local QUIC relay
+enable_relay_foreign_network_quic = false # default: false | 允许中转外部网络 QUIC / Allow foreign QUIC relay
+lazy_p2p = false # default: false | 按需发起直连 / Initiate P2P on demand
+need_p2p = false # default: false | 请求建立直连 / Request P2P
+instance_recv_bps_limit = 18446744073709551615 # default: 18446744073709551615 | 实例接收上限，默认不限 / Receive bytes/s, unlimited by default
+disable_upnp = false # default: false | 禁用 UPnP / Disable UPnP
+disable_relay_data = false # default: false | 禁止数据中转 / Disable data relay
+enable_udp_broadcast_relay = false # default: false | 启用 UDP 广播中转 / Relay UDP broadcasts
+# socket_mark = 0  # 默认未设置 / Linux socket mark, unset by default
+prefer_peer_relay = false # default: false | 优先使用对端中转 / Prefer peer relay
+enable_udp_fec = false # default: false | 启用 UDP 前向纠错 / Enable UDP FEC
+enable_udp_fec_kcp = false # default: false | 对 KCP 使用 UDP 前向纠错 / Enable UDP FEC for KCP
+enable_udp_fec_quic = false # default: false | 对 QUIC 使用 UDP 前向纠错 / Enable UDP FEC for QUIC
