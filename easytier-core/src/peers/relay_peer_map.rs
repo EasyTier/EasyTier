@@ -226,11 +226,13 @@ impl RelayPeerMap {
 
     async fn cached_session(&self, peer_id: PeerId) -> Result<Option<Arc<PeerSession>>, Error> {
         let key = SessionKey::new(self.context.network_name(), peer_id);
-        let Some(session) = self.peer_session_store.get(&key) else {
+        // If the route has another key by now, let the session expire.
+        let Some(session) = self.peer_session_store.peek(&key) else {
             return Ok(None);
         };
         let remote = self.get_remote_static_pubkey(peer_id).await?;
         session.check_binding(&remote)?;
+        self.peer_session_store.touch(&key);
         if !session.is_valid() {
             return Err(Error::SecretKeyError("retired relay session".into()));
         }
@@ -1630,6 +1632,31 @@ mod tests {
             store.clone(),
         );
         assert!(wrong_route.cached_session(1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_with_an_outdated_key_expires() {
+        let (relay_a, _relay_b, _, _) = relay_test_pair();
+        relay_a
+            .handshake_session(2, NextHopPolicy::LeastCost, None)
+            .await
+            .unwrap();
+        let store = relay_a.peer_session_store.clone();
+        let idle = Duration::from_millis(50);
+
+        for (route_key, is_kept) in [(relay_test_context(2).1, true), (vec![9; 32], false)] {
+            let relay = RelayPeerMap::new(
+                Arc::new(TestRelayTransport::new(route_key, false)),
+                relay_a.context.clone(),
+                1,
+                store.clone(),
+            );
+            crate::foundation::time::sleep(idle * 2).await;
+            // Traffic for the peer keeps only the session with the right key alive.
+            assert_eq!(relay.cached_session(2).await.is_ok(), is_kept);
+            store.evict_unused_sessions_idle(idle);
+            assert_eq!(relay_a.has_session(2), is_kept);
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ use crate::{
 pub trait WrappedTcpPeerGroupResolver: Send + Sync {
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>>;
+    fn is_mismatched_source(&self, peer_id: PeerId, src: &IpAddr) -> bool;
 }
 
 #[async_trait::async_trait]
@@ -37,6 +38,10 @@ where
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
         Route::get_peer_groups(self, peer_id)
+    }
+
+    fn is_mismatched_source(&self, peer_id: PeerId, src: &IpAddr) -> bool {
+        Route::is_mismatched_source(self, peer_id, src)
     }
 }
 
@@ -76,6 +81,12 @@ where
     }
 
     let src_ip = request.src.ip();
+    if group_resolver.is_mismatched_source(request.src_peer_id, &src_ip) {
+        anyhow::bail!(
+            "src {src_ip} is not an address of peer {}",
+            request.src_peer_id
+        );
+    }
     let dst_ip = mapped_dst.ip();
     let src_groups = group_resolver.get_peer_groups(request.src_peer_id);
     let dst_groups = group_resolver.get_peer_groups_by_ip(&dst_ip).await;
@@ -253,6 +264,10 @@ mod tests {
         fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
             Arc::new(vec![format!("group-of-{peer_id}")])
         }
+
+        fn is_mismatched_source(&self, _peer_id: PeerId, src: &IpAddr) -> bool {
+            *src == "10.20.0.99".parse::<IpAddr>().unwrap()
+        }
     }
 
     fn destination_runtime(local_ip: &str, no_tun: bool) -> TestDestinationRuntime {
@@ -276,10 +291,18 @@ mod tests {
         runtime: &TestDestinationRuntime,
         dst: &str,
     ) -> anyhow::Result<WrappedTcpDestinationPlan> {
+        destination_plan_from(runtime, "10.20.0.2:40000", dst).await
+    }
+
+    async fn destination_plan_from(
+        runtime: &TestDestinationRuntime,
+        src: &str,
+        dst: &str,
+    ) -> anyhow::Result<WrappedTcpDestinationPlan> {
         plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
                 src_peer_id: 7,
-                src: "10.20.0.2:40000".parse().unwrap(),
+                src: src.parse().unwrap(),
                 dst: dst.parse().unwrap(),
                 initial_packet_size: b"header".len(),
             },
@@ -330,6 +353,11 @@ mod tests {
         assert_eq!(
             plan.acl_handler.packet_info.src_groups.as_ref(),
             &["group-of-7"]
+        );
+        assert!(
+            destination_plan_from(&runtime, "10.20.0.99:40000", "10.30.0.1:80")
+                .await
+                .is_err()
         );
     }
 

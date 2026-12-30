@@ -3162,6 +3162,21 @@ impl PeerPacketRouter {
             return;
         }
 
+        // A shared node has no address in our network, so it only relays the data of others.
+        // Without the network secret, we may take an admin node for a shared node.
+        if !self.is_credential_node
+            && ingress.is_shared_node(from_peer_id)
+            && traffic_kind(packet_type) == TrafficKind::Data
+        {
+            tracing::debug!(
+                ?from_peer_id,
+                ?to_peer_id,
+                packet_type,
+                "drop data that comes from a shared node itself"
+            );
+            return;
+        }
+
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3248,10 +3263,30 @@ impl PeerPacketRouter {
                 tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
             }
         } else {
+            if self.is_unexpected_plain_text(&ret, ingress) {
+                tracing::debug!(?from_peer_id, packet_type, "drop unencrypted data");
+                return;
+            }
             for packet in ret.into_batch() {
                 self.handle_local_packet(packet).await;
             }
         }
+    }
+
+    /// Whether a packet should have been encrypted if it came from its sender.
+    ///
+    /// Versions before 2.5 don't encrypt some of the data that they send for proxies, so
+    /// accept unencrypted data from them. A peer with a proof of the network secret in its
+    /// route info is newer than that.
+    fn is_unexpected_plain_text(&self, packet: &ZCPacket, ingress: PeerPacketIngress) -> bool {
+        let header = packet.peer_manager_header().unwrap();
+        !self.secure_mode_enabled
+            && !header.is_encrypted()
+            && traffic_kind(header.packet_type) == TrafficKind::Data
+            && ingress != PeerPacketIngress::Local
+            && !ingress.is_attached()
+            && self.context.flags().enable_encryption
+            && self.route.has_secret_proof(header.from_peer_id.get())
     }
 
     async fn handle_local_packet(&self, mut ret: ZCPacket) {
@@ -5707,6 +5742,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_peer_cannot_use_the_peer_id_of_another_node() {
+        let (admin, _admin_nic) = secure_admin();
+        let (relay, _relay_nic) = secure_admin();
+        let (other, _other_nic) = secure_admin();
+        connect_over_ring(&relay, &admin).await;
+        other.run().await.unwrap();
+        connect_tunnel(&other, &relay).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admin
+                .peers
+                .get_route_peer_info(other.my_peer_id)
+                .await
+                .is_none_or(|info| info.noise_static_pubkey.is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the admin node must learn the route");
+
+        for (peer_id, is_allowed) in [(other.my_peer_id, false), (4242, true)] {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let identity = NetworkIdentity::new_credential("portable-net".to_owned());
+            let mut client = PeerConn::new(
+                peer_id,
+                Arc::new(
+                    crate::peers::test_support::NoopPeerContext::new(identity)
+                        .with_secure_mode(new_credential(&admin)),
+                ),
+                left,
+                Arc::new(PeerSessionStore::new()),
+            );
+            let (_, admitted) = tokio::join!(
+                client.do_handshake_as_client(),
+                admin.add_tunnel_as_server(right)
+            );
+            assert_eq!(admitted.is_ok(), is_allowed, "{admitted:?}");
+            assert_eq!(admin.peers.has_peer(peer_id), is_allowed);
+        }
+        for core in [other, relay, admin] {
+            core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
     async fn credential_peer_cannot_send_foreign_network_packets() {
         let (admin, _nic) = secure_admin();
         let mut inner = ZCPacket::new_with_payload(b"inner");
@@ -6021,6 +6101,117 @@ mod tests {
         }
         for core in [&member, &other_member, &late_member, &mismatched] {
             core.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unencrypted_data_is_refused_from_peers_that_would_encrypt_it() {
+        let (nic, mut packets) = host_packet_channel();
+        let config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
+        let receiver = PeerManagerCore::new_portable_for_test(config, nic).unwrap();
+        let [new_version, old_version] = [(); 2]
+            .map(|_| build_portable_for_test(portable_runtime_config("portable-net")).unwrap());
+        receiver.run().await.unwrap();
+        for core in [&new_version, &old_version] {
+            core.run().await.unwrap();
+            connect_tunnel(core, &receiver).await;
+        }
+        wait_until_connected(&[&receiver, &new_version, &old_version]).await;
+        // The route info of an older version has no proof.
+        let route = receiver.route_algo_inst.ospf_route().unwrap();
+        assert!(route.has_secret_proof(old_version.my_peer_id));
+        route.forget_secret_proof(old_version.my_peer_id);
+
+        for (core, payload) in [(&new_version, b"modern"), (&old_version, b"legacy")] {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(
+                core.my_peer_id,
+                receiver.my_peer_id,
+                PacketType::Data as u8,
+            );
+            core.peers
+                .send_msg_directly(packet, receiver.my_peer_id)
+                .await
+                .unwrap();
+        }
+        let mut encrypted = ZCPacket::new_with_payload(b"normal");
+        encrypted.fill_peer_manager_hdr(
+            new_version.my_peer_id,
+            receiver.my_peer_id,
+            PacketType::Data as u8,
+        );
+        new_version
+            .send_msg_for_proxy(encrypted, receiver.my_peer_id)
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        let mut received = Vec::new();
+        while let Ok(Some(packet)) =
+            tokio::time::timeout(Duration::from_secs(1), packets.recv()).await
+        {
+            received.push(packet.payload().to_vec());
+        }
+        received.sort();
+        assert_eq!(received, [b"legacy".to_vec(), b"normal".to_vec()]);
+        for core in [&receiver, &new_version, &old_version] {
+            core.clear_resources().await;
+        }
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    #[tokio::test]
+    async fn shared_node_cannot_send_data_of_its_own() {
+        // A credential peer without a pinned key takes its admin node for a shared node.
+        for (has_secret, is_accepted) in [(true, false), (false, true)] {
+            let (nic, mut packets) = host_packet_channel();
+            let (admin, _admin_nic) = secure_admin();
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.secure_mode = Some(if has_secret {
+                secure_mode_of(&StaticSecret::from([41; 32]))
+            } else {
+                runtime.network_identity =
+                    NetworkIdentity::new_credential("portable-net".to_owned());
+                new_credential(&admin)
+            });
+            let config = PortablePeerManagerConfig::new(runtime);
+            let client = PeerManagerCore::new_portable_for_test(config, nic).unwrap();
+            let shared = secure_shared_node();
+            let server = if has_secret { &shared } else { &admin };
+            connect_over_ring(&client, server).await;
+
+            let neighbors = client.foreign_network_client.get_peer_map();
+            let (peer_id, map) = if has_secret {
+                (neighbors.list_peers()[0], neighbors)
+            } else {
+                (admin.my_peer_id, client.peers.clone())
+            };
+            assert_eq!(
+                map.get_peer_identity_type(peer_id),
+                Some(PeerIdentityType::SharedNode)
+            );
+            let conn_id = map.list_peer_conns(peer_id).await.unwrap()[0]
+                .conn_id
+                .parse()
+                .unwrap();
+            let mut packet = ZCPacket::new_with_payload(b"data");
+            packet.fill_peer_manager_hdr(peer_id, client.my_peer_id, PacketType::Data as u8);
+            crate::peers::send_peer_packet_to_chan(
+                &client.local_packet_sender(),
+                packet,
+                PeerPacketIngress::Peer {
+                    peer_id,
+                    conn_id,
+                    origin: PeerConnectionOrigin::Manual,
+                    noise_identity: Some(PeerIdentityType::SharedNode),
+                },
+            )
+            .await
+            .unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await;
+            assert_eq!(received.is_ok(), is_accepted);
+            for core in [&client, &admin, &shared] {
+                core.clear_resources().await;
+            }
         }
     }
 }

@@ -44,6 +44,51 @@ impl PeerGroupInfo {
     }
 }
 
+impl RoutePeerInfo {
+    fn secret_proof_mac(&self, network_name: &str, network_secret: &str) -> Hmac<Sha256> {
+        // Every version has to use the same fields, or else the proofs of the others are
+        // wrong. Protect a new field with a new proof instead of adding it here.
+        let covered = RoutePeerInfo {
+            peer_id: self.peer_id,
+            inst_id: self.inst_id,
+            ipv4_addr: self.ipv4_addr,
+            proxy_cidrs: self.proxy_cidrs.clone(),
+            hostname: self.hostname.clone(),
+            version: self.version,
+            peer_route_id: self.peer_route_id,
+            network_length: self.network_length,
+            ipv6_addr: self.ipv6_addr,
+            noise_static_pubkey: self.noise_static_pubkey.clone(),
+            ipv6_public_addr_prefix: self.ipv6_public_addr_prefix,
+            ipv6_public_addr_lease: self.ipv6_public_addr_lease,
+            ..Default::default()
+        };
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(network_secret.as_bytes())
+            .expect("HMAC can take key of any size");
+        mac.update(b"easytier route info proof");
+        mac.update(&(network_name.len() as u64).to_be_bytes());
+        mac.update(network_name.as_bytes());
+        mac.update(&covered.encode_to_vec());
+        mac
+    }
+
+    /// Proves that this info comes from a node with the network secret. Call it after all
+    /// other fields are set.
+    pub fn set_secret_proof(&mut self, network_name: &str, network_secret: &str) {
+        let mac = self.secret_proof_mac(network_name, network_secret);
+        self.secret_proof = mac.finalize().into_bytes().to_vec();
+    }
+
+    pub fn has_valid_secret_proof(&self, network_name: &str, network_secret: &str) -> bool {
+        !self.secret_proof.is_empty()
+            && self
+                .secret_proof_mac(network_name, network_secret)
+                .verify_slice(&self.secret_proof)
+                .is_ok()
+    }
+}
+
 impl TrustedCredentialPubkeyProof {
     pub fn generate_credential_hmac_from_bytes(
         credential_bytes: &[u8],
@@ -173,6 +218,8 @@ impl From<RoutePeerInfo> for crate::core_peer::peer::Route {
             ipv6_addr: val.ipv6_addr,
             public_ipv6_addr: val.ipv6_public_addr_lease,
             ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+
+            has_secret_proof: None,
         }
     }
 }
@@ -218,6 +265,8 @@ impl From<RoutePeerInfo> for crate::api::instance::Route {
             ipv6_addr: val.ipv6_addr,
             public_ipv6_addr: val.ipv6_public_addr_lease,
             ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+
+            has_secret_proof: None,
         }
     }
 }
@@ -508,5 +557,60 @@ mod tests {
 
         assert!(proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, "sec-1"));
         assert!(!proof.verify_credential_hmac("sec-1"));
+    }
+
+    #[test]
+    fn secret_proof_covers_the_identity_and_addresses() {
+        let mut info = RoutePeerInfo {
+            peer_id: 7,
+            inst_id: Some(uuid::Uuid::from_bytes([1; 16]).into()),
+            ipv4_addr: Some(std::net::Ipv4Addr::new(10, 0, 0, 1).into()),
+            proxy_cidrs: vec!["10.1.0.0/24".to_owned()],
+            hostname: Some("node".to_owned()),
+            version: 3,
+            peer_route_id: 9,
+            network_length: 24,
+            noise_static_pubkey: vec![5; 32],
+            ..Default::default()
+        };
+        assert!(!info.has_valid_secret_proof("net", "secret"));
+        info.set_secret_proof("net", "secret");
+        assert!(info.has_valid_secret_proof("net", "secret"));
+        assert!(!info.has_valid_secret_proof("net", "other"));
+        assert!(!info.has_valid_secret_proof("nets", "ecret"));
+        // An info that was decoded and encoded again is still valid.
+        let decoded = RoutePeerInfo::decode(info.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.has_valid_secret_proof("net", "secret"));
+
+        type Change = fn(&mut RoutePeerInfo);
+        let covered: [Change; 10] = [
+            |info| info.peer_id = 8,
+            |info| info.inst_id = None,
+            |info| info.ipv4_addr = Some(std::net::Ipv4Addr::new(10, 0, 0, 2).into()),
+            |info| info.proxy_cidrs.push("10.2.0.0/24".to_owned()),
+            |info| info.hostname = Some("other".to_owned()),
+            |info| info.version = 4,
+            |info| info.peer_route_id = 10,
+            |info| info.noise_static_pubkey = vec![6; 32],
+            |info| info.ipv6_addr = Some(Default::default()),
+            |info| info.secret_proof.truncate(31),
+        ];
+        for (idx, change) in covered.into_iter().enumerate() {
+            let mut changed = info.clone();
+            change(&mut changed);
+            assert!(!changed.has_valid_secret_proof("net", "secret"), "{idx}");
+        }
+
+        // Later versions may send more fields and flags.
+        let not_covered: [Change; 3] = [
+            |info| info.feature_flag = Some(Default::default()),
+            |info| info.last_update = Some(Default::default()),
+            |info| info.easytier_version = "9.9.9".to_owned(),
+        ];
+        for change in not_covered {
+            let mut changed = info.clone();
+            change(&mut changed);
+            assert!(changed.has_valid_secret_proof("net", "secret"));
+        }
     }
 }

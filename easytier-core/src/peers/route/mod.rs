@@ -193,6 +193,17 @@ pub trait Route {
 
     async fn refresh_acl_groups(&self) {}
 
+    /// Whether a peer has a valid proof of the network secret in its route info.
+    fn has_secret_proof(&self, _peer_id: PeerId) -> bool {
+        false
+    }
+
+    /// Whether a packet of this peer uses the virtual address of another node. Only
+    /// credential peers are checked, as admin nodes may forward for others.
+    fn is_mismatched_source(&self, _peer_id: PeerId, _src: &std::net::IpAddr) -> bool {
+        false
+    }
+
     async fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {
         match self.get_peer_id_by_ip(ip).await {
             Some(peer_id) => self.get_peer_groups(peer_id),

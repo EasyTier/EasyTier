@@ -85,6 +85,18 @@ impl PeerPacketIngress {
         )
     }
 
+    /// Whether the packet came from a shared node that is its sender as well.
+    pub(crate) fn is_shared_node(self, from_peer_id: PeerId) -> bool {
+        matches!(
+            self,
+            Self::Peer {
+                peer_id,
+                noise_identity: Some(PeerIdentityType::SharedNode),
+                ..
+            } if peer_id == from_peer_id
+        )
+    }
+
     /// Whether the packet came over a connection with a Noise session.
     pub(crate) fn has_noise_session(self) -> bool {
         matches!(

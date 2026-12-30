@@ -63,6 +63,10 @@ message Route {
   common.Ipv6Inet ipv6_addr = 15;
   common.Ipv6Inet public_ipv6_addr = 16;
   common.Ipv6Inet ipv6_public_addr_prefix = 17;
+
+  // Whether the node has proven that it has the network secret. Unset if we can't tell,
+  // or if the node doesn't need the secret.
+  optional bool has_secret_proof = 18;
 }
 
 message PublicIpv6LeaseInfo {

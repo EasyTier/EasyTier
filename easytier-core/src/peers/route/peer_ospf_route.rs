@@ -157,6 +157,8 @@ pub struct OspfRouteSnapshot {
     pub peer_infos: Vec<OspfPeerInfo>,
     pub conn_map: Vec<OspfPeerConnInfo>,
     pub suppressed_peer_ids: BTreeSet<PeerId>,
+    /// Nodes that have proven that they have the network secret.
+    pub proven_peer_ids: BTreeSet<PeerId>,
     pub version: Version,
 }
 
@@ -173,6 +175,7 @@ impl OspfRouteSnapshot {
                 .iter()
                 .map(|entry| (entry.peer_id, entry))
                 .collect(),
+            proven_peer_ids: &self.proven_peer_ids,
         }
     }
 }
@@ -180,6 +183,7 @@ impl OspfRouteSnapshot {
 struct OspfRouteSnapshotLookup<'a> {
     peer_infos: HashMap<PeerId, &'a RoutePeerInfo>,
     conn_map: HashMap<PeerId, &'a OspfPeerConnInfo>,
+    proven_peer_ids: &'a BTreeSet<PeerId>,
 }
 
 impl OspfRouteSnapshotLookup<'_> {
@@ -192,6 +196,45 @@ impl OspfRouteSnapshotLookup<'_> {
             .and_then(|info| info.feature_flag)
             .unwrap_or_default()
     }
+
+    /// Which of two nodes with the same address or network is the right one, because only
+    /// one of them has proven that it has the network secret. Credential peers have rules
+    /// of their own.
+    fn proven_peer(&self, a: PeerId, b: PeerId) -> Option<PeerId> {
+        let has_rules = |peer_id| self.feature_flags(peer_id).is_credential_peer;
+        if has_rules(a) || has_rules(b) {
+            return None;
+        }
+        match [a, b].map(|peer_id| self.proven_peer_ids.contains(&peer_id)) {
+            [true, false] => Some(a),
+            [false, true] => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// Whether two peer ids belong to one node, which has got a new peer id by restarting.
+///
+/// Many nodes can share a credential, so the same key isn't enough. Without an instance id,
+/// we can't tell and treat them as different nodes: the address stays with its owner until
+/// that is unreachable. A route id doesn't help, because every start has a new one.
+fn is_same_instance(a: &RoutePeerInfo, b: &RoutePeerInfo) -> bool {
+    let instance_id = |info| route_peer_inst_id(info).filter(|id| !id.is_nil());
+    !a.noise_static_pubkey.is_empty()
+        && a.noise_static_pubkey == b.noise_static_pubkey
+        && instance_id(a).is_some()
+        && instance_id(a) == instance_id(b)
+}
+
+fn is_same_node(a: &RoutePeerInfo, b: &RoutePeerInfo) -> bool {
+    a.noise_static_pubkey == b.noise_static_pubkey
+        && a.peer_route_id == b.peer_route_id
+        && a.inst_id == b.inst_id
+}
+
+fn is_newer_info(new: &RoutePeerInfo, old: &RoutePeerInfo) -> bool {
+    let received_at = |info: &RoutePeerInfo| info.last_update.map(|t| (t.seconds, t.nanos));
+    received_at(new) > received_at(old)
 }
 
 type PeerGraph = Graph<PeerId, u64, Directed>;
@@ -216,6 +259,7 @@ pub struct OspfRouteTable {
     // selected next hops and path metrics differ.
     least_cost_next_hops: NextHopMap,
     suppressed_peer_ids: DashMap<PeerId, ()>,
+    proven_peer_ids: DashMap<PeerId, ()>,
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
@@ -230,6 +274,7 @@ impl OspfRouteTable {
             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
             least_cost_next_hops: DashMap::with_shard_amount(small_map_shard_amount()),
             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
+            proven_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
@@ -309,6 +354,14 @@ impl OspfRouteTable {
             .retain(|peer_id, _| snapshot.suppressed_peer_ids.contains(peer_id));
         for peer_id in &snapshot.suppressed_peer_ids {
             self.suppressed_peer_ids.insert(*peer_id, ());
+        }
+    }
+
+    fn sync_proven_peer_ids(&self, snapshot: &OspfRouteSnapshot) {
+        self.proven_peer_ids
+            .retain(|peer_id, _| snapshot.proven_peer_ids.contains(peer_id));
+        for peer_id in &snapshot.proven_peer_ids {
+            self.proven_peer_ids.insert(*peer_id, ());
         }
     }
 
@@ -511,6 +564,7 @@ impl OspfRouteTable {
     ) {
         let version = snapshot.version;
         self.sync_suppressed_peer_ids(snapshot);
+        self.sync_proven_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
         let local_proxy_cidrs = lookup
@@ -585,6 +639,7 @@ impl OspfRouteTable {
                 version,
             };
 
+            let is_credential = |peer_id: PeerId| lookup.feature_flags(peer_id).is_credential_peer;
             let is_new_peer_better = |old_peer: &PeerIdVersion| -> bool {
                 if peer_id_and_version.version > old_peer.version {
                     return true;
@@ -597,37 +652,65 @@ impl OspfRouteTable {
                 old_next_hop.is_none() || new_next_hop.path_len < old_next_hop.unwrap().path_len
             };
 
+            // A credential peer chooses its address itself, so it can't take over one that
+            // is in use. The entry of the last build tells who had the address first. If
+            // both are the same instance, it has restarted, and its old peer id only looks
+            // reachable until the connection times out. Follow the newer one.
+            let can_take_address =
+                |old_peer: &PeerIdVersion, uses_address: &dyn Fn(&RoutePeerInfo) -> bool| -> bool {
+                    let old_peer_id = old_peer.peer_id;
+                    let old_user = lookup
+                        .peer_info(old_peer_id)
+                        .filter(|_| old_peer_id != *peer_id && self.peer_reachable(old_peer_id))
+                        .filter(|old_info| uses_address(old_info));
+                    if is_credential(*peer_id)
+                        && let Some(old_info) = old_user
+                    {
+                        // The receive times say nothing about our own entry.
+                        return is_same_instance(info, old_info)
+                            && old_peer_id != my_peer_id
+                            && (*peer_id == my_peer_id || is_newer_info(info, old_info));
+                    }
+                    if !is_credential(*peer_id) && is_credential(old_peer_id) {
+                        return true;
+                    }
+                    if old_user.is_some()
+                        && let Some(proven) = lookup.proven_peer(*peer_id, old_peer_id)
+                    {
+                        return proven == *peer_id;
+                    }
+                    is_new_peer_better(old_peer)
+                };
+            let can_take_network = |old_peer: &PeerIdVersion| -> bool {
+                // if ourself has same cidr, ensure here put my peer id, so we can know deadloop may happen.
+                *peer_id == my_peer_id
+                    || match lookup.proven_peer(*peer_id, old_peer.peer_id) {
+                        Some(proven) => proven == *peer_id,
+                        None => is_new_peer_better(old_peer),
+                    }
+            };
+
             if let Some(ipv4_addr) = info.ipv4_addr {
                 self.ipv4_peer_id_map
                     .entry(ipv4_addr.into())
                     .and_modify(|v| {
-                        if is_new_peer_better(v) {
+                        if can_take_address(v, &|info| info.ipv4_addr == Some(ipv4_addr)) {
                             *v = peer_id_and_version;
                         }
                     })
                     .or_insert(peer_id_and_version);
             }
 
-            if let Some(ipv6_addr) = info.ipv6_addr.and_then(|x| x.address) {
+            let ipv6_addrs = |info: &RoutePeerInfo| {
+                [info.ipv6_addr, info.ipv6_public_addr_lease]
+                    .into_iter()
+                    .filter_map(|inet| inet?.address)
+            };
+            for ipv6_addr in ipv6_addrs(info) {
                 self.ipv6_peer_id_map
                     .entry(ipv6_addr.into())
                     .and_modify(|v| {
-                        if is_new_peer_better(v) {
-                            *v = peer_id_and_version;
-                        }
-                    })
-                    .or_insert(peer_id_and_version);
-            }
-
-            if let Some(ipv6_addr) = info
-                .ipv6_public_addr_lease
-                .as_ref()
-                .and_then(|addr| addr.address)
-            {
-                self.ipv6_peer_id_map
-                    .entry(ipv6_addr.into())
-                    .and_modify(|v| {
-                        if is_new_peer_better(v) {
+                        if can_take_address(v, &|info| ipv6_addrs(info).any(|x| x == ipv6_addr)) {
                             *v = peer_id_and_version;
                         }
                     })
@@ -659,8 +742,7 @@ impl OspfRouteTable {
                         new_cidr_prefix_trie
                             .entry(cidr)
                             .and_modify(|e| {
-                                // if ourself has same cidr, ensure here put my peer id, so we can know deadloop may happen.
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if can_take_network(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -671,8 +753,7 @@ impl OspfRouteTable {
                         new_cidr_v6_prefix_trie
                             .entry(cidr)
                             .and_modify(|e| {
-                                // if ourself has same cidr, ensure here put my peer id, so we can know deadloop may happen.
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if can_take_network(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -738,6 +819,12 @@ impl OspfRouteTable {
 
             route.feature_flag = item.feature_flag;
 
+            // Credential peers and shared nodes don't have the network secret.
+            let flags = item.feature_flag.unwrap_or_default();
+            if !flags.is_credential_peer && !flags.is_public_server {
+                route.has_secret_proof = Some(self.proven_peer_ids.contains_key(item.key()));
+            }
+
             routes.push(route);
         }
         routes
@@ -765,6 +852,10 @@ impl OspfRouteTable {
 static UPDATE_PEER_INFO_PERIOD: Duration = Duration::from_secs(3600);
 static REMOVE_DEAD_PEER_INFO_AFTER: Duration = Duration::from_secs(3660);
 static FORCE_USE_CONN_LIST: AtomicBool = AtomicBool::new(false);
+
+// If other nodes have a newer version of our own info, we publish ours with a higher one.
+// Don't follow versions that would leave no room for later updates.
+const MAX_FOLLOWED_VERSION: Version = Version::MAX / 2;
 
 // if a peer is unreachable for `REMOVE_UNREACHABLE_PEER_INFO_AFTER` time, we can remove it because
 // 1. all the ospf sessions between two zone are already destroy, new created session will resend the peer info.
@@ -813,6 +904,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         trusted_credential_pubkeys: Vec::new(),
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
+        secret_proof: Vec::new(),
     }
 }
 
@@ -896,12 +988,13 @@ fn try_update_new_peer_info(old: &RoutePeerInfo, new: &mut RoutePeerInfo) -> boo
         true
     };
 
-    // these two fields should not participate in comparison.
+    // these fields should not participate in comparison.
     new.version = old.version;
     new.last_update = old.last_update;
+    new.secret_proof = old.secret_proof.clone();
 
     if *new != *old || need_update_periodically {
-        new.version += 1;
+        new.version = new.version.saturating_add(1);
         true
     } else {
         false
@@ -946,6 +1039,11 @@ struct SyncedRouteInfo {
     peer_infos: RwLock<OrderedHashMap<PeerId, RoutePeerInfo>>,
     // Keep the original protobuf bytes so unknown fields survive multi-hop propagation.
     raw_peer_infos: DashMap<PeerId, RawRoutePeerInfo>,
+    // Keys of the admin nodes that we have been connected to. They are proven together with
+    // the network secret, so route info with another key is wrong.
+    proven_keys: DashMap<PeerId, Vec<u8>>,
+    // Peers whose current info has a valid proof of the network secret.
+    peers_with_proof: DashMap<PeerId, ()>,
     conn_map: RwLock<OrderedHashMap<PeerId, RouteConnInfo>>,
     foreign_network: DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>,
     group_trust_map: DashMap<PeerId, HashMap<String, Vec<u8>>>,
@@ -963,6 +1061,9 @@ struct SyncedRouteInfo {
     // Duplicate non-reusable credential peers are kept for OSPF sync and topology
     // reachability, but excluded from forwarding until owner election selects them.
     suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
+
+    // The highest version of our own peer info that another node has claimed to know.
+    claimed_own_info_version: AtomicVersion,
 
     version: AtomicVersion,
 }
@@ -1257,10 +1358,9 @@ impl SyncedRouteInfo {
 
     fn route_snapshot(&self) -> OspfRouteSnapshot {
         let version = self.version.get();
+        let peer_infos = self.peer_infos.read();
         OspfRouteSnapshot {
-            peer_infos: self
-                .peer_infos
-                .read()
+            peer_infos: peer_infos
                 .iter()
                 .map(|(peer_id, info)| OspfPeerInfo {
                     peer_id: *peer_id,
@@ -1280,6 +1380,17 @@ impl SyncedRouteInfo {
                 .suppressed_non_reusable_credential_peers
                 .iter()
                 .map(|entry| *entry.key())
+                .collect(),
+            proven_peer_ids: peer_infos
+                .iter()
+                .filter(|(peer_id, info)| {
+                    self.peers_with_proof.contains_key(peer_id)
+                        || self
+                            .proven_keys
+                            .get(peer_id)
+                            .is_some_and(|key| *key == info.noise_static_pubkey)
+                })
+                .map(|(peer_id, _)| *peer_id)
                 .collect(),
             version,
         }
@@ -1307,6 +1418,7 @@ impl SyncedRouteInfo {
             let mut conn_map = self.conn_map.write();
             for peer_id in &peer_ids {
                 peer_infos.remove(peer_id);
+                self.peers_with_proof.remove(peer_id);
                 conn_map.remove(peer_id);
             }
         }
@@ -1360,14 +1472,6 @@ impl SyncedRouteInfo {
         }
     }
 
-    fn get_peer_info_version_with_default(&self, peer_id: PeerId) -> Version {
-        self.peer_infos
-            .read()
-            .get(&peer_id)
-            .map(|x| x.version)
-            .unwrap_or(0)
-    }
-
     fn get_avoid_relay_data(&self, peer_id: PeerId) -> bool {
         // if avoid relay, just set all outgoing edges to a large value: AVOID_RELAY_COST.
         self.peer_infos
@@ -1378,96 +1482,124 @@ impl SyncedRouteInfo {
             .unwrap_or_default()
     }
 
-    fn check_duplicate_peer_id(
+    /// Decides whether the info that a neighbor has sent replaces what we know of a peer.
+    ///
+    /// A peer id belongs to one running node, so its key, route id and instance id never
+    /// change. Most rows are relayed by other nodes, which is fine as long as they describe
+    /// the same node. Only the node itself can replace the info of another one.
+    ///
+    /// Info with a proof of the network secret comes from the node itself, whoever relays
+    /// it. The nodes that don't send a proof have to keep working without one.
+    fn accepts_peer_info(
         &self,
-        my_peer_id: PeerId,
-        my_peer_route_id: u64,
-        dst_peer_id: PeerId,
-        dst_peer_route_id: Option<u64>,
-        info: &RoutePeerInfo,
-    ) -> Result<(), Error> {
-        // 1. check if we are duplicated.
-        if info.peer_id == my_peer_id {
-            if info.peer_route_id != my_peer_route_id
-                && info.version > self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // Honest peers never send our own info back to us, so refuse the message
-                // instead of treating it as proof that our peer id is duplicated.
-                return Err(Error::DuplicatePeerId);
-            }
-        } else if info.peer_id == dst_peer_id {
-            let Some(dst_peer_route_id) = dst_peer_route_id else {
-                return Ok(());
-            };
-
-            if dst_peer_route_id != info.peer_route_id
-                && info.version < self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // if dst peer send to us with lower version info of dst peer, dst peer id is duplicated
-                return Err(Error::DuplicatePeerId);
-            }
+        from_peer_id: PeerId,
+        neighbor: &NeighborIdentity,
+        old: Option<&RoutePeerInfo>,
+        new: &RoutePeerInfo,
+        has_proof: bool,
+    ) -> bool {
+        let key = &new.noise_static_pubkey;
+        if self
+            .proven_keys
+            .get(&new.peer_id)
+            .is_some_and(|proven| *proven != *key)
+        {
+            return false;
         }
 
-        Ok(())
+        let is_from_itself = new.peer_id == from_peer_id;
+        let connection_key = &neighbor.public_key;
+        if is_from_itself && !connection_key.is_empty() && !key.is_empty() && connection_key != key
+        {
+            return false;
+        }
+
+        let Some(old) = old.filter(|old| old.version != 0) else {
+            return true;
+        };
+        let had_proof = self.peers_with_proof.contains_key(&new.peer_id);
+        if has_proof != had_proof {
+            return has_proof;
+        }
+        if has_proof || is_same_node(old, new) {
+            return new.version > old.version;
+        }
+        // Nothing proves which peer id belongs to a shared node, only its key.
+        is_from_itself
+            && (neighbor.identity_type != PeerIdentityType::SharedNode
+                || old.noise_static_pubkey == *key)
     }
 
-    fn update_peer_infos(
-        &self,
-        my_peer_id: PeerId,
-        my_peer_route_id: u64,
-        dst_peer_id: PeerId,
-        peer_infos: &[RoutePeerInfo],
-        raw_peer_infos: &[RawRoutePeerInfo],
-    ) -> Result<(), Error> {
-        // Check the whole batch first, so that a refused message changes nothing.
-        for route_info in peer_infos {
-            self.check_duplicate_peer_id(
-                my_peer_id,
-                my_peer_route_id,
-                dst_peer_id,
-                if route_info.peer_id == dst_peer_id {
-                    self.peer_infos
-                        .read()
-                        .get(&dst_peer_id)
-                        .map(|x| x.peer_route_id)
-                } else {
-                    None
-                },
-                route_info,
-            )?;
-        }
-
-        let mut need_inc_version = false;
-        for (idx, route_info) in peer_infos.iter().enumerate() {
-            let mut route_info = route_info.clone();
-            let raw_route_info = &raw_peer_infos[idx];
-
-            let mut guard = self.peer_infos.write();
-            // time between peers may not be synchronized, so update last_update to local now.
-            // note only last_update with larger version will be updated to local saved peer info.
-            route_info.last_update = Some(Timestamp::now());
-            if guard
-                .get_mut(&route_info.peer_id)
-                .is_none_or(|old| route_info.version > old.version)
-            {
-                self.raw_peer_infos
-                    .insert(route_info.peer_id, raw_route_info.clone());
-                guard.insert(route_info.peer_id, route_info);
-                need_inc_version = true;
-            }
-        }
-        if need_inc_version {
+    /// Remembers the key that a peer has proven on a direct connection together with the
+    /// network secret. Returns whether we had the info of another node for this peer id.
+    fn set_proven_key(&self, peer_id: PeerId, key: Vec<u8>) -> bool {
+        let mut peer_infos = self.peer_infos.write();
+        let is_wrong_node = peer_infos
+            .get(&peer_id)
+            .is_some_and(|info| info.version != 0 && info.noise_static_pubkey != key);
+        if is_wrong_node {
+            tracing::warn!(peer_id, "forget peer info that belongs to another node");
+            let mut unknown =
+                new_route_peer_info_with_version(self.default_easytier_version.clone());
+            unknown.last_update = Some(Timestamp::now());
+            let _group_trust_lock = self.group_trust_update_lock.lock();
+            self.set_peer_groups_locked(peer_id, HashMap::new());
+            peer_infos.insert(peer_id, unknown);
+            self.raw_peer_infos.remove(&peer_id);
+            self.peers_with_proof.remove(&peer_id);
             self.version.inc();
         }
-        Ok(())
+        self.proven_keys.insert(peer_id, key);
+        is_wrong_node
+    }
+
+    /// We are the only source of our own info, so never take it from another node.
+    ///
+    /// Usually it isn't sent back to us. If a node knows a newer version than ours, others
+    /// may have it too, and would ignore our updates. `update_my_peer_info` publishes our
+    /// info with a higher version then.
+    fn ignore_own_peer_info(&self, from_peer_id: PeerId, info: &RoutePeerInfo) {
+        tracing::warn!(
+            ?from_peer_id,
+            version = info.version,
+            peer_route_id = info.peer_route_id,
+            "ignore info about ourselves from another node"
+        );
+        if info.version <= MAX_FOLLOWED_VERSION {
+            self.claimed_own_info_version.set_if_larger(info.version);
+        }
     }
 
     fn update_conn_info_one_peer(
         &self,
+        my_peer_id: PeerId,
         peer_id_version: &PeerIdVersion,
         connected_peers: BTreeSet<PeerId>,
     ) -> bool {
         let mut guard = self.conn_map.write();
+        if peer_id_version.peer_id == my_peer_id {
+            // The same as for our own peer info: keep our connections, and publish them
+            // again if another node knows a newer version.
+            let claimed_version = peer_id_version.version;
+            let Some(own) = guard.get(&my_peer_id).filter(|own| {
+                own.version.get() != 0
+                    && claimed_version > own.version.get()
+                    && claimed_version <= MAX_FOLLOWED_VERSION
+            }) else {
+                return false;
+            };
+
+            // Sessions stop at the first row that is older than their last sync, so a
+            // changed row has to move to the end.
+            let own = RouteConnInfo {
+                connected_peers: own.connected_peers.clone(),
+                version: (claimed_version + 1).into(),
+                last_update: SystemTime::now(),
+            };
+            guard.insert(my_peer_id, own);
+            return true;
+        }
+
         if guard
             .get_mut(&peer_id_version.peer_id)
             .is_none_or(|old| peer_id_version.version > old.version.get())
@@ -1486,7 +1618,7 @@ impl SyncedRouteInfo {
         false
     }
 
-    fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
+    fn update_conn_info_with_bitmap(&self, my_peer_id: PeerId, conn_bitmap: &RouteConnBitmap) {
         self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
 
         let mut need_inc_version = false;
@@ -1494,14 +1626,15 @@ impl SyncedRouteInfo {
         for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
             let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
             self.fill_empty_peer_info(&connceted_peers);
-            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
+            need_inc_version |=
+                self.update_conn_info_one_peer(my_peer_id, peer_id_version, connceted_peers);
         }
         if need_inc_version {
             self.version.inc();
         }
     }
 
-    fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
+    fn update_conn_info_with_list(&self, my_peer_id: PeerId, conn_peer_list: &RouteConnPeerList) {
         let mut need_inc_version = false;
 
         for peer_conn_info in &conn_peer_list.peer_conn_infos {
@@ -1512,28 +1645,34 @@ impl SyncedRouteInfo {
                 peer_conn_info.connected_peer_ids.iter().copied().collect();
 
             self.fill_empty_peer_info(&connected_peers);
-            need_inc_version |= self.update_conn_info_one_peer(&peer_id_version, connected_peers);
+            need_inc_version |=
+                self.update_conn_info_one_peer(my_peer_id, &peer_id_version, connected_peers);
         }
         if need_inc_version {
             self.version.inc();
         }
     }
 
-    fn update_conn_info(&self, conn_info: &ConnInfo) {
+    fn update_conn_info(&self, my_peer_id: PeerId, conn_info: &ConnInfo) {
         match conn_info {
             ConnInfo::ConnBitmap(conn_bitmap) => {
-                self.update_conn_info_with_bitmap(conn_bitmap);
+                self.update_conn_info_with_bitmap(my_peer_id, conn_bitmap);
             }
             ConnInfo::ConnPeerList(conn_peer_list) => {
-                self.update_conn_info_with_list(conn_peer_list);
+                self.update_conn_info_with_list(my_peer_id, conn_peer_list);
             }
         }
     }
 
-    fn update_foreign_network(&self, foreign_network: &RouteForeignNetworkInfos) -> bool {
+    fn update_foreign_network(
+        &self,
+        my_peer_id: PeerId,
+        foreign_network: &RouteForeignNetworkInfos,
+    ) -> bool {
         let mut changed = false;
         for item in foreign_network.infos.iter().map(Clone::clone) {
-            let Some(key) = item.key else {
+            // We know our own foreign networks best, and nobody sends them back to us.
+            let Some(key) = item.key.filter(|key| key.peer_id != my_peer_id) else {
                 continue;
             };
             let Some(mut entry) = item.value else {
@@ -1573,9 +1712,11 @@ impl SyncedRouteInfo {
         );
         let mut guard = self.peer_infos.upgradable_read();
         let old = guard.get(&my_peer_id);
-        let new_version = old.map(|x| x.version).unwrap_or(0) + 1;
+        let old_version = old.map(|x| x.version).unwrap_or(0);
+        let claimed_version = self.claimed_own_info_version.get();
+        let new_version = old_version.max(claimed_version).saturating_add(1);
         let need_insert_new = if let Some(old) = old {
-            try_update_new_peer_info(old, &mut new)
+            try_update_new_peer_info(old, &mut new) || claimed_version > old_version
         } else {
             true
         };
@@ -1587,9 +1728,16 @@ impl SyncedRouteInfo {
                 None
             };
 
+            new.version = new_version;
+            let network = context.network_identity();
+            match network.network_secret.as_deref() {
+                Some(secret) if !secret.is_empty() => {
+                    new.set_secret_proof(&network.network_name, secret);
+                }
+                _ => new.secret_proof.clear(),
+            }
             guard.with_upgraded(|peer_infos| {
                 new.last_update = Some(Timestamp::now());
-                new.version = new_version;
                 peer_infos.insert(my_peer_id, new)
             });
             drop(guard);
@@ -1610,7 +1758,10 @@ impl SyncedRouteInfo {
 
         let guard = self.conn_map.upgradable_read();
         let my_conn_info = guard.get(&my_peer_id);
-        let new_version = my_conn_info.map(|x| x.version.get()).unwrap_or(0) + 1;
+        let new_version = my_conn_info
+            .map(|x| x.version.get())
+            .unwrap_or(0)
+            .saturating_add(1);
 
         if my_conn_info.is_none_or(|old| old.connected_peers != connected_peers) {
             let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
@@ -1655,7 +1806,7 @@ impl SyncedRouteInfo {
                             .unwrap_or(Duration::from_secs(0))
                             > UPDATE_PEER_INFO_PERIOD;
                     if need_renew {
-                        new_entry.version = std::cmp::max(new_entry.version + 1, now_version);
+                        new_entry.version = new_entry.version.saturating_add(1).max(now_version);
                         *entry = new_entry.clone();
                         updated = true;
                     }
@@ -1665,7 +1816,7 @@ impl SyncedRouteInfo {
             } else if !item.foreign_peer_ids.is_empty() {
                 item.foreign_peer_ids.clear();
                 item.last_update = Some(Timestamp::now());
-                item.version = std::cmp::max(item.version + 1, now_version);
+                item.version = item.version.saturating_add(1).max(now_version);
                 updated = true;
             }
         }
@@ -2049,7 +2200,8 @@ struct SyncRouteSession {
     dst_saved_foreign_network_versions: DashMap<ForeignNetworkRouteInfoKey, VersionAndTouchTime>,
 
     // we don't want to send unreachable peer infos / conn infos to peer, so we keep track of them.
-    unreachable_peers_for_peer_info: parking_lot::Mutex<BTreeMap<PeerId, Version>>,
+    // A corrected row can have a lower version. Retry the current row by id.
+    unreachable_peers_for_peer_info: parking_lot::Mutex<BTreeSet<PeerId>>,
     unreachable_peers_for_conn_info: parking_lot::Mutex<BTreeMap<PeerId, Version>>,
 
     // Keep requests until the data arrives, including when an RPC response is lost.
@@ -2093,7 +2245,7 @@ impl SyncRouteSession {
             dst_saved_conn_info_version: DashMap::with_shard_amount(small_map_shard_amount()),
             dst_saved_foreign_network_versions: DashMap::with_shard_amount(small_map_shard_amount()),
 
-            unreachable_peers_for_peer_info: parking_lot::Mutex::new(BTreeMap::new()),
+            unreachable_peers_for_peer_info: parking_lot::Mutex::new(BTreeSet::new()),
             unreachable_peers_for_conn_info: parking_lot::Mutex::new(BTreeMap::new()),
 
             missing_peer_ids: parking_lot::Mutex::new(BTreeSet::new()),
@@ -2134,6 +2286,14 @@ impl SyncRouteSession {
             .unwrap_or(false)
     }
 
+    /// Sends an info to the neighbor again, even if it has confirmed the version.
+    fn resend_peer_info(&self, peer_id: PeerId) {
+        // Invalidate only this peer's acknowledgement. The existing pending
+        // paths bypass the time cursor and retry until a sync succeeds.
+        self.dst_saved_peer_info_versions.remove(&peer_id);
+        self.unreachable_peers_for_peer_info.lock().insert(peer_id);
+    }
+
     fn check_saved_conn_version_update_to_date(&self, peer_id: PeerId, version: Version) -> bool {
         if version == 0 || peer_id == self.dst_peer_id {
             // never send version 0 conn bitmap to dst peer.
@@ -2167,8 +2327,12 @@ impl SyncRouteSession {
             .unwrap_or(false)
     }
 
-    fn update_dst_saved_peer_info_version(&self, infos: &[RoutePeerInfo], dst_peer_id: PeerId) {
-        for info in infos.iter() {
+    fn update_dst_saved_peer_info_version<'a>(
+        &self,
+        infos: impl IntoIterator<Item = &'a RoutePeerInfo>,
+        dst_peer_id: PeerId,
+    ) {
+        for info in infos {
             if info.peer_id == dst_peer_id {
                 // we never send dst peer info to dst peer, so no need to store it.
                 continue;
@@ -2487,6 +2651,8 @@ impl PeerRouteServiceImpl {
                 default_easytier_version: context.easytier_version(),
                 peer_infos: RwLock::new(OrderedHashMap::new()),
                 raw_peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
+                proven_keys: DashMap::with_shard_amount(small_map_shard_amount()),
+                peers_with_proof: DashMap::with_shard_amount(small_map_shard_amount()),
                 conn_map: RwLock::new(OrderedHashMap::new()),
                 foreign_network: DashMap::with_shard_amount(small_map_shard_amount()),
                 group_trust_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -2497,6 +2663,7 @@ impl PeerRouteServiceImpl {
                 suppressed_non_reusable_credential_peers: DashMap::with_shard_amount(
                     small_map_shard_amount(),
                 ),
+                claimed_own_info_version: AtomicVersion::new(),
                 version: AtomicVersion::new(),
             },
             public_ipv6_service: std::sync::Mutex::new(Weak::new()),
@@ -2601,10 +2768,20 @@ impl PeerRouteServiceImpl {
         let peers: BTreeSet<_> = interface.list_peers().await.into_iter().collect();
         let mut identity_types = BTreeMap::new();
         let mut public_keys = BTreeMap::new();
+        let has_network_secret = self.network_secret().is_some();
         for peer_id in peers.iter().copied() {
-            identity_types.insert(peer_id, interface.get_peer_identity_type(peer_id).await);
-            if self.peer_relay_projection_enabled() {
-                public_keys.insert(peer_id, interface.get_peer_public_key(peer_id).await);
+            let identity_type = interface.get_peer_identity_type(peer_id).await;
+            // Without the network secret, we can't tell whether an admin node has it.
+            let has_proven_key =
+                has_network_secret && identity_type == Some(PeerIdentityType::Admin);
+            identity_types.insert(peer_id, identity_type);
+
+            if self.peer_relay_projection_enabled() || has_proven_key {
+                let public_key = interface.get_peer_public_key(peer_id).await;
+                if has_proven_key && let Some(key) = public_key.as_ref().filter(|k| !k.is_empty()) {
+                    self.set_proven_key(peer_id, key);
+                }
+                public_keys.insert(peer_id, public_key);
             }
         }
 
@@ -2633,6 +2810,123 @@ impl PeerRouteServiceImpl {
                 let snapshot = Arc::new(snapshot);
                 *self.cached_interface_peer_snapshot.lock().unwrap() = snapshot.clone();
                 return snapshot;
+            }
+        }
+    }
+
+    /// The network secret, if there is one that isn't publicly known.
+    fn network_secret(&self) -> Option<String> {
+        self.context
+            .network_identity()
+            .network_secret
+            .filter(|secret| !secret.is_empty())
+    }
+
+    /// Applies the infos that a neighbor has sent, and records which ones it has. Returns
+    /// the peers whose info was refused because it belongs to another node than the one that
+    /// we know by this peer id, or because it doesn't have a proof although the info that we
+    /// know has one. The neighbor still needs our info of them.
+    fn update_peer_infos(
+        &self,
+        session: &SyncRouteSession,
+        neighbor: &NeighborIdentity,
+        peer_infos: &[RoutePeerInfo],
+        raw_peer_infos: &[RawRoutePeerInfo],
+    ) -> Vec<PeerId> {
+        let from_peer_id = session.dst_peer_id;
+        let synced = &self.synced_route_info;
+        let network_secret = self.network_secret();
+        let mut refused = Vec::new();
+        let mut need_inc_version = false;
+        for (idx, route_info) in peer_infos.iter().enumerate() {
+            let peer_id = route_info.peer_id;
+            if peer_id == self.my_peer_id {
+                synced.ignore_own_peer_info(from_peer_id, route_info);
+                continue;
+            }
+
+            let mut route_info = route_info.clone();
+            let raw_route_info = &raw_peer_infos[idx];
+            let has_proof = network_secret
+                .as_deref()
+                .is_some_and(|secret| self.has_secret_proof(&route_info, secret));
+
+            let mut guard = synced.peer_infos.write();
+            // time between peers may not be synchronized, so update last_update to local now.
+            // note only last_update with larger version will be updated to local saved peer info.
+            route_info.last_update = Some(Timestamp::now());
+            let old = guard.get(&peer_id);
+            let old_version = old.map(|old| old.version).unwrap_or_default();
+            let is_known_node = old.is_some_and(|old| is_same_node(old, &route_info));
+            let lacks_proof = !has_proof && synced.peers_with_proof.contains_key(&peer_id);
+            if synced.accepts_peer_info(from_peer_id, neighbor, old, &route_info, has_proof) {
+                if route_info.version <= old_version {
+                    // The other neighbors may have got the wrong info from us.
+                    for session in self.sessions.iter() {
+                        session.dst_saved_peer_info_versions.remove(&peer_id);
+                    }
+                }
+                if has_proof {
+                    synced.peers_with_proof.insert(peer_id, ());
+                }
+                synced
+                    .raw_peer_infos
+                    .insert(peer_id, raw_route_info.clone());
+                guard.insert(peer_id, route_info);
+                need_inc_version = true;
+            } else if lacks_proof || !is_known_node || route_info.version > old_version {
+                // Either it belongs to another node, or the proof is missing. Every version
+                // since 2.2.0 relays the proof, so don't use the info without it.
+                tracing::warn!(
+                    peer_id,
+                    ?from_peer_id,
+                    version = route_info.version,
+                    is_known_node,
+                    "refuse peer info"
+                );
+                refused.push(peer_id);
+                if lacks_proof {
+                    // The neighbor doesn't have our info, or not anymore. Ours has a proof
+                    // and replaces the other one, even if both have the same version.
+                    session.resend_peer_info(peer_id);
+                }
+                continue;
+            }
+            // Other neighbors can replace the info as soon as the lock is released.
+            session.update_dst_saved_peer_info_version([&peer_infos[idx]], from_peer_id);
+        }
+        if need_inc_version {
+            synced.version.inc();
+        }
+        refused
+    }
+
+    /// Checks the proof of the network secret in the info of another node. Info with a wrong
+    /// proof isn't better than info without one, which older versions send.
+    fn has_secret_proof(&self, info: &RoutePeerInfo, network_secret: &str) -> bool {
+        // Nodes with the secret are neither credential peers nor shared nodes. The proof
+        // doesn't cover the flags, so check that nobody has changed them.
+        let flags = info.feature_flag.unwrap_or_default();
+        let network_name = self.context.network_name();
+        let is_valid = !flags.is_credential_peer
+            && !flags.is_public_server
+            && info.has_valid_secret_proof(&network_name, network_secret);
+        if !is_valid && !info.secret_proof.is_empty() {
+            tracing::warn!(
+                peer_id = info.peer_id,
+                "peer info with a wrong proof of the network secret"
+            );
+        }
+        is_valid
+    }
+
+    fn set_proven_key(&self, peer_id: PeerId, key: &[u8]) {
+        if self.synced_route_info.set_proven_key(peer_id, key.to_vec()) {
+            // Our neighbors believe that we have the right info already, and we may have
+            // sent them the wrong one.
+            for session in self.sessions.iter() {
+                session.missing_peer_ids.lock().insert(peer_id);
+                session.dst_saved_peer_info_versions.remove(&peer_id);
             }
         }
     }
@@ -2835,6 +3129,9 @@ impl PeerRouteServiceImpl {
 
     fn local_route_snapshot(&self) -> OspfRouteSnapshot {
         let mut snapshot = self.synced_route_info.route_snapshot();
+        if self.network_secret().is_some() {
+            snapshot.proven_peer_ids.insert(self.my_peer_id);
+        }
         if !self.peer_relay_projection_enabled()
             && !self.self_conn_info_withdrawn.load(Ordering::Acquire)
         {
@@ -3008,7 +3305,7 @@ impl PeerRouteServiceImpl {
         session: &SyncRouteSession,
         conn_info: Option<&ConnInfo>,
         from_is_credential: bool,
-        untrusted_peers: &[PeerId],
+        unwanted_peers: &[PeerId],
     ) -> (Vec<PeerId>, Vec<PeerId>) {
         let mut missing = session.missing_peer_ids.lock();
         match conn_info {
@@ -3036,7 +3333,7 @@ impl PeerRouteServiceImpl {
         missing.retain(|peer_id| {
             if *peer_id == self.my_peer_id
                 || (from_is_credential && *peer_id != session.dst_peer_id)
-                || untrusted_peers.contains(peer_id)
+                || unwanted_peers.contains(peer_id)
             {
                 return false;
             }
@@ -3078,20 +3375,18 @@ impl PeerRouteServiceImpl {
             return;
         }
         let peer_infos = self.synced_route_info.peer_infos.read();
-        let mut pending = session.unreachable_peers_for_peer_info.lock();
         let conn_map = self.synced_route_info.conn_map.read();
         let mut pending_conn = session.unreachable_peers_for_conn_info.lock();
         for peer_id in &response.missing_peer_ids {
             if *peer_id == session.dst_peer_id {
                 continue;
             }
-            let Some(info) = peer_infos.get(peer_id).filter(|p| p.version != 0) else {
-                continue;
-            };
-            // Invalidate only this peer's acknowledgement. The existing pending
-            // paths bypass the time cursor and retry until a sync succeeds.
-            session.dst_saved_peer_info_versions.remove(peer_id);
-            pending.insert(*peer_id, info.version);
+            if peer_infos
+                .get(peer_id)
+                .is_some_and(|info| info.version != 0)
+            {
+                session.resend_peer_info(*peer_id);
+            }
         }
         for peer_id in &response.missing_conn_peer_ids {
             if *peer_id == session.dst_peer_id {
@@ -3125,26 +3420,24 @@ impl PeerRouteServiceImpl {
 
             // do not send unreachable peer info to dst peer.
             if !self.route_table.topology_peer_reachable(*peer_id) {
-                unreachable_peers_for_peer_info.insert(*peer_id, peer_info.version);
+                unreachable_peers_for_peer_info.insert(*peer_id);
                 continue;
             }
 
             // Each map has unique keys. Only the overlap with retries needs deduplication.
-            if unreachable_peers_for_peer_info.contains_key(peer_id) {
+            if unreachable_peers_for_peer_info.contains(peer_id) {
                 included_peer_ids.insert(*peer_id);
             }
             route_infos.push(peer_info.clone());
         }
 
-        unreachable_peers_for_peer_info.retain(|peer_id, version| {
-            if session.check_saved_peer_info_update_to_date(*peer_id, *version) {
-                // if saved peer info is up-to-date, forget this peer id.
-                return false;
-            }
+        unreachable_peers_for_peer_info.retain(|peer_id| {
             let Some(peer_info) = peer_infos.get(peer_id) else {
-                // if not found in peer info map, forget this peer id.
                 return false;
             };
+            if session.check_saved_peer_info_update_to_date(*peer_id, peer_info.version) {
+                return false;
+            }
 
             if !included_peer_ids.contains(peer_id)
                 && self.route_table.topology_peer_reachable(*peer_id)
@@ -3454,6 +3747,12 @@ impl PeerRouteServiceImpl {
 
         self.synced_route_info
             .remove_peers(to_remove.iter().copied());
+        {
+            let peer_infos = self.synced_route_info.peer_infos.read();
+            self.synced_route_info
+                .proven_keys
+                .retain(|peer_id, _| peer_infos.contains_key(peer_id));
+        }
 
         // clear expired foreign network info
         let mut to_remove = Vec::new();
@@ -3656,7 +3955,16 @@ impl PeerRouteServiceImpl {
                     session.update_remote_state_locked(resp.session_id, resp.is_initiator);
 
                     if let Some(peer_infos) = &peer_infos {
-                        session.update_dst_saved_peer_info_version(peer_infos, dst_peer_id);
+                        // An info that was replaced while it was on its way has to be sent
+                        // again. A newer version is sent anyway. The same version doesn't
+                        // tell, because info with a proof replaces info without one.
+                        let known_infos = self.synced_route_info.peer_infos.read();
+                        let current_infos = peer_infos.iter().filter(|sent| {
+                            known_infos
+                                .get(&sent.peer_id)
+                                .is_some_and(|known| known.version > sent.version || known == *sent)
+                        });
+                        session.update_dst_saved_peer_info_version(current_infos, dst_peer_id);
                     }
 
                     if let Some(conn_info) = &conn_info {
@@ -3727,6 +4035,33 @@ impl Debug for RouteSessionManager {
             .field("dump_sessions", &self.dump_sessions())
             .finish()
     }
+}
+
+/// Extracts the row that a peer sends about its own connections.
+fn own_conn_info(conn_info: &ConnInfo, peer_id: PeerId) -> Option<ConnInfo> {
+    let own_row = match conn_info {
+        ConnInfo::ConnBitmap(conn_bitmap) => {
+            let idx = conn_bitmap
+                .peer_ids
+                .iter()
+                .position(|row| row.peer_id == peer_id)?;
+            PeerConnInfo {
+                peer_id: Some(conn_bitmap.peer_ids[idx]),
+                connected_peer_ids: conn_bitmap.get_connected_peers(idx).into_iter().collect(),
+            }
+        }
+        ConnInfo::ConnPeerList(conn_peer_list) => conn_peer_list
+            .peer_conn_infos
+            .iter()
+            .find(|row| row.peer_id.is_some_and(|row| row.peer_id == peer_id))?
+            .clone(),
+    };
+    Some(
+        RouteConnPeerList {
+            peer_conn_infos: vec![own_row],
+        }
+        .into(),
+    )
 }
 
 /// Refuses a route message whose fields don't fit together, before any of it is applied.
@@ -4106,11 +4441,37 @@ impl RouteSessionManager {
     fn extract_credential_peer_info(
         &self,
         from_peer_id: PeerId,
+        public_key: &[u8],
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
         credential: &TrustedCredentialPubkey,
     ) -> Option<(RoutePeerInfo, RawRoutePeerInfo)> {
         let info_idx = peer_infos.iter().position(|p| p.peer_id == from_peer_id)?;
+        // Groups and relay sessions are derived from the key in the route info. Other
+        // nodes can't compare it with the connection, so do it for them.
+        if peer_infos[info_idx].noise_static_pubkey != public_key {
+            tracing::warn!(
+                ?from_peer_id,
+                "credential peer advertises another public key"
+            );
+            return None;
+        }
+        let service_impl = self.service_impl.upgrade()?;
+        let synced = &service_impl.synced_route_info;
+        if synced
+            .peer_infos
+            .read()
+            .get(&from_peer_id)
+            .is_some_and(|known| {
+                !known.noise_static_pubkey.is_empty() && known.noise_static_pubkey != public_key
+            })
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                "credential peer uses the peer id of another node"
+            );
+            return None;
+        }
         let mut info = peer_infos[info_idx].clone();
         let raw_info = raw_peer_infos[info_idx].clone();
         let allowed_cidrs = &credential.allowed_proxy_cidrs;
@@ -4204,6 +4565,7 @@ impl RouteSessionManager {
 
         let mut need_update_route_table = false;
         let mut untrusted_peers = Vec::new();
+        let mut refused_peers = Vec::new();
         let mut accepted_conn_info = None;
 
         if let Some(peer_infos) = &peer_infos {
@@ -4211,6 +4573,7 @@ impl RouteSessionManager {
             let (pi, rpi) = if from_is_credential {
                 if let Some(ret) = self.extract_credential_peer_info(
                     from_peer_id,
+                    &neighbor.public_key,
                     peer_infos,
                     raw_peer_infos.as_deref().unwrap(),
                     credential_info.as_ref().unwrap(),
@@ -4228,13 +4591,7 @@ impl RouteSessionManager {
                     .network_identity()
                     .network_secret
                     .is_none();
-                service_impl.synced_route_info.update_peer_infos(
-                    my_peer_id,
-                    service_impl.my_peer_route_id,
-                    from_peer_id,
-                    pi,
-                    rpi,
-                )?;
+                refused_peers = service_impl.update_peer_infos(&session, &neighbor, pi, rpi);
                 service_impl
                     .synced_route_info
                     .verify_and_update_current_group_trusts(
@@ -4242,17 +4599,24 @@ impl RouteSessionManager {
                         &service_impl.context.acl_group_declarations(),
                         trust_admin_groups_without_proof,
                     );
-                session.update_dst_saved_peer_info_version(pi, from_peer_id);
                 need_update_route_table = true;
             }
         }
 
-        // Step 9b: credential peers' conn_info depends on allow_relay flag
+        // Step 9b: credential peers' conn_info depends on allow_relay flag. They only know
+        // their own connections, the rows of other peers come from those peers.
+        let conn_info = if from_is_credential {
+            conn_info.and_then(|conn_info| own_conn_info(&conn_info, from_peer_id))
+        } else {
+            conn_info
+        };
         if let Some(conn_info) = &conn_info {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
             if accept_conn_info {
-                service_impl.synced_route_info.update_conn_info(conn_info);
+                service_impl
+                    .synced_route_info
+                    .update_conn_info(my_peer_id, conn_info);
                 session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
                 accepted_conn_info = Some(conn_info);
                 need_update_route_table = true;
@@ -4269,7 +4633,7 @@ impl RouteSessionManager {
             if !from_is_credential {
                 foreign_network_changed = service_impl
                     .synced_route_info
-                    .update_foreign_network(foreign_network);
+                    .update_foreign_network(my_peer_id, foreign_network);
                 session.update_dst_saved_foreign_network_version(foreign_network, from_peer_id);
             }
         }
@@ -4297,11 +4661,13 @@ impl RouteSessionManager {
 
         let is_initiator = session.we_are_initiator.load(Ordering::Relaxed);
         let session_id = session.my_session_id.load(Ordering::Relaxed);
+        // Don't ask for a refused info again, the answer would be the same.
+        let unwanted_peers = [untrusted_peers.as_slice(), &refused_peers].concat();
         let (missing_peer_ids, missing_conn_peer_ids) = service_impl.collect_missing_peer_ids(
             &session,
             accepted_conn_info,
             from_is_credential,
-            &untrusted_peers,
+            &unwanted_peers,
         );
 
         drop(_session_lock);
@@ -4425,6 +4791,12 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    #[cfg(test)]
+    pub(crate) fn forget_secret_proof(&self, peer_id: PeerId) {
+        let synced = &self.service_impl.synced_route_info;
+        synced.peers_with_proof.remove(&peer_id);
+    }
+
     /// Whether the peer id appears anywhere in the route info.
     #[cfg(test)]
     pub(crate) fn knows_peer_id(&self, peer_id: PeerId) -> bool {
@@ -4738,7 +5110,14 @@ impl Route for PeerRoute {
     }
 
     async fn list_routes(&self) -> Vec<CoreRouteInfo> {
-        self.service_impl.route_table.list_routes(self.my_peer_id)
+        let mut routes = self.service_impl.route_table.list_routes(self.my_peer_id);
+        if self.service_impl.network_secret().is_none() {
+            // We can't check any proof.
+            for route in &mut routes {
+                route.has_secret_proof = None;
+            }
+        }
+        routes
     }
 
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
@@ -4913,6 +5292,31 @@ impl Route for PeerRoute {
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
         self.service_impl.get_peer_groups(peer_id)
+    }
+
+    fn has_secret_proof(&self, peer_id: PeerId) -> bool {
+        self.service_impl
+            .synced_route_info
+            .peers_with_proof
+            .contains_key(&peer_id)
+    }
+
+    fn is_mismatched_source(&self, peer_id: PeerId, src: &IpAddr) -> bool {
+        let route_table = &self.service_impl.route_table;
+        let owner = match src {
+            IpAddr::V4(ip) => route_table.get_peer_id_by_ipv4(ip),
+            IpAddr::V6(ip) => route_table.get_peer_id_by_ipv6(ip),
+        };
+        let Some(owner) = owner.filter(|owner| *owner != peer_id) else {
+            return false;
+        };
+        let Some(info) = route_table.get_peer_info(peer_id) else {
+            return false;
+        };
+        SyncedRouteInfo::is_credential_peer_info(&info)
+            && !route_table
+                .get_peer_info(owner)
+                .is_some_and(|owner| is_same_instance(&info, &owner))
     }
 
     async fn refresh_acl_groups(&self) {
@@ -5795,7 +6199,7 @@ mod tests {
         install_conn_row(&list_receiver, 1, [2]);
         list_receiver
             .synced_route_info
-            .update_conn_info_with_list(&peer_list);
+            .update_conn_info_with_list(2, &peer_list);
         assert!(
             list_receiver
                 .synced_route_info
@@ -5816,7 +6220,7 @@ mod tests {
         install_conn_row(&bitmap_receiver, 1, [2]);
         bitmap_receiver
             .synced_route_info
-            .update_conn_info_with_bitmap(&bitmap);
+            .update_conn_info_with_bitmap(2, &bitmap);
         assert!(
             bitmap_receiver
                 .synced_route_info
@@ -6089,12 +6493,7 @@ mod tests {
             assert!(response.missing_peer_ids.is_empty());
             assert!(response.missing_conn_peer_ids.is_empty());
             assert!(service.route_table.topology_peer_reachable(4));
-            assert_eq!(
-                service
-                    .synced_route_info
-                    .get_peer_info_version_with_default(3),
-                1
-            );
+            assert_eq!(service.synced_route_info.peer_infos.read()[&3].version, 1);
 
             session.update_dst_saved_peer_info_version(&infos, 1);
             if let Some(conn_info) = &conn_info {
@@ -6121,7 +6520,7 @@ mod tests {
             }],
         }
         .into();
-        service.synced_route_info.update_conn_info(&conn_info);
+        service.synced_route_info.update_conn_info(1, &conn_info);
         assert_eq!(
             service.collect_missing_peer_ids(&session, Some(&conn_info), false, &[4]),
             (vec![2, 3], vec![3])
@@ -6157,7 +6556,7 @@ mod tests {
             }],
         }
         .into();
-        service.synced_route_info.update_conn_info(&conn_info);
+        service.synced_route_info.update_conn_info(1, &conn_info);
         service.update_route_table();
         let session = SyncRouteSession::new(1, 2);
         let (missing_peer_ids, missing_conn_peer_ids) =
@@ -6510,15 +6909,23 @@ mod tests {
         route: &PeerRoute,
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+        sync_from(route, 2, request).await
+    }
+
+    async fn sync_from(
+        route: &PeerRoute,
+        peer_id: PeerId,
+        request: SyncRouteInfoRequest,
+    ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
         let request = SyncRouteInfoRequest {
-            my_peer_id: 2,
+            my_peer_id: peer_id,
             my_session_id: 22,
             is_initiator: true,
             ..request
         };
         let mut ctrl = BaseController::default();
         ctrl.set_raw_input(request.encode_to_vec().into());
-        ctrl.set_caller_peer_id(Some(2));
+        ctrl.set_caller_peer_id(Some(peer_id));
         route.session_mgr.sync_route_info(ctrl, request).await
     }
 
@@ -6584,32 +6991,700 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn own_peer_info_from_a_peer_refuses_the_whole_batch() {
+    async fn info_about_ourselves_is_not_taken_from_peers() {
         let (route, _peer_rpc) =
             test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
-        let row = |peer_id, version| RoutePeerInfo {
+        let service = &route.service_impl;
+        let synced = &service.synced_route_info;
+        let my_route_id = service.my_peer_route_id;
+        let own_info = || synced.peer_infos.read().get(&1).unwrap().clone();
+        let own_conns = || {
+            let conn_map = synced.conn_map.read();
+            let own = conn_map.get(&1).unwrap();
+            (own.version.get(), own.connected_peers.clone())
+        };
+        assert!(service.update_my_peer_info());
+        synced.update_my_conn_info(1, BTreeSet::from([2]));
+        let published = own_info();
+        assert_eq!((published.version, own_conns().0), (1, 1));
+
+        let row = |peer_id, peer_route_id, version| RoutePeerInfo {
             peer_id,
             version,
-            peer_route_id: route.service_impl.my_peer_route_id.wrapping_add(1),
+            peer_route_id,
+            ipv4_addr: Some(Ipv4Addr::new(10, 0, 0, 9).into()),
             ..Default::default()
         };
-        let synced = &route.service_impl.synced_route_info;
-        let version = synced.version.get();
+        let conn_row = |version| {
+            Some(ConnInfo::ConnPeerList(RouteConnPeerList {
+                peer_conn_infos: vec![PeerConnInfo {
+                    peer_id: Some(PeerIdVersion {
+                        peer_id: 1,
+                        version,
+                    }),
+                    connected_peer_ids: vec![7],
+                }],
+            }))
+        };
+        // (claimed version, version that we publish next). Our own version never wraps,
+        // because version 0 would remove us from the route table.
+        let mut other_peer_id = 100;
+        for (claimed, next) in [
+            (1, 1),
+            (1000, 1001),
+            (Version::MAX, 1001),
+            (Version::MAX - 1, 1001),
+            (MAX_FOLLOWED_VERSION, MAX_FOLLOWED_VERSION + 1),
+        ] {
+            for peer_route_id in [my_route_id, my_route_id.wrapping_add(1)] {
+                other_peer_id += 1;
+                let request = SyncRouteInfoRequest {
+                    conn_info: conn_row(claimed),
+                    ..peer_infos_request(vec![
+                        row(1, peer_route_id, claimed),
+                        row(other_peer_id, 5, 1),
+                    ])
+                };
+                let ret = sync_from_peer(&route, request).await.unwrap();
+                assert_eq!(ret.error, None);
+                // The other rows of the message are fine.
+                assert!(synced.peer_infos.read().contains_key(&other_peer_id));
 
-        let ret = sync_from_peer(&route, peer_infos_request(vec![row(3, 1), row(1, 1000)]))
-            .await
-            .unwrap();
-        assert_eq!(ret.error, Some(Error::DuplicatePeerId as i32));
-        assert!(!synced.peer_infos.read().contains_key(&3));
-        assert!(!synced.peer_infos.read().contains_key(&1));
-        assert_eq!(synced.version.get(), version);
-
-        let ret = sync_from_peer(&route, peer_infos_request(vec![row(2, 1), row(3, 1)]))
-            .await
-            .unwrap();
-        assert_eq!(ret.error, None);
-        assert!(synced.peer_infos.read().contains_key(&3));
+                service.update_my_peer_info();
+                let own = own_info();
+                assert_eq!(own.version, next, "claimed {claimed}");
+                assert_eq!(own.peer_route_id, my_route_id);
+                assert_eq!(own.ipv4_addr, published.ipv4_addr);
+                assert_eq!(own_conns(), (next, BTreeSet::from([2])));
+            }
+        }
         route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn own_connections_are_sent_again_after_a_conflict() {
+        let service = test_service_impl(1);
+        service.update_my_peer_info();
+        let synced = &service.synced_route_info;
+        synced.update_my_conn_info(1, BTreeSet::from([2, 3]));
+        // The rows of the neighbors are newer than ours.
+        for peer_id in [2, 3] {
+            install_peer_info(&service, peer_id, vec![], false);
+            install_conn_row(&service, peer_id, [1]);
+        }
+        service.update_route_table_and_cached_local_conn_bitmap();
+        let sessions = [2, 3].map(|peer_id| (peer_id, SyncRouteSession::new(1, peer_id)));
+        for (peer_id, session) in &sessions {
+            let rows = service.build_conn_info(session, *peer_id).unwrap();
+            session.update_dst_saved_conn_info_version(&rows, *peer_id);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for (peer_id, session) in &sessions {
+            session
+                .last_sync_succ_timestamp
+                .store(Some(SystemTime::now()));
+            assert!(service.build_conn_info(session, *peer_id).is_none());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Neighbor 2 claims to know a newer row about us.
+        let claimed: ConnInfo = RouteConnPeerList {
+            peer_conn_infos: vec![PeerConnInfo {
+                peer_id: Some(PeerIdVersion {
+                    peer_id: 1,
+                    version: 1000,
+                }),
+                connected_peer_ids: vec![7],
+            }],
+        }
+        .into();
+        synced.update_conn_info(1, &claimed);
+        sessions[0]
+            .1
+            .update_dst_saved_conn_info_version(&claimed, 2);
+        service.update_route_table_and_cached_local_conn_bitmap();
+
+        // Both neighbors get the right one.
+        for (peer_id, session) in &sessions {
+            let sent = service.build_conn_info(session, *peer_id);
+            let sent = sent.unwrap_or_else(|| panic!("neighbor {peer_id} must get our row"));
+            let neighbor = test_service_impl(*peer_id);
+            neighbor.synced_route_info.update_conn_info(*peer_id, &sent);
+            let conn_map = neighbor.synced_route_info.conn_map.read();
+            let row = conn_map.get(&1).unwrap();
+            assert_eq!(row.version.get(), 1001);
+            assert_eq!(row.connected_peers, BTreeSet::from([2, 3]));
+        }
+    }
+
+    #[test]
+    fn own_foreign_networks_are_not_taken_from_peers() {
+        let service = test_service_impl(1);
+        let info = |peer_id| route_foreign_network_infos::Info {
+            key: Some(ForeignNetworkRouteInfoKey {
+                peer_id,
+                network_name: "net".to_owned(),
+            }),
+            value: Some(ForeignNetworkRouteInfoEntry {
+                foreign_peer_ids: vec![9],
+                version: Version::MAX,
+                ..Default::default()
+            }),
+        };
+        let synced = &service.synced_route_info;
+        assert!(synced.update_foreign_network(
+            1,
+            &RouteForeignNetworkInfos {
+                infos: vec![info(1), info(2)],
+            }
+        ));
+        let peer_ids: Vec<_> = synced
+            .foreign_network
+            .iter()
+            .map(|item| item.key().peer_id)
+            .collect();
+        assert_eq!(peer_ids, [2]);
+    }
+
+    fn node_row(peer_id: PeerId, key: u8, version: Version) -> RoutePeerInfo {
+        RoutePeerInfo {
+            peer_id,
+            version,
+            noise_static_pubkey: vec![key; 32],
+            peer_route_id: key as u64,
+            inst_id: Some(uuid::Uuid::from_bytes([key; 16]).into()),
+            ..Default::default()
+        }
+    }
+
+    async fn install_neighbors(
+        route: &PeerRoute,
+        neighbors: impl IntoIterator<Item = (PeerId, PeerIdentityType)>,
+    ) {
+        let neighbors: Vec<_> = neighbors.into_iter().collect();
+        *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 1,
+            peers: Arc::new(Mutex::new(neighbors.iter().map(|x| x.0).collect())),
+            peer_identity_types: Arc::new(Mutex::new(
+                neighbors.into_iter().map(|x| (x.0, Some(x.1))).collect(),
+            )),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+        route.service_impl.mark_interface_peers_dirty();
+    }
+
+    #[tokio::test]
+    async fn relayed_info_cannot_replace_another_node() {
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let service = &route.service_impl;
+        let sync = async |rows: Vec<RoutePeerInfo>| {
+            let request = SyncRouteInfoRequest {
+                conn_info: Some(
+                    RouteConnPeerList {
+                        peer_conn_infos: vec![PeerConnInfo {
+                            peer_id: Some(PeerIdVersion {
+                                peer_id: 2,
+                                version: 1,
+                            }),
+                            connected_peer_ids: vec![5, 6],
+                        }],
+                    }
+                    .into(),
+                ),
+                ..peer_infos_request(rows)
+            };
+            let ret = sync_from_peer(&route, request).await.unwrap();
+            assert_eq!(ret.error, None);
+            ret
+        };
+        let known = |peer_id| {
+            let peer_infos = service.synced_route_info.peer_infos.read();
+            let info = peer_infos.get(&peer_id).unwrap();
+            (info.noise_static_pubkey.clone(), info.version)
+        };
+
+        // The neighbor relays the info of the nodes behind it, and their updates.
+        sync(vec![node_row(2, 2, 1), node_row(5, 5, 1)]).await;
+        sync(vec![node_row(5, 5, 7)]).await;
+        assert_eq!(known(5), (vec![5; 32], 7));
+
+        let mut other_route_id = node_row(5, 5, Version::MAX);
+        other_route_id.peer_route_id = 9;
+        let mut other_instance = node_row(5, 5, Version::MAX);
+        other_instance.inst_id = Some(uuid::Uuid::from_bytes([9; 16]).into());
+        for (peer_id, wrong_row) in
+            (20..).zip([node_row(5, 9, Version::MAX), other_route_id, other_instance])
+        {
+            let ret = sync(vec![wrong_row, node_row(peer_id, 3, 1)]).await;
+            assert_eq!(known(5), (vec![5; 32], 7));
+            // The other rows are applied, and nobody has to send the refused one again.
+            assert_eq!(known(peer_id).1, 1);
+            assert!(!ret.missing_peer_ids.contains(&5));
+            // The neighbor gets the info that we have.
+            let session = service.get_session(2).unwrap();
+            assert!(session.check_saved_peer_info_update_to_date(5, 7));
+            assert!(!session.check_saved_peer_info_update_to_date(5, 8));
+        }
+
+        // A node that restarts has a new peer id. It may keep its key and instance id.
+        let mut restarted = node_row(6, 5, 1);
+        restarted.peer_route_id = 6;
+        sync(vec![restarted]).await;
+        assert_eq!(known(6), (vec![5; 32], 1));
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn neighbor_replaces_wrong_info_about_itself() {
+        for (identity_type, is_replaced) in [
+            (PeerIdentityType::Admin, true),
+            (PeerIdentityType::SharedNode, false),
+        ] {
+            let (route, _peer_rpc) =
+                test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+            install_neighbors(&route, [(2, identity_type)]).await;
+            let service = &route.service_impl;
+            let store = |row: RoutePeerInfo| {
+                let mut peer_infos = service.synced_route_info.peer_infos.write();
+                peer_infos.insert(row.peer_id, row);
+            };
+            let sync = async |row| {
+                let ret = sync_from_peer(&route, peer_infos_request(vec![row])).await;
+                assert_eq!(ret.unwrap().error, None);
+                let peer_infos = service.synced_route_info.peer_infos.read();
+                let info = peer_infos.get(&2).unwrap();
+                (info.noise_static_pubkey[0], info.version)
+            };
+
+            // The connection of peer 2 has the key 2.
+            store(node_row(2, 9, 100));
+            assert_eq!(sync(node_row(2, 8, 200)).await, (9, 100));
+            let expected = if is_replaced { (2, 1) } else { (9, 100) };
+            assert_eq!(sync(node_row(2, 2, 1)).await, expected);
+
+            // The same node with another route id.
+            let mut old_route = node_row(2, 2, 100);
+            old_route.peer_route_id = 77;
+            store(old_route);
+            assert_eq!(sync(node_row(2, 2, 3)).await, (2, 3));
+            route.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proven_key_outlives_the_connection() {
+        let identity = CoreNetworkIdentity::new("default".to_owned(), "secret".to_owned());
+        let (route, _peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::new(identity))).await;
+        let service = &route.service_impl;
+        install_neighbors(
+            &route,
+            [
+                (2, PeerIdentityType::SharedNode),
+                (3, PeerIdentityType::SharedNode),
+            ],
+        )
+        .await;
+        let sync = async |row| {
+            let ret = sync_from_peer(&route, peer_infos_request(vec![row])).await;
+            ret.unwrap().missing_peer_ids
+        };
+        let known = |peer_id| {
+            let peer_infos = service.synced_route_info.peer_infos.read();
+            let info = peer_infos.get(&peer_id).unwrap();
+            (info.noise_static_pubkey.first().copied(), info.version)
+        };
+
+        // Without a connection, the first info that arrives is all we know.
+        sync(node_row(3, 9, 100)).await;
+        service.interface_peer_snapshot().await;
+        assert_eq!(known(3), (Some(9), 100));
+
+        let synced = &service.synced_route_info;
+        {
+            let _group_trust_lock = synced.group_trust_update_lock.lock();
+            synced.set_peer_groups_locked(3, HashMap::from([("old".to_owned(), vec![1])]));
+        }
+        assert_eq!(service.get_peer_groups(3).as_ref(), &["old"]);
+
+        // Peer 3 connects and has another key than the shared node has told us.
+        install_neighbors(
+            &route,
+            [
+                (2, PeerIdentityType::SharedNode),
+                (3, PeerIdentityType::Admin),
+            ],
+        )
+        .await;
+        service.interface_peer_snapshot().await;
+        assert!(service.get_peer_groups(3).is_empty());
+        assert!(!synced.group_trust_map.contains_key(&3));
+        assert_eq!(known(3), (None, 0));
+        // The neighbor may have got the wrong info from us, so send it the right one.
+        let session = service.get_session(2).unwrap();
+        assert!(!session.check_saved_peer_info_update_to_date(3, 1));
+        // Ask for the right info, but don't take the wrong one again.
+        assert!(sync(node_row(2, 2, 1)).await.contains(&3));
+        let mut without_identity = node_row(3, 0, 200);
+        without_identity.noise_static_pubkey.clear();
+        without_identity.inst_id = None;
+        for wrong in [node_row(3, 9, 200), without_identity.clone()] {
+            assert!(!sync(wrong).await.contains(&3));
+            assert_eq!(known(3), (None, 0));
+        }
+        sync(node_row(3, 3, 1)).await;
+        assert_eq!(known(3), (Some(3), 1));
+        sync(without_identity).await;
+        assert_eq!(known(3), (Some(3), 1));
+
+        // The connection is gone, and the route goes through the shared node again.
+        install_neighbors(&route, [(2, PeerIdentityType::SharedNode)]).await;
+        service.interface_peer_snapshot().await;
+        sync(node_row(3, 9, 300)).await;
+        assert_eq!(known(3), (Some(3), 1));
+        sync(node_row(3, 3, 2)).await;
+        assert_eq!(known(3), (Some(3), 2));
+        route.stop().await;
+    }
+
+    /// Two neighbors, 2 and 3, relay info to a node that has the network secret.
+    async fn route_with_network_secret() -> (Arc<PeerRoute>, Arc<PeerRpcManager>) {
+        let identity = CoreNetworkIdentity::new("default".to_owned(), "secret".to_owned());
+        let (route, peer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::new(identity))).await;
+        install_neighbors(
+            &route,
+            [
+                (2, PeerIdentityType::SharedNode),
+                (3, PeerIdentityType::SharedNode),
+            ],
+        )
+        .await;
+        (route, peer_rpc)
+    }
+
+    fn row_with_proof(row: RoutePeerInfo) -> RoutePeerInfo {
+        let mut row = row;
+        row.set_secret_proof("default", "secret");
+        row
+    }
+
+    #[tokio::test]
+    async fn own_info_has_a_proof_of_the_network_secret() {
+        for (secret, has_proof) in [("secret", true), ("", false)] {
+            let identity = CoreNetworkIdentity::new("default".to_owned(), secret.to_owned());
+            let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+            let own_info = || service.synced_route_info.peer_infos.read()[&1].clone();
+            assert!(service.update_my_peer_info());
+            assert_eq!(
+                own_info().has_valid_secret_proof("default", secret),
+                has_proof
+            );
+            assert_eq!(own_info().secret_proof.is_empty(), !has_proof);
+            // The proof alone isn't a reason to publish the info again.
+            assert!(!service.update_my_peer_info());
+
+            // It is made again for every version.
+            service
+                .synced_route_info
+                .claimed_own_info_version
+                .set_if_larger(50);
+            assert!(service.update_my_peer_info());
+            assert_eq!(own_info().version, 51);
+            assert_eq!(
+                own_info().has_valid_secret_proof("default", secret),
+                has_proof
+            );
+        }
+
+        let service = PeerRouteServiceImpl::new(
+            1,
+            Arc::new(NoopPeerContext::new(CoreNetworkIdentity::new_credential(
+                "default".to_owned(),
+            ))),
+        );
+        service.update_my_peer_info();
+        assert!(
+            service.synced_route_info.peer_infos.read()[&1]
+                .secret_proof
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn info_without_a_proof_cannot_replace_one_with_a_proof() {
+        let (route, _peer_rpc) = route_with_network_secret().await;
+        let service = &route.service_impl;
+        let sync = async |row: &RoutePeerInfo| {
+            let ret = sync_from_peer(&route, peer_infos_request(vec![row.clone()])).await;
+            assert_eq!(ret.unwrap().error, None);
+        };
+        let known = |peer_id| {
+            let peer_infos = service.synced_route_info.peer_infos.read();
+            peer_infos.get(&peer_id).unwrap().clone()
+        };
+        let address = |last| Some(Ipv4Addr::new(10, 0, 0, last).into());
+        // Peer 6 doesn't use secure mode, so its info has no key.
+        for (peer_id, key) in [(5, vec![5; 32]), (6, Vec::new())] {
+            let mut row = node_row(peer_id, 5, 10);
+            row.noise_static_pubkey = key.clone();
+            row.ipv4_addr = address(5);
+            let row = row_with_proof(row);
+            sync(&row).await;
+            assert_eq!(known(peer_id).version, 10);
+
+            // None of these comes from the node itself.
+            let mut newer = row.clone();
+            newer.version = 11;
+            let mut without_proof = newer.clone();
+            without_proof.secret_proof.clear();
+            without_proof.ipv4_addr = address(9);
+            let mut newest_without_proof = without_proof.clone();
+            newest_without_proof.version = Version::MAX;
+            let mut other_address = row.clone();
+            other_address.ipv4_addr = address(9);
+            let mut other_key = row.clone();
+            other_key.noise_static_pubkey = vec![9; 32];
+            other_key.version = Version::MAX;
+            let mut wrong_secret = newer.clone();
+            wrong_secret.set_secret_proof("default", "other");
+            let as_credential = {
+                let mut row = row.clone();
+                row.version = 11;
+                let mut row = row_with_proof(row);
+                SyncedRouteInfo::mark_credential_peer(&mut row, true);
+                row
+            };
+            for wrong in [
+                newer,
+                without_proof,
+                newest_without_proof,
+                other_address,
+                other_key,
+                wrong_secret,
+                as_credential,
+            ] {
+                sync(&wrong).await;
+                let info = known(peer_id);
+                assert_eq!((info.version, info.ipv4_addr), (10, address(5)));
+                assert_eq!(info.noise_static_pubkey, key);
+                assert!(!SyncedRouteInfo::is_credential_peer_info(&info));
+                assert!(
+                    service
+                        .synced_route_info
+                        .peers_with_proof
+                        .contains_key(&peer_id)
+                );
+                // The neighbor gets the info that we have.
+                let session = service.get_session(2).unwrap();
+                assert!(!session.check_saved_peer_info_update_to_date(peer_id, 11));
+            }
+
+            let mut update = row.clone();
+            update.version = 12;
+            update.ipv4_addr = address(6);
+            sync(&row_with_proof(update)).await;
+            let info = known(peer_id);
+            assert_eq!((info.version, info.ipv4_addr), (12, address(6)));
+        }
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn neighbor_with_info_without_a_proof_gets_ours() {
+        let address = |last| Some(Ipv4Addr::new(10, 0, 0, last).into());
+        let mut ours = node_row(5, 5, 10);
+        ours.ipv4_addr = address(5);
+        let ours = row_with_proof(ours);
+        // All of them have the same version as our info.
+        let mut other_address = ours.clone();
+        other_address.ipv4_addr = address(9);
+        let mut without_proof = other_address.clone();
+        without_proof.secret_proof.clear();
+        let mut only_proof_missing = ours.clone();
+        only_proof_missing.secret_proof.clear();
+
+        for theirs in [other_address, without_proof, only_proof_missing] {
+            for has_confirmed in [false, true] {
+                let (route, _peer_rpc) = route_with_network_secret().await;
+                let service = &route.service_impl;
+                for peer_id in [1, 2, 3] {
+                    install_peer_info(service, peer_id, vec![peer_id as u8; 32], false);
+                }
+                install_conn_row(service, 1, [2, 3]);
+                install_conn_row(service, 2, [1]);
+                install_conn_row(service, 3, [1, 5]);
+                install_conn_row(service, 5, [3]);
+                sync_from(&route, 3, peer_infos_request(vec![ours.clone()]))
+                    .await
+                    .unwrap();
+                // The first message of a neighbor resets its session.
+                sync_from_peer(&route, Default::default()).await.unwrap();
+                let session = service.get_session(2).unwrap();
+                let sent_info = || {
+                    let infos = service.build_route_info(&session).unwrap_or_default();
+                    infos.into_iter().find(|info| info.peer_id == 5)
+                };
+                if has_confirmed {
+                    // An earlier sync has moved the time cursor past our info.
+                    session.update_dst_saved_peer_info_version([&ours], 2);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    session.update_last_sync_succ_timestamp(SystemTime::now());
+                    assert!(sent_info().is_none());
+                }
+
+                let ret = sync_from_peer(&route, peer_infos_request(vec![theirs.clone()])).await;
+                assert!(!ret.unwrap().missing_peer_ids.contains(&5));
+                let known = service.synced_route_info.peer_infos.read()[&5].clone();
+                assert_eq!(known.ipv4_addr, ours.ipv4_addr);
+                assert!(!session.check_saved_peer_info_update_to_date(5, 10));
+                let sent = sent_info().expect("the neighbor must get our info");
+                assert_eq!(
+                    (sent.version, sent.ipv4_addr, &sent.secret_proof),
+                    (10, ours.ipv4_addr, &ours.secret_proof)
+                );
+
+                // It is only sent until the neighbor confirms it.
+                session.update_dst_saved_peer_info_version([&sent], 2);
+                assert!(sent_info().is_none());
+                route.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn neighbor_is_up_to_date_only_until_its_info_is_replaced() {
+        let (route, _peer_rpc) = route_with_network_secret().await;
+        let service = &route.service_impl;
+        let [second, third] = [2, 3].map(|peer_id| service.get_or_create_session(peer_id));
+        let update = |session: &SyncRouteSession, row: RoutePeerInfo| {
+            let neighbor = NeighborIdentity {
+                identity_type: PeerIdentityType::SharedNode,
+                public_key: vec![session.dst_peer_id as u8; 32],
+            };
+            let raw_row = raw_route_peer_info(&row);
+            service.update_peer_infos(session, &neighbor, &[row], &[raw_row])
+        };
+        let is_up_to_date =
+            || [&second, &third].map(|x| x.check_saved_peer_info_update_to_date(5, 10));
+
+        // Both neighbors send an info at the same time, in either order.
+        assert!(update(&second, node_row(5, 9, 10)).is_empty());
+        assert_eq!(is_up_to_date(), [true, false]);
+        let right = row_with_proof(node_row(5, 5, 10));
+        assert!(update(&third, right).is_empty());
+        assert_eq!(is_up_to_date(), [false, true]);
+        assert_eq!(update(&second, node_row(5, 9, 10)), [5]);
+        assert_eq!(is_up_to_date(), [false, true]);
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn info_without_a_proof_works_as_before() {
+        let (route, _peer_rpc) = route_with_network_secret().await;
+        let service = &route.service_impl;
+        let sync = async |row: &RoutePeerInfo| {
+            let ret = sync_from_peer(&route, peer_infos_request(vec![row.clone()])).await;
+            assert_eq!(ret.unwrap().error, None);
+        };
+        let version = |peer_id| service.synced_route_info.peer_infos.read()[&peer_id].version;
+
+        // An older version, and one whose proof was damaged on the way.
+        sync(&node_row(5, 5, 1)).await;
+        let mut damaged = row_with_proof(node_row(6, 6, 1));
+        damaged.secret_proof[0] ^= 1;
+        sync(&damaged).await;
+        assert_eq!((version(5), version(6)), (1, 1));
+        sync(&node_row(5, 5, 2)).await;
+        damaged.version = 2;
+        sync(&damaged).await;
+        assert_eq!((version(5), version(6)), (2, 2));
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn info_with_a_proof_replaces_wrong_info_everywhere() {
+        let (route, _peer_rpc) = route_with_network_secret().await;
+        let service = &route.service_impl;
+        sync_from_peer(&route, peer_infos_request(vec![node_row(5, 9, 100)]))
+            .await
+            .unwrap();
+        // Neighbor 3 has got it from us.
+        let session = route.session_mgr.get_or_start_session(3).unwrap();
+        session.update_dst_saved_peer_info_version(&[node_row(5, 9, 100)], 3);
+
+        let right = row_with_proof(node_row(5, 5, 1));
+        sync_from_peer(&route, peer_infos_request(vec![right]))
+            .await
+            .unwrap();
+        let info = service.synced_route_info.peer_infos.read()[&5].clone();
+        assert_eq!((info.noise_static_pubkey[0], info.version), (5, 1));
+        assert!(!session.check_saved_peer_info_update_to_date(5, 1));
+        route.stop().await;
+    }
+
+    #[test]
+    fn node_with_a_proof_wins_address_conflicts() {
+        let address = Ipv4Addr::new(10, 0, 0, 9);
+        let network = "10.9.0.0/24";
+        let row = |peer_id| {
+            let mut info = node_row(peer_id, peer_id as u8, 1);
+            info.ipv4_addr = Some(address.into());
+            info.proxy_cidrs = vec![network.to_owned()];
+            OspfPeerInfo { peer_id, info }
+        };
+        // Peer 2 is a neighbor, peer 4 is behind peer 3.
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), row(2), peer(3), row(4)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [1]),
+                connected(3, [1, 4]),
+                connected(4, [3]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        let mut version = 0;
+        let mut owners = |snapshot: &mut OspfRouteSnapshot| {
+            let mut ret = BTreeSet::new();
+            for _ in 0..10 {
+                version += 1;
+                snapshot.version = version;
+                table.build_from_snapshot(1, snapshot, &DefaultRouteCostCalculator);
+                ret.insert((
+                    table.get_peer_id_by_ipv4(&address),
+                    table.get_peer_id_for_proxy(&"10.9.0.1".parse().unwrap()),
+                ));
+            }
+            ret
+        };
+
+        // The nearer node wins as long as both are equal.
+        for proven in [vec![], vec![2, 4], vec![3]] {
+            snapshot.proven_peer_ids = proven.into_iter().collect();
+            let networks: BTreeSet<_> = owners(&mut snapshot).into_iter().map(|x| x.1).collect();
+            assert_eq!(networks, BTreeSet::from([Some(2)]));
+        }
+        for proven in [4, 2, 4] {
+            snapshot.proven_peer_ids = BTreeSet::from([proven]);
+            assert_eq!(
+                owners(&mut snapshot),
+                BTreeSet::from([(Some(proven), Some(proven))])
+            );
+            for route in table.list_routes(1) {
+                let has_proof = route.peer_id == proven;
+                assert_eq!(route.has_secret_proof, Some(has_proof));
+            }
+        }
+
+        // It has to be reachable, though.
+        snapshot.conn_map.retain(|row| row.peer_id != 3);
+        assert_eq!(owners(&mut snapshot), BTreeSet::from([(Some(2), Some(2))]));
     }
 
     #[test]
@@ -6766,6 +7841,261 @@ mod tests {
         route.stop().await;
     }
 
+    #[tokio::test]
+    async fn credential_route_info_is_bound_to_the_connection_key() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let service = &route.service_impl;
+        let sync = async |row: RoutePeerInfo| {
+            let ret = sync_from_peer(&route, peer_infos_request(vec![row])).await;
+            assert_eq!(ret.unwrap().error, None);
+        };
+
+        // The key of the other credential would grant its groups to this peer.
+        sync(credential_row(2, 9, 10)).await;
+        assert!(service.get_peer_groups(2).is_empty());
+        sync(credential_row(2, 2, 11)).await;
+        assert_eq!(*service.get_peer_groups(2), ["guest"]);
+        sync(credential_row(2, 9, 12)).await;
+        assert_eq!(*service.get_peer_groups(2), ["guest"]);
+
+        // Another node announces this peer id with its own key.
+        install_peer_info(service, 2, vec![8; 32], false);
+        sync(credential_row(2, 2, 13)).await;
+        let known_key = service.synced_route_info.peer_infos.read()[&2]
+            .noise_static_pubkey
+            .clone();
+        assert_eq!(known_key, [8; 32]);
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn relay_credential_only_updates_its_own_connections() {
+        for use_bitmap in [false, true] {
+            let (route, _peer_rpc) = route_with_credential_peer(true).await;
+            let service = &route.service_impl;
+            sync_from_peer(&route, peer_infos_request(vec![credential_row(2, 2, 1)]))
+                .await
+                .unwrap();
+            assert!(service.route_table.topology_peer_reachable(5));
+
+            // Its own row is fine. The other one would cut off the admin node 5.
+            let version = |peer_id| PeerIdVersion {
+                peer_id,
+                version: 100,
+            };
+            let conn_info: ConnInfo = if use_bitmap {
+                // Rows and columns are the peers 1, 2 and 3.
+                RouteConnBitmap {
+                    peer_ids: vec![version(1), version(2), version(3)],
+                    bitmap: vec![0b0110_1000, 0],
+                }
+                .into()
+            } else {
+                RouteConnPeerList {
+                    peer_conn_infos: vec![
+                        PeerConnInfo {
+                            peer_id: Some(version(3)),
+                            connected_peer_ids: vec![1],
+                        },
+                        PeerConnInfo {
+                            peer_id: Some(version(2)),
+                            connected_peer_ids: vec![1, 3],
+                        },
+                    ],
+                }
+                .into()
+            };
+            let request = SyncRouteInfoRequest {
+                conn_info: Some(conn_info),
+                ..Default::default()
+            };
+            sync_from_peer(&route, request).await.unwrap();
+
+            let connected = |peer_id| {
+                service
+                    .synced_route_info
+                    .get_connected_peers::<BTreeSet<_>>(peer_id)
+                    .unwrap()
+            };
+            assert_eq!(connected(2), BTreeSet::from([1, 3]));
+            assert_eq!(connected(3), BTreeSet::from([1, 5]));
+            assert!(service.route_table.topology_peer_reachable(5));
+            route.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_peer_cannot_take_an_address_in_use() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let service = &route.service_impl;
+        let owner = |ip| service.route_table.get_peer_id_by_ipv4(&ip);
+        let ipv6 = "fd00::5/64".parse::<Ipv6Inet>().unwrap();
+        let lease = "2001:db8::5/128".parse::<Ipv6Inet>().unwrap();
+        {
+            let mut infos = service.synced_route_info.peer_infos.write();
+            let admin = infos.get_mut(&5).unwrap();
+            admin.ipv6_addr = Some(ipv6.into());
+            admin.ipv6_public_addr_lease = Some(lease.into());
+        }
+        let instance = |id: u8| Some(uuid::Uuid::from_bytes([id; 16]).into());
+        let sync = async |peer_ip: Ipv4Addr, version| {
+            let mut row = credential_row(2, 2, version);
+            row.ipv4_addr = Some(peer_ip.into());
+            row.ipv6_addr = Some(ipv6.into());
+            row.ipv6_public_addr_lease = Some(lease.into());
+            row.inst_id = instance(2);
+            sync_from_peer(&route, peer_infos_request(vec![row]))
+                .await
+                .unwrap();
+        };
+        let (admin_ip, free_ip) = (Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 2));
+
+        sync(admin_ip, 10).await;
+        assert_eq!(owner(admin_ip), Some(5));
+        for addr in [ipv6.address(), lease.address()] {
+            assert_eq!(service.route_table.get_peer_id_by_ipv6(&addr), Some(5));
+            assert!(route.is_mismatched_source(2, &addr.into()));
+        }
+        sync(free_ip, 11).await;
+        assert_eq!(owner(admin_ip), Some(5));
+        assert_eq!(owner(free_ip), Some(2));
+
+        // An admin node takes the address back.
+        let set_ip = |peer_id, ip: Ipv4Addr| {
+            let mut peer_infos = service.synced_route_info.peer_infos.write();
+            peer_infos.get_mut(&peer_id).unwrap().ipv4_addr = Some(ip.into());
+            service.synced_route_info.version.inc();
+        };
+        set_ip(3, free_ip);
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(3));
+
+        // Between credential peers, the first one keeps the address.
+        set_ip(3, Ipv4Addr::new(10, 0, 0, 3));
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(2));
+        let mut other = credential_row(6, 6, 1);
+        other.ipv4_addr = Some(free_ip.into());
+        SyncedRouteInfo::mark_credential_peer(&mut other, true);
+        service
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(6, other);
+        install_conn_row(service, 1, [2, 3, 6]);
+        for _ in 0..10 {
+            service.synced_route_info.version.inc();
+            service.update_route_table();
+            assert_eq!(owner(free_ip), Some(2));
+        }
+
+        // Another node uses the same credential, and its info is newer. It may not tell its
+        // instance id.
+        let install_with_same_key = |peer_id, inst_id| {
+            let mut info = credential_row(peer_id, 2, 1);
+            info.ipv4_addr = Some(free_ip.into());
+            info.inst_id = inst_id;
+            info.last_update = Some(Timestamp::now());
+            SyncedRouteInfo::mark_credential_peer(&mut info, true);
+            let mut peer_infos = service.synced_route_info.peer_infos.write();
+            peer_infos.insert(peer_id, info);
+        };
+        install_conn_row(service, 1, [2, 3, 6, 8]);
+        for inst_id in [instance(8), None, Some(uuid::Uuid::nil().into())] {
+            install_with_same_key(8, inst_id);
+            for _ in 0..10 {
+                service.synced_route_info.version.inc();
+                service.update_route_table();
+                assert_eq!(owner(free_ip), Some(2));
+                assert!(route.is_mismatched_source(8, &free_ip.into()));
+                assert!(!route.is_mismatched_source(2, &free_ip.into()));
+            }
+        }
+
+        // The owner has restarted with a new peer id. Its old one is still there.
+        install_with_same_key(7, instance(2));
+        install_conn_row(service, 1, [2, 3, 6, 7]);
+        for _ in 0..10 {
+            service.synced_route_info.version.inc();
+            service.update_route_table();
+            assert_eq!(owner(free_ip), Some(7));
+            assert!(!route.is_mismatched_source(2, &free_ip.into()));
+            assert!(route.is_mismatched_source(6, &free_ip.into()));
+        }
+
+        // The address is free again as soon as its owner is gone.
+        install_conn_row(service, 1, [3, 6]);
+        service.synced_route_info.version.inc();
+        service.update_route_table();
+        assert_eq!(owner(free_ip), Some(6));
+        route.stop().await;
+    }
+
+    #[test]
+    fn restarted_credential_peer_keeps_its_own_address() {
+        let address = Ipv4Addr::new(10, 0, 0, 2);
+        let row = |peer_id, received_at| {
+            let mut info = credential_row(peer_id, 2, 1);
+            info.ipv4_addr = Some(address.into());
+            info.inst_id = Some(uuid::Uuid::from_bytes([2; 16]).into());
+            info.last_update = Some(Timestamp {
+                seconds: received_at,
+                nanos: 0,
+            });
+            SyncedRouteInfo::mark_credential_peer(&mut info, true);
+            OspfPeerInfo { peer_id, info }
+        };
+        let conns = |peer_id, connected_peers: &[PeerId]| OspfPeerConnInfo {
+            peer_id,
+            connected_peers: connected_peers.iter().copied().collect(),
+        };
+        // We are peer 7. The admin node 3 still holds the connection of our old peer id,
+        // whose route info we have received after our own was created.
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                row(7, 1),
+                row(2, 2),
+                OspfPeerInfo {
+                    peer_id: 3,
+                    info: credential_row(3, 3, 1),
+                },
+            ],
+            conn_map: vec![conns(7, &[3]), conns(3, &[2, 7]), conns(2, &[3])],
+            suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        for version in 1..20 {
+            snapshot.version = version;
+            table.build_from_snapshot(7, &snapshot, &DefaultRouteCostCalculator);
+            assert!(table.peer_reachable(2));
+            assert_eq!(table.get_peer_id_by_ipv4(&address), Some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_peer_cannot_use_the_address_of_another_node() {
+        let (route, _peer_rpc) = route_with_credential_peer(false).await;
+        let mut row = credential_row(2, 2, 1);
+        row.ipv4_addr = Some(Ipv4Addr::new(10, 0, 0, 2).into());
+        sync_from_peer(&route, peer_infos_request(vec![row]))
+            .await
+            .unwrap();
+        for (peer_id, src, is_mismatched) in [
+            (2, "10.0.0.2", false),
+            (2, "10.0.0.5", true),
+            // For example a host in a network that the peer proxies.
+            (2, "192.168.1.1", false),
+            (5, "10.0.0.5", false),
+            (5, "10.0.0.2", false),
+        ] {
+            let ret = route.is_mismatched_source(peer_id, &src.parse().unwrap());
+            assert_eq!(ret, is_mismatched, "{peer_id} {src}");
+        }
+        route.stop().await;
+    }
+
     struct PairedPeerRpcTransport {
         my_peer_id: PeerId,
         tx: tokio::sync::mpsc::UnboundedSender<ZCPacket>,
@@ -6788,6 +8118,92 @@ mod tests {
         }
     }
 
+    /// Two rpc managers that are connected to each other.
+    fn paired_peer_rpc(a: PeerId, b: PeerId) -> [Arc<PeerRpcManager>; 2] {
+        let (a_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        [(a, a_tx, a_rx), (b, b_tx, b_rx)].map(|(my_peer_id, tx, rx)| {
+            let rpc = Arc::new(PeerRpcManager::new(PairedPeerRpcTransport {
+                my_peer_id,
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }));
+            rpc.run();
+            rpc
+        })
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingResponder(Arc<Mutex<Vec<SyncRouteInfoRequest>>>);
+
+    #[async_trait::async_trait]
+    impl OspfRouteRpc for RecordingResponder {
+        type Controller = BaseController;
+
+        async fn sync_route_info(
+            &self,
+            _: BaseController,
+            request: SyncRouteInfoRequest,
+        ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+            self.0.lock().push(request);
+            Ok(SyncRouteInfoResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_networks_are_only_sent_to_neighbors_that_can_relay_them() {
+        for (identity_type, is_sent) in [
+            (PeerIdentityType::Admin, true),
+            (PeerIdentityType::SharedNode, true),
+            (PeerIdentityType::Credential, false),
+        ] {
+            let [client, server] = paired_peer_rpc(1, 2);
+            let service = test_service_impl(1);
+            let responder = RecordingResponder::default();
+            server.rpc_server().registry().register(
+                OspfRouteRpcServer::new(responder.clone()),
+                &service.context.network_name(),
+            );
+            let identity_types = Arc::new(Mutex::new(HashMap::from([(2, Some(identity_type))])));
+            *service.interface.lock().await = Some(Box::new(CountingInterface {
+                my_peer_id: 1,
+                peers: Arc::new(Mutex::new(vec![2])),
+                peer_identity_types: identity_types.clone(),
+                list_peers_calls: Default::default(),
+                get_peer_identity_type_calls: Default::default(),
+            }));
+            service.synced_route_info.foreign_network.insert(
+                ForeignNetworkRouteInfoKey {
+                    peer_id: 1,
+                    network_name: "net".to_owned(),
+                },
+                ForeignNetworkRouteInfoEntry {
+                    foreign_peer_ids: vec![9],
+                    version: 1,
+                    network_secret_digest: vec![7; 32],
+                    ..Default::default()
+                },
+            );
+            let session = service.get_or_create_session(2);
+            let has_foreign_network = async || {
+                session
+                    .need_sync_initiator_info
+                    .store(true, Ordering::Relaxed);
+                let outcome = service.sync_route_with_peer(2, client.clone(), true).await;
+                assert!(matches!(outcome, SyncOutcome::Synced));
+                let request = responder.0.lock().pop().unwrap();
+                request.foreign_network_infos.is_some()
+            };
+
+            assert_eq!(has_foreign_network().await, is_sent, "{identity_type:?}");
+            // The infos aren't lost for a neighbor that has connected again.
+            identity_types
+                .lock()
+                .insert(2, Some(PeerIdentityType::Admin));
+            assert_eq!(has_foreign_network().await, !is_sent, "{identity_type:?}");
+        }
+    }
+
     #[derive(Clone)]
     struct DuplicatePeerIdResponder;
 
@@ -6807,26 +8223,9 @@ mod tests {
         }
     }
 
-    fn paired_peer_rpc() -> (Arc<PeerRpcManager>, Arc<PeerRpcManager>) {
-        let (client_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (server_tx, client_rx) = tokio::sync::mpsc::unbounded_channel();
-        let start_rpc = |my_peer_id, tx, rx| {
-            let rpc = Arc::new(PeerRpcManager::new(PairedPeerRpcTransport {
-                my_peer_id,
-                tx,
-                rx: tokio::sync::Mutex::new(rx),
-            }));
-            rpc.run();
-            rpc
-        };
-        let client = start_rpc(1, client_tx, client_rx);
-        let server = start_rpc(2, server_tx, server_rx);
-        (client, server)
-    }
-
     #[tokio::test]
     async fn route_sync_waits_for_neighbor_identity_to_return() {
-        let (client, server) = paired_peer_rpc();
+        let [client, server] = paired_peer_rpc(1, 2);
         let service = test_service_impl(1);
         let interface = CountingInterface::with_admin_peer(1, 2);
         let identities = interface.peer_identity_types.clone();
@@ -6863,7 +8262,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_peer_id_response_is_retried_like_other_errors() {
-        let (client, server) = paired_peer_rpc();
+        let [client, server] = paired_peer_rpc(1, 2);
         let service = test_service_impl(1);
         *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
         server.rpc_server().registry().register(
@@ -6879,6 +8278,94 @@ mod tests {
         assert!(matches!(outcome, SyncOutcome::Failed));
         assert!(session.need_sync_initiator_info.load(Ordering::Relaxed));
         assert_eq!(session.rpc_tx_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// Replaces the info of a peer while the receiver still handles the old one.
+    #[derive(Clone)]
+    struct InfoReplacingResponder {
+        service: Arc<PeerRouteServiceImpl>,
+        replacement: Arc<Mutex<Option<RoutePeerInfo>>>,
+        received: Arc<Mutex<Vec<RoutePeerInfo>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OspfRouteRpc for InfoReplacingResponder {
+        type Controller = BaseController;
+
+        async fn sync_route_info(
+            &self,
+            _: BaseController,
+            request: SyncRouteInfoRequest,
+        ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+            *self.received.lock() = request.peer_infos.unwrap_or_default().items;
+            if let Some(info) = self.replacement.lock().take() {
+                let raw_info = raw_route_peer_info(&info);
+                let neighbor = NeighborIdentity {
+                    identity_type: PeerIdentityType::Admin,
+                    public_key: vec![4; 32],
+                };
+                let session = self.service.get_or_create_session(4);
+                let refused =
+                    self.service
+                        .update_peer_infos(&session, &neighbor, &[info], &[raw_info]);
+                assert!(refused.is_empty());
+            }
+            Ok(SyncRouteInfoResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn info_replaced_during_a_sync_is_sent_again() {
+        // The right info has a proof. Its version is lower than that of the wrong info, or
+        // the same if only the address was wrong.
+        let mut other_address = node_row(3, 9, 100);
+        other_address.ipv4_addr = Some(Ipv4Addr::new(10, 0, 0, 3).into());
+        for right in [node_row(3, 3, 1), node_row(3, 9, 100), other_address] {
+            let right = row_with_proof(right);
+            let [client, server] = paired_peer_rpc(1, 2);
+            let identity = CoreNetworkIdentity::new("default".to_owned(), "secret".to_owned());
+            let service = Arc::new(PeerRouteServiceImpl::new(
+                1,
+                Arc::new(NoopPeerContext::new(identity)),
+            ));
+            *service.interface.lock().await =
+                Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
+            for mut row in [node_row(1, 1, 1), node_row(3, 9, 100), node_row(4, 4, 7)] {
+                row.last_update = Some(Timestamp::now());
+                let mut peer_infos = service.synced_route_info.peer_infos.write();
+                peer_infos.insert(row.peer_id, row);
+            }
+            install_conn_row(&service, 1, [2, 3, 4]);
+            service.update_route_table_and_cached_local_conn_bitmap();
+            let responder = InfoReplacingResponder {
+                service: service.clone(),
+                replacement: Arc::new(Mutex::new(Some(right.clone()))),
+                received: Default::default(),
+            };
+            server.rpc_server().registry().register(
+                OspfRouteRpcServer::new(responder.clone()),
+                &service.context.network_name(),
+            );
+            let session = service.get_or_create_session(2);
+
+            // The old version is pending because the neighbor requested it again.
+            session.resend_peer_info(3);
+            // The answer to the old info arrives after the replacement.
+            service.sync_route_with_peer(2, client.clone(), true).await;
+            assert!(session.check_saved_peer_info_update_to_date(4, 7));
+            assert!(!session.check_saved_peer_info_update_to_date(3, right.version));
+
+            // Only the right info is sent again, and only once.
+            service.sync_route_with_peer(2, client, true).await;
+            let received = responder.received.lock().clone();
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].peer_id, 3);
+            assert_eq!(received[0].version, right.version);
+            assert_eq!(received[0].ipv4_addr, right.ipv4_addr);
+            assert_eq!(received[0].secret_proof, right.secret_proof);
+            assert!(session.check_saved_peer_info_update_to_date(3, right.version));
+            assert!(service.build_route_info(&session).is_none());
+        }
     }
 
     #[tokio::test]
@@ -7100,6 +8587,7 @@ mod tests {
                 connected(15, [13, 14]),
             ],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
         let table = OspfRouteTable::new();
@@ -7141,6 +8629,7 @@ mod tests {
             peer_infos: vec![peer(1), peer(2), peer(4)],
             conn_map: vec![connected(1, [2]), connected(2, [4])],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
         table.build_from_snapshot(1, &snapshot, &DefaultRouteCostCalculator);
@@ -7185,6 +8674,7 @@ mod tests {
                 connected(6, [2]),
             ],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
         let table = OspfRouteTable::new();
@@ -7219,6 +8709,7 @@ mod tests {
                 connected(3, [4]),
             ],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
 
@@ -7248,6 +8739,7 @@ mod tests {
             peer_infos: vec![peer(1), peer(2), peer(3)],
             conn_map: vec![connected(1, [2, 3]), connected(2, [3])],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
         let least_cost = || table.get_next_hop_with_policy(3, NextHopPolicy::LeastCost);
@@ -7294,6 +8786,7 @@ mod tests {
             peer_infos: vec![peer(1), peer(2), remote_proxy_peer],
             conn_map: vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
             suppressed_peer_ids: BTreeSet::new(),
+            proven_peer_ids: BTreeSet::new(),
             version: 1,
         };
 
