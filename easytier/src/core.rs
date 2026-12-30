@@ -652,15 +652,16 @@ impl NetworkOptions {
             anyhow::bail!("vpn portal URL must have the form wg://host:port");
         }
 
-        let host: IpAddr = url
+        let host = url
             .host_str()
-            .ok_or_else(|| anyhow::anyhow!("vpn portal url missing host"))?
-            .parse()
-            .with_context(|| "vpn portal listener host must be an IP address")?;
+            .ok_or_else(|| anyhow::anyhow!("vpn portal url missing host"))?;
         let port = url
             .port()
             .ok_or_else(|| anyhow::anyhow!("vpn portal url missing port"))?;
-        Ok(SocketAddr::new(host, port))
+        // `host_str` keeps the brackets of an IPv6 address, so parse both parts together.
+        format!("{host}:{port}")
+            .parse()
+            .with_context(|| "vpn portal listener host must be an IP address")
     }
 
     fn parse_vpn_portal_clients(&self) -> anyhow::Result<Vec<VpnPortalClientConfig>> {
@@ -2421,6 +2422,33 @@ virtual_ip = "10.144.144.9/24"
             vec!["staff".to_owned(), "dev".to_owned()]
         );
         assert!(replaced.clients[1].groups.is_empty());
+    }
+
+    #[test]
+    fn vpn_portal_cli_accepts_ip_listeners_only() {
+        for listen in [
+            "0.0.0.0:51820",
+            "[::]:51820",
+            "[2001:db8::1]:51820",
+            "[::ffff:192.0.2.1]:51820",
+        ] {
+            let cfg = TomlConfigLoader::default();
+            NetworkOptions {
+                vpn_portal: Some(format!("wg://{listen}")),
+                ..Default::default()
+            }
+            .merge_into(&cfg)
+            .unwrap_or_else(|error| panic!("{listen}: {error:#}"));
+            assert_eq!(
+                cfg.get_vpn_portal_config().unwrap().wireguard_listen,
+                listen.parse().unwrap()
+            );
+        }
+
+        let error = NetworkOptions::parse_vpn_portal_listener("wg://example.com:51820")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must be an IP address"), "{error}");
     }
 
     #[test]
