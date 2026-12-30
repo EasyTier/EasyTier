@@ -2067,6 +2067,35 @@ proto = "tcp"
         assert_eq!(forward.comment, None);
         println!("{}", ret.dump());
     }
+
+    #[test]
+    fn install_sh_default_config_parses_successfully() {
+        let script = include_str!("../../../script/install.sh");
+        let marker = "cat >$INSTALL_PATH/config/default.conf <<EOF";
+        let after_marker = script
+            .split_once(marker)
+            .expect("install.sh should contain default.conf template")
+            .1;
+        let mut template_lines = Vec::new();
+        let mut found_eof = false;
+        for line in after_marker.lines().skip(1) {
+            if line.trim() == "EOF" {
+                found_eof = true;
+                break;
+            }
+            template_lines.push(line);
+        }
+        assert!(found_eof, "default.conf heredoc should end with EOF");
+        let template = template_lines.join("\n");
+
+        assert!(
+            !template.is_empty(),
+            "extracted default.conf template should not be empty"
+        );
+        let config = TomlConfigLoader::new_from_str(&template)
+            .expect("install.sh default.conf template should parse without errors");
+        assert_eq!(config.get_flags().relay_network_whitelist, "*");
+    }
 }
 
 #[cfg(test)]
