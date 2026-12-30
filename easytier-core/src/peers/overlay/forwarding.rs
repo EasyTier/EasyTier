@@ -62,8 +62,7 @@ pub(super) async fn run(
         if !advance_forward_counter(&mut packet) {
             continue;
         }
-        let header = packet.peer_manager_header().unwrap();
-        let policy = get_next_hop_policy(header.packet_type, header.is_latency_first());
+        let policy = get_next_hop_policy(packet.peer_manager_header().unwrap().is_latency_first());
         let count = packet.batch_len();
         let result =
             if matches!(ingress, PeerPacketIngress::Local) && node.peers.has_peer(destination) {

@@ -182,11 +182,8 @@ impl PeerRpcManagerTransport for RpcTransport {
     }
 }
 
-/// Every node on the way has to choose the next hop of a packet by the same policy.
-pub(crate) fn get_next_hop_policy(packet_type: u8, is_latency_first: bool) -> NextHopPolicy {
-    if packet_type == PacketType::ForeignNetworkPacket as u8 {
-        NextHopPolicy::AvoidCredential
-    } else if is_latency_first {
+pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
+    if is_latency_first {
         NextHopPolicy::LeastCost
     } else {
         NextHopPolicy::LeastHop
@@ -2645,8 +2642,7 @@ impl PeerOutboundPacketRouter {
             return false;
         }
 
-        let next_hop_policy =
-            get_next_hop_policy(PacketType::Data as u8, self.context.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
@@ -3420,8 +3416,9 @@ pub(crate) async fn try_handle_foreign_network_packet(
     let from_peer_id = pm_header.from_peer_id.get();
     let to_peer_id = pm_header.to_peer_id.get();
 
-    // The shared nodes of a network trust the envelopes of each other. A credential
-    // peer can't be one of them, as its foreign networks are never accepted.
+    // We can't independently verify the sender inside an envelope, so we trust
+    // the directly connected shared node to have checked it. Reject credential
+    // connections even if one is accidentally added to the backbone.
     if ingress.is_credential() {
         tracing::debug!(
             ?from_peer_id,
@@ -3526,9 +3523,11 @@ pub(crate) async fn try_handle_foreign_network_packet(
                 .set(to_peer_id);
         });
 
-        // packet is generated from foreign network mgr and should be forward to other peer
+        // Our trust model excludes credential relays from the shared backbone
+        // on every hop. Foreign envelopes therefore use ordinary routes without
+        // a separate routing table to bypass credential peers.
         if let Err(e) = peer_map
-            .send_msg(packet, to_peer_id, NextHopPolicy::AvoidCredential)
+            .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
             .await
         {
             tracing::debug!(
@@ -3650,7 +3649,7 @@ pub(crate) async fn send_msg_internal(
 ) -> Result<(), Error> {
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
-    let policy = get_next_hop_policy(packet_type, is_latency_first);
+    let policy = get_next_hop_policy(is_latency_first);
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
@@ -5742,12 +5741,8 @@ mod tests {
     }
 
     fn secure_shared_node() -> PeerManagerCore {
-        secure_shared_node_with_key(5)
-    }
-
-    fn secure_shared_node_with_key(key: u8) -> PeerManagerCore {
         let mut runtime = portable_runtime_config("relay-net");
-        runtime.secure_mode = Some(secure_mode_of(&StaticSecret::from([key; 32])));
+        runtime.secure_mode = Some(secure_mode_of(&StaticSecret::from([5; 32])));
         let mut config = PortablePeerManagerConfig::new(runtime);
         config.snapshot.flags.relay_network_whitelist = "*".to_owned();
         build_portable_config_for_test(config).unwrap()
@@ -5873,109 +5868,6 @@ mod tests {
             assert_eq!(admitted.is_ok(), is_allowed, "{admitted:?}");
         }
         for core in [admin, shared] {
-            core.clear_resources().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn foreign_network_packets_go_around_credential_relays() {
-        async fn wait_until(description: &str, condition: impl AsyncFn() -> bool) {
-            let wait = async {
-                while !condition().await {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            let ret = tokio::time::timeout(Duration::from_secs(20), wait).await;
-            assert!(ret.is_ok(), "{description}");
-        }
-
-        // Two shared nodes at both ends of a line of admin nodes.
-        let nodes = [5, 6, 7, 8, 9].map(secure_shared_node_with_key);
-        let [left, second, third, fourth, right] = &nodes;
-        let line = [left, second, third, fourth, right];
-        for core in line {
-            core.run().await.unwrap();
-        }
-        for pair in line.windows(2) {
-            connect_tunnel(pair[0], pair[1]).await;
-        }
-
-        // A credential peer that may relay is a shortcut for the first two nodes.
-        let generated = left.credential_manager().generate_credential(
-            Vec::new(),
-            true,
-            Vec::new(),
-            Duration::from_secs(3600),
-        );
-        let private_key: [u8; 32] = BASE64_STANDARD
-            .decode(generated.secret)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let private_key = StaticSecret::from(private_key);
-        let public_key = PublicKey::from(&private_key);
-        let mut runtime = portable_runtime_config("relay-net");
-        runtime.network_identity = NetworkIdentity::new_credential("relay-net".to_owned());
-        runtime.secure_mode = Some(secure_mode_of(&private_key));
-        let credential = build_portable_for_test(runtime).unwrap();
-        credential.run().await.unwrap();
-        wait_until("the nodes must trust the credential", async || {
-            [left, second, right].iter().all(|core| {
-                core.context
-                    .is_credential_trusted(public_key.as_bytes(), "relay-net")
-            })
-        })
-        .await;
-        for core in [left, second, right] {
-            connect_tunnel(&credential, core).await;
-        }
-        let gateway = async |from: &PeerManagerCore, to: &PeerManagerCore, policy| {
-            from.peers.get_gateway_peer_id(to.my_peer_id, policy).await
-        };
-        wait_until("the credential peer must relay", async || {
-            let relay = Some(credential.my_peer_id);
-            gateway(left, right, NextHopPolicy::LeastHop).await == relay
-                && gateway(second, right, NextHopPolicy::LeastHop).await == relay
-                && gateway(right, left, NextHopPolicy::LeastHop).await == relay
-        })
-        .await;
-
-        // Two nodes of another network are connected to one end each.
-        let (sender, _sender_nic) = secure_admin();
-        let (receiver, mut receiver_nic) = secure_admin();
-        sender.run().await.unwrap();
-        receiver.run().await.unwrap();
-        connect_tunnel(&sender, left).await;
-        connect_tunnel(&receiver, right).await;
-        let mut packet = ZCPacket::new_with_payload(b"foreign");
-        packet.fill_peer_manager_hdr(
-            sender.my_peer_id,
-            receiver.my_peer_id,
-            PacketType::Data as u8,
-        );
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let _ = sender
-                    .relay_peer_map
-                    .send_msg(packet.clone(), receiver.my_peer_id, NextHopPolicy::LeastHop)
-                    .await;
-                let received =
-                    tokio::time::timeout(Duration::from_millis(100), receiver_nic.recv()).await;
-                if let Ok(Some(received)) = received {
-                    assert_eq!(received.payload(), b"foreign");
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the packet must arrive through the admin nodes");
-        // Other packets still use the credential peer.
-        assert_eq!(
-            gateway(left, right, NextHopPolicy::LeastHop).await,
-            Some(credential.my_peer_id)
-        );
-
-        for core in [&sender, &receiver, &credential].into_iter().chain(line) {
             core.clear_resources().await;
         }
     }

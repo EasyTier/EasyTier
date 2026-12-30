@@ -217,7 +217,7 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        if !matches!(policy, NextHopPolicy::LeastCost)
+        if matches!(policy, NextHopPolicy::LeastHop)
             && self
                 .get_peer_by_id(dst_peer_id)
                 .is_some_and(|peer| peer.has_live_conns())

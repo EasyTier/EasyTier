@@ -47,7 +47,6 @@ use super::{
         PeerContextEvent, PeerStunInfoSource, TrustedKeySource,
     },
     error::Error,
-    peer_manager::get_next_hop_policy,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{DisabledPublicIpv6Runtime, PublicIpv6Runtime},
     relay_peer_map::RelayPeerMap,
@@ -1374,7 +1373,7 @@ impl ForeignNetworkManager {
             let packet_count = msg.batch_len() as u64;
             let send_result = entry
                 .peer_map
-                .send_msg(msg, dst_peer_id, get_next_hop_policy(packet_type, false))
+                .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
                 .await;
             if send_result.is_ok() {
                 entry
@@ -1624,16 +1623,15 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                let next_hop_policy = get_next_hop_policy(packet_type, false);
                 let gateway_peer_id = peer_map
-                    .get_gateway_peer_id(to_peer_id, next_hop_policy.clone())
+                    .get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop)
                     .await;
 
                 match gateway_peer_id {
                     Some(peer_id) if peer_map.has_peer(peer_id) => {
                         if peer_id != to_peer_id && hdr.from_peer_id.get() == my_node_id {
                             if let Err(e) = relay_peer_map
-                                .send_msg(zc_packet, to_peer_id, next_hop_policy)
+                                .send_msg(zc_packet, to_peer_id, NextHopPolicy::LeastHop)
                                 .await
                             {
                                 tracing::error!(
