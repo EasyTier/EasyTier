@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bytes::BytesMut;
 use smoltcp::{
     phy::ChecksumCapabilities,
     wire::{
@@ -22,7 +23,7 @@ impl TcpPackets {
         }
     }
 
-    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> Vec<u8> {
+    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> BytesMut {
         let ipv4_repr = Ipv4Repr {
             src_addr,
             dst_addr: self.local_addr,
@@ -30,8 +31,8 @@ impl TcpPackets {
             payload_len: repr.buffer_len(),
             hop_limit: 64,
         };
-        let mut packet = vec![0; ipv4_repr.buffer_len() + repr.buffer_len()];
-        let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut packet);
+        let mut packet = BytesMut::zeroed(ipv4_repr.buffer_len() + repr.buffer_len());
+        let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut packet[..]);
         ipv4_repr.emit(&mut ipv4_packet, &ChecksumCapabilities::default());
         repr.emit(
             &mut TcpPacket::new_unchecked(ipv4_packet.payload_mut()),
@@ -42,7 +43,7 @@ impl TcpPackets {
         packet
     }
 
-    pub(crate) fn syn(&self, src_addr: Ipv4Address, src_port: u16, sequence: i32) -> Vec<u8> {
+    pub(crate) fn syn(&self, src_addr: Ipv4Address, src_port: u16, sequence: i32) -> BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -68,7 +69,7 @@ impl TcpPackets {
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> BytesMut {
         self.control(src_addr, src_port, TcpControl::None, sequence, ack_number)
     }
 
@@ -78,7 +79,7 @@ impl TcpPackets {
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> BytesMut {
         self.control(src_addr, src_port, TcpControl::Fin, sequence, ack_number)
     }
 
@@ -89,7 +90,7 @@ impl TcpPackets {
         sequence: i32,
         ack_number: i32,
         payload: &[u8],
-    ) -> Vec<u8> {
+    ) -> BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -116,7 +117,7 @@ impl TcpPackets {
         control: TcpControl,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -144,12 +145,8 @@ pub(crate) struct TcpPacketSummary {
     pub(crate) ack_number: Option<TcpSeqNumber>,
 }
 
-pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummary {
-    let packet = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let ipv4_packet = Ipv4Packet::new_checked(&packet).unwrap();
+pub(crate) fn parse_tcp_packet(packet: &[u8]) -> TcpPacketSummary {
+    let ipv4_packet = Ipv4Packet::new_checked(packet).unwrap();
     let repr = TcpRepr::parse(
         &TcpPacket::new_checked(ipv4_packet.payload()).unwrap(),
         &IpAddress::Ipv4(ipv4_packet.src_addr()),
@@ -165,8 +162,16 @@ pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacke
     }
 }
 
+pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<BytesMut>) -> TcpPacketSummary {
+    let packet = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    parse_tcp_packet(&packet[..])
+}
+
 pub(crate) async fn recv_tcp_for_port(
-    receiver: &mut mpsc::Receiver<Vec<u8>>,
+    receiver: &mut mpsc::Receiver<BytesMut>,
     dst_port: u16,
 ) -> TcpPacketSummary {
     loop {
