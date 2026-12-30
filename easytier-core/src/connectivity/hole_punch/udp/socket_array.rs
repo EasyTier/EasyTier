@@ -86,16 +86,18 @@ where
                     sockets: socket_map,
                     local_addr,
                 };
-                let mut buf = [0u8; super::udp_packet_len(HOLE_PUNCH_PACKET_BODY_LEN)];
                 tracing::trace!(?local_addr, "udp socket added");
                 loop {
-                    let Ok((len, addr)) = socket.recv_from(&mut buf).await else {
+                    // A failed session can return a socket with GRO still enabled
+                    // and split datagrams waiting in its session receiver.
+                    let Ok(datagram) = socket.recv_session_datagram().await else {
                         break;
                     };
 
-                    tracing::debug!(?len, ?addr, "got raw packet");
+                    let addr = datagram.remote_addr;
+                    tracing::debug!(len = datagram.payload.len(), ?addr, "got raw packet");
 
-                    let packet = &buf[..len];
+                    let packet = &datagram.payload;
                     let Some(tid) = hole_punch_packet_tid(packet, HOLE_PUNCH_PACKET_BODY_LEN)
                     else {
                         continue;
@@ -221,6 +223,7 @@ mod tests {
     use tokio::sync::Mutex as TokioMutex;
 
     use super::*;
+    use crate::socket::udp::UdpSocketDatagram;
     use crate::{packet::new_hole_punch_packet, socket::NetNamespace};
 
     impl<R> UdpSocketArray<R>
@@ -235,6 +238,7 @@ mod tests {
     struct MockSocket {
         local_addr: SocketAddr,
         incoming: TokioMutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+        pending: TokioMutex<VecDeque<UdpSocketDatagram>>,
         sent: TokioMutex<Vec<(Vec<u8>, SocketAddr)>>,
     }
 
@@ -243,6 +247,7 @@ mod tests {
             Self {
                 local_addr,
                 incoming: TokioMutex::new(incoming.into()),
+                pending: TokioMutex::default(),
                 sent: TokioMutex::new(Vec::new()),
             }
         }
@@ -266,6 +271,13 @@ mod tests {
             };
             buf[..packet.len()].copy_from_slice(&packet);
             Ok((packet.len(), addr))
+        }
+
+        async fn recv_session_datagram(&self) -> io::Result<UdpSocketDatagram> {
+            if let Some(datagram) = self.pending.lock().await.pop_front() {
+                return Ok(datagram);
+            }
+            self.recv_datagram().await
         }
     }
 
@@ -313,6 +325,30 @@ mod tests {
 
         array.add_interest_tid(tid);
         array.add_new_socket(socket.clone()).await.unwrap();
+
+        // A failed session leaves two coalesced probes queued on the same socket.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(hit) = array.try_fetch_punched_socket(tid) {
+                    break hit;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        array.remove_interest_tid(tid);
+        let probes = [tid, tid + 1].map(|id| UdpSocketDatagram {
+            payload: new_hole_punch_packet(id, HOLE_PUNCH_PACKET_BODY_LEN)
+                .into_bytes()
+                .into(),
+            remote_addr,
+            meta: Default::default(),
+        });
+        first.socket.pending.lock().await.extend(probes);
+        let tid = tid + 1;
+        array.add_interest_tid(tid);
+        array.add_new_socket(first.socket).await.unwrap();
 
         for _ in 0..10 {
             if let Some(punched) = array.try_fetch_punched_socket(tid) {

@@ -33,7 +33,3 @@ pub(crate) use runtime::{
 pub(crate) use server::UdpHolePunchServer;
 pub(crate) use socket_array::UdpSocketArray;
 pub(crate) use task::{UdpPunchCandidate, UdpPunchTaskInfo, collect_udp_punch_tasks};
-
-const fn udp_packet_len(body_len: u16) -> usize {
-    crate::packet::UDP_TUNNEL_HEADER_SIZE + body_len as usize
-}
