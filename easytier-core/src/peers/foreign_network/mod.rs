@@ -31,7 +31,7 @@ use crate::{
     },
     packet::{ForeignNetworkPacketHeader, PacketType, ZCPacket},
     peers::peer_center::instance::{PeerCenterInstance, PeerCenterPeerManagerTrait},
-    peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_from_chan},
+    peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_envelope_from_chan},
     proto::core_peer::peer::{PeerConnInfo, Route as CoreRoute},
     socket::SocketContext,
 };
@@ -226,8 +226,19 @@ impl RouteInterface for ForeignNetworkRouteInterface {
     }
 
     async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peer_map.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
+        let identity_type = self.peer_map.upgrade()?.get_peer_identity_type(peer_id);
+        if identity_type.is_some() {
+            return identity_type;
+        }
+
+        // The other shared nodes of the network are neighbors without a connection. Our
+        // own network vouches for them.
+        self.global_peer_map
+            .upgrade()?
+            .list_peers_own_foreign_network(&self.network_identity)
+            .await
+            .contains(&peer_id)
+            .then_some(PeerIdentityType::SharedNode)
     }
 
     async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
@@ -1105,10 +1116,13 @@ impl ForeignNetworkManager {
         let _g = entry.lock.lock().await;
         let same_identity = entry.network == peer_network;
         let peer_identity_type = peer_conn.get_peer_identity_type();
-        let credential_peer_trusted = peer_digest_empty
-            && Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
-        let credential_identity_mismatch = credential_peer_trusted
-            && Self::should_reject_credential_trust_path(peer_identity_type);
+        let has_credential_key =
+            Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
+        let credential_peer_trusted = peer_digest_empty && has_credential_key;
+        // We can't verify a proof of the network secret. If the network has issued a
+        // credential for the key, it's not the key of an admin node.
+        let credential_identity_mismatch =
+            has_credential_key && Self::should_reject_credential_trust_path(peer_identity_type);
 
         if !self
             .data
@@ -1493,7 +1507,8 @@ impl ForeignNetworkPacketRouter {
             counters,
         } = self;
 
-        while let Ok(zc_packet) = recv_packet_from_chan(&mut packet_recv).await {
+        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
+            let (zc_packet, ingress) = envelope.into_parts();
             let buf_len = zc_packet.batch_buf_len();
             let packet_count = zc_packet.batch_len() as u64;
             let Some(hdr) = zc_packet.peer_manager_header() else {
@@ -1505,6 +1520,19 @@ impl ForeignNetworkPacketRouter {
             let packet_type = hdr.packet_type;
             let len = hdr.len.get();
             let to_peer_id = hdr.to_peer_id.get();
+            // The node behind us would only see that the envelope came from a shared node.
+            let is_foreign_envelope =
+                packet_type == PacketType::ForeignNetworkPacket as u8 && ingress.is_credential();
+            if is_foreign_envelope || !ingress.accepts_sender(hdr, my_node_id) {
+                tracing::debug!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    packet_type,
+                    ?ingress,
+                    "drop foreign packet that isn't authenticated as its sender"
+                );
+                continue;
+            }
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
             if is_local_delivery {
@@ -1638,6 +1666,20 @@ impl ForeignNetworkPacketRouter {
                         }
                     }
                     _ => {
+                        // The next shared node can't see which peer sent the packet, so
+                        // it relies on us to forward plain text only for plain networks.
+                        if ingress.has_noise_session()
+                            && !hdr.is_encrypted()
+                            && !hdr.is_relay_handshake()
+                        {
+                            tracing::debug!(
+                                ?from_peer_id,
+                                ?to_peer_id,
+                                packet_type,
+                                "drop unencrypted packet to another shared node"
+                            );
+                            continue;
+                        }
                         let mut foreign_packet = ZCPacket::new_for_foreign_network(
                             &network_name,
                             to_peer_id,

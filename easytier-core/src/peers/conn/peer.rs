@@ -53,7 +53,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
 
 pub struct Peer {
     pub peer_node_id: PeerId,
-    pub(super) pending_admissions: AtomicUsize,
+    pub(super) pending_admissions: Arc<AtomicUsize>,
     pub(super) announced: AtomicBool,
     conns: ConnMap,
     context: ArcPeerContext,
@@ -87,6 +87,8 @@ impl Peer {
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
         let peer_identity_type = Arc::new(AtomicCell::new(None));
         let peer_identity_type_copy = peer_identity_type.clone();
+        let pending_admissions = Arc::new(AtomicUsize::new(0));
+        let pending_admissions_copy = pending_admissions.clone();
         let connection_binding = Arc::new(RwLock::new(None));
         let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
@@ -134,9 +136,15 @@ impl Peer {
                                     conn.get_conn_info(),
                                 ));
                                 shrink_dashmap(&conns_copy, Some(4));
-                                if conns_copy.is_empty() {
+                                // A connection that is being added has already been checked
+                                // against the identity, but isn't in the map yet. Look for it
+                                // first, as it may be added in the meantime.
+                                let mut binding = connection_binding_copy.write();
+                                if pending_admissions_copy.load(Ordering::Acquire) == 0
+                                    && conns_copy.is_empty()
+                                {
                                     peer_identity_type_copy.store(None);
-                                    *connection_binding_copy.write() = None;
+                                    *binding = None;
                                 }
                             }
                         }
@@ -174,7 +182,7 @@ impl Peer {
 
         Peer {
             peer_node_id,
-            pending_admissions: AtomicUsize::new(0),
+            pending_admissions,
             announced: AtomicBool::new(false),
             conns,
             packet_recv_chan,
@@ -481,6 +489,31 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[tokio::test]
+    async fn identity_survives_while_another_connection_is_added() {
+        let peer = new_peer();
+        let (recv, _receiver) = create_packet_recv_chan();
+        let mut servers = Vec::new();
+        for is_adding in [true, false] {
+            let (id, server) = add_connection(&peer, recv.clone(), None).await;
+            servers.push(server);
+            assert!(peer.get_peer_identity_type().is_some());
+            // The last connection closes. A new one may already have been checked.
+            peer.pending_admissions
+                .store(is_adding as usize, Ordering::Release);
+            peer.close_peer_conn(&id).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !peer.conns.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                tokio::task::yield_now().await;
+            })
+            .await
+            .unwrap();
+            assert_eq!(peer.get_peer_identity_type().is_some(), is_adding);
+        }
     }
 
     #[tokio::test]

@@ -154,6 +154,9 @@ impl Server {
                     }
                     Ok(packet) => packet,
                 };
+                let sender = packet
+                    .peer_manager_header()
+                    .map(|header| header.from_peer_id.get());
                 let packet = match common::RpcPacket::decode(packet.payload()) {
                     Err(err) => {
                         tracing::error!(?err, "Failed to decode packet");
@@ -164,6 +167,17 @@ impl Server {
 
                 if !packet.is_request {
                     tracing::warn!(?packet, "Received non-request packet");
+                    continue;
+                }
+
+                // Everything below, including the reassembly of fragments, identifies the
+                // caller by this id. Only the packet header has been authenticated.
+                if sender != Some(packet.from_peer) {
+                    tracing::warn!(
+                        ?sender,
+                        from_peer = packet.from_peer,
+                        "drop rpc request that names another sender"
+                    );
                     continue;
                 }
 
@@ -220,6 +234,7 @@ impl Server {
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
     ) -> Result<Bytes> {
+        let caller_peer_id = packet.from_peer;
         let body = if let Some(compression_info) = packet.compression_info {
             decompress_packet(
                 compression_info.algo.try_into().unwrap_or_default(),
@@ -230,7 +245,14 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        dispatch_request(
+            reg.as_ref(),
+            descriptor,
+            rpc_request,
+            tunnel_info,
+            caller_peer_id,
+        )
+        .await
     }
 
     async fn handle_rpc(
@@ -343,5 +365,97 @@ mod test_utils {
         pub fn inflight_count(&self) -> usize {
             self.packet_mergers.len()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        proto::{
+            peer_rpc::{
+                GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc,
+                PeerCenterRpcClientFactory, PeerCenterRpcServer, ReportPeersRequest,
+                ReportPeersResponse,
+            },
+            rpc_types::controller::{BaseController, Controller as _},
+        },
+        rpc::client::Client,
+    };
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct CallerRecorder(Arc<Mutex<Vec<Option<u32>>>>);
+
+    #[async_trait::async_trait]
+    impl PeerCenterRpc for CallerRecorder {
+        type Controller = BaseController;
+
+        async fn report_peers(
+            &self,
+            ctrl: BaseController,
+            _: ReportPeersRequest,
+        ) -> Result<ReportPeersResponse> {
+            self.0.lock().unwrap().push(ctrl.caller_peer_id());
+            Ok(Default::default())
+        }
+
+        async fn get_global_peer_map(
+            &self,
+            _: BaseController,
+            _: GetGlobalPeerMapRequest,
+        ) -> Result<GetGlobalPeerMapResponse> {
+            Ok(Default::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_is_the_sender_of_the_packet() {
+        let server = Server::new();
+        let callers = Arc::new(Mutex::new(Vec::new()));
+        server.registry().register(
+            PeerCenterRpcServer::new(CallerRecorder(callers.clone())),
+            "net",
+        );
+        server.run();
+        let client = Client::new();
+        client.run();
+
+        let mut requests = client.get_transport_stream();
+        let sink = server.get_transport_sink();
+        let mut responses = server.get_transport_stream();
+        let call = |from_peer_id| {
+            let stub = client.scoped_client::<PeerCenterRpcClientFactory<BaseController>>(
+                from_peer_id,
+                2,
+                "net".to_owned(),
+            );
+            async move {
+                stub.report_peers(BaseController::default(), ReportPeersRequest::default())
+                    .await
+            }
+        };
+
+        // The body names peer 1, but the packet comes from peer 3.
+        let forward_requests = async {
+            let mut packet = requests.next().await.unwrap().unwrap();
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .from_peer_id
+                .set(3);
+            sink.send(packet).await.unwrap();
+            let packet = requests.next().await.unwrap().unwrap();
+            sink.send(packet).await.unwrap();
+            responses.next().await.unwrap().unwrap()
+        };
+        let response = tokio::select! {
+            response = forward_requests => response,
+            _ = async { tokio::join!(call(1), call(4)) } => unreachable!("no response is delivered"),
+        };
+        let response = RpcPacket::decode(response.payload()).unwrap();
+        assert_eq!(response.to_peer, 4);
+        assert_eq!(*callers.lock().unwrap(), [Some(4)]);
+        server.stop().await;
     }
 }
