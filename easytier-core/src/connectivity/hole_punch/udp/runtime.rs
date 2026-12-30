@@ -162,6 +162,8 @@ pub enum UdpHolePunchSignalError {
     Transport(String),
 }
 
+pub(super) const SYM_PUNCH_BUSY: &str = "sym punch lock is busy";
+
 pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
     matches!(error, UdpHolePunchSignalError::InvalidServiceKey)
 }
