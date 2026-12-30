@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     str::FromStr,
 };
 
+use anyhow::Context as _;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -100,6 +101,9 @@ pub struct ListenerRuntimeConfig {
     pub urls: Vec<Url>,
     pub enable_ipv6: bool,
     pub socket_context: SocketContext,
+    /// Default for eligible listeners. None means the host does not support UDP address reuse.
+    #[serde(default)]
+    pub udp_reuse_addr: Option<bool>,
 }
 
 impl ListenerRuntimeConfig {
@@ -108,6 +112,7 @@ impl ListenerRuntimeConfig {
             urls,
             enable_ipv6,
             socket_context,
+            udp_reuse_addr: None,
         }
     }
 
@@ -201,12 +206,22 @@ where
                         listener.url.scheme()
                     ),
                 };
-                let request = unresolved_udp_session_listen_request(
-                    &listener.url,
-                    config.socket_context.clone(),
-                );
+                let mut url = listener.url;
+                let mut request =
+                    unresolved_udp_session_listen_request(&url, config.socket_context.clone());
+                if url.scheme() == "udp" {
+                    let reuse = take_udp_reuse_addr(&mut url)?;
+                    request.bind.reuse_addr = config
+                        .udp_reuse_addr
+                        .is_some_and(|default| reuse.unwrap_or(default))
+                        && listener.source == ListenerPlanSource::Configured
+                        && url.port().is_some_and(|port| port != 0)
+                        && url
+                            .host_str()
+                            .is_some_and(|host| host.parse::<Ipv4Addr>().is_ok());
+                }
                 transports.push(TransportListenerConfig::Udp {
-                    url: listener.url,
+                    url,
                     request,
                     accept_kind,
                     must_succeed,
@@ -222,6 +237,34 @@ where
         external,
         failures: plan.failures,
     })
+}
+
+// A bind option is local to the listener. Strip it from both the configured URL
+// and its IPv6 shadow before either can be advertised to peers.
+fn take_udp_reuse_addr(url: &mut Url) -> anyhow::Result<Option<bool>> {
+    let Some(query) = url.query() else {
+        return Ok(None);
+    };
+    let mut reuse = None;
+    let mut remaining = Vec::new();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "reuse_addr" {
+            anyhow::ensure!(reuse.is_none(), "duplicate UDP listener reuse_addr option");
+            reuse = Some(
+                value
+                    .parse()
+                    .context("UDP listener reuse_addr must be true or false")?,
+            );
+        } else {
+            remaining.push(pair);
+        }
+    }
+    if reuse.is_some() {
+        let query = remaining.join("&");
+        url.set_query((!query.is_empty()).then_some(&query));
+    }
+    Ok(reuse)
 }
 
 fn validate_listener_protocols(
@@ -393,6 +436,18 @@ fn normalize_scheme(scheme: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_reuse_addr_rejects_ambiguous_listener_options() {
+        for query in [
+            "reuse_addr",
+            "reuse_addr=1",
+            "reuse_addr=true&reuse_addr=false",
+        ] {
+            let mut url = Url::parse(&format!("udp://0.0.0.0:11010?{query}")).unwrap();
+            assert!(take_udp_reuse_addr(&mut url).is_err(), "{query}");
+        }
+    }
 
     fn registry() -> ListenerSchemeRegistry {
         ListenerSchemeRegistry::new()

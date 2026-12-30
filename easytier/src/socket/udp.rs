@@ -259,6 +259,39 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn runtime_udp_reuse_addr_separates_probe_and_peer_traffic() -> anyhow::Result<()> {
+        use tokio::time::{Duration, timeout};
+
+        let bind = UdpBindOptions::port_bound_listener("0.0.0.0:0".parse()?).with_reuse_addr(true);
+        let listener = create_udp_socket(&bind).await?;
+        let shared_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr()?.port()));
+        let probe = UdpBindOptions::stun_probe()
+            .with_local_addr(Some(shared_addr))
+            .with_reuse_addr(true);
+        let client = create_udp_socket(&probe).await?;
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(server.local_addr()?).await?;
+
+        let wait = Duration::from_secs(2);
+        let mut buf = [0; 16];
+        client.send(b"probe").await?;
+        let (len, source) = timeout(wait, server.recv_from(&mut buf)).await??;
+        assert_eq!(source, shared_addr);
+        assert_eq!(&buf[..len], b"probe");
+
+        server.send_to(b"reply", source).await?;
+        peer.send_to(b"peer", shared_addr).await?;
+        let len = timeout(wait, client.recv(&mut buf)).await??;
+        assert_eq!(&buf[..len], b"reply");
+        let (len, source) = timeout(wait, listener.recv_from(&mut buf)).await??;
+        assert_eq!(source, peer.local_addr()?);
+        assert_eq!(&buf[..len], b"peer");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn runtime_udp_listeners_keep_ephemeral_ports_and_packets_separate() {
         for (bind_addr, loopback) in [

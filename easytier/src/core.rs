@@ -563,11 +563,10 @@ impl Cli {
             .collect()
     }
 
-    fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
-        if no_listener || listeners.is_empty() {
-            return Ok(vec![]);
-        }
-
+    fn parse_listeners(
+        udp_reuse_addr: bool,
+        listeners: Vec<String>,
+    ) -> anyhow::Result<Vec<String>> {
         let mut parsed = vec![];
 
         for l in listeners.into_iter() {
@@ -580,6 +579,10 @@ impl Cli {
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+                anyhow::ensure!(
+                    !udp_reuse_addr || ip.is_ipv6(),
+                    "--udp-reuse-addr requires an explicit port, e.g. -l {ip}:11010"
+                );
                 parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010))?);
                 continue;
             }
@@ -595,6 +598,10 @@ impl Cli {
             };
 
             if rest.is_empty() {
+                anyhow::ensure!(
+                    !udp_reuse_addr || scheme != IpScheme::Udp,
+                    "--udp-reuse-addr requires an explicit port, e.g. -l udp:11010"
+                );
                 parsed.push(format!(
                     "{}://0.0.0.0:{}",
                     scheme,
@@ -806,15 +813,27 @@ impl NetworkOptions {
             cfg.set_peers(peers);
         }
 
-        if self.no_listener || !self.listeners.is_empty() {
+        // Check before expanding CLI defaults, which lose the distinction between
+        // an explicitly chosen UDP port and an automatically assigned one.
+        let udp_reuse_addr = self
+            .flags
+            .udp_reuse_addr
+            .unwrap_or_else(|| cfg.get_flags().udp_reuse_addr);
+        if self.no_listener {
+            cfg.set_listeners(Vec::new());
+        } else if !self.listeners.is_empty() {
             cfg.set_listeners(
-                Cli::parse_listeners(self.no_listener, self.listeners.clone())
+                Cli::parse_listeners(udp_reuse_addr, self.listeners.clone())
                     .with_context(|| format!("failed to parse listeners: {:?}", self.listeners))?
                     .into_iter()
                     .map(|s| s.parse().unwrap())
                     .collect(),
             );
         } else if cfg.get_listeners().is_none() {
+            anyhow::ensure!(
+                !udp_reuse_addr,
+                "--udp-reuse-addr requires an explicit listener, e.g. -l udp://0.0.0.0:11010"
+            );
             cfg.set_listeners(
                 Cli::parse_listeners(false, vec!["11010".to_string()])?
                     .into_iter()
@@ -2023,6 +2042,32 @@ enabled = true
         assert_eq!(identity.network_secret, None);
         assert_eq!(identity.network_secret_digest, None);
         assert_eq!(cfg.get_hostname(), "override-host");
+    }
+
+    #[test]
+    fn udp_reuse_addr_requires_explicit_listeners_and_respects_cli_overrides() {
+        let mut options = NetworkOptions {
+            flags: parse_flags(&["easytier", "--udp-reuse-addr"]).unwrap(),
+            ..Default::default()
+        };
+        let config = TomlConfigLoader::default();
+        assert!(!config.get_flags().udp_reuse_addr);
+        assert!(options.merge_into(&config).is_err());
+
+        for shorthand in ["udp", "udp:", "0.0.0.0"] {
+            options.listeners = vec![shorthand.to_owned()];
+            assert!(options.merge_into(&config).is_err());
+        }
+        options.listeners = vec!["udp:11010".to_owned()];
+        options.merge_into(&config).unwrap();
+        let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        assert!(restored.get_flags().udp_reuse_addr);
+        NetworkOptions::default().merge_into(&restored).unwrap();
+        assert!(restored.get_flags().udp_reuse_addr);
+
+        options.flags = parse_flags(&["easytier", "--udp-reuse-addr=false"]).unwrap();
+        options.merge_into(&restored).unwrap();
+        assert!(!restored.get_flags().udp_reuse_addr);
     }
 
     #[test]

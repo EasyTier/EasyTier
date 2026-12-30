@@ -92,6 +92,9 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Linux: default SO_REUSEADDR for configured IPv4 udp:// listeners with a fixed port.
+  bool udp_reuse_addr = 48 [(easytier.flag) = { default: "false" }];
 }
 
 

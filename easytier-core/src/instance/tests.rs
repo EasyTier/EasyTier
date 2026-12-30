@@ -113,6 +113,70 @@ fn core_plans_transport_and_external_listener_capabilities() {
 }
 
 #[test]
+fn udp_reuse_addr_is_scoped_to_configured_ipv4_udp_listeners() {
+    let config = TomlConfig::new_from_str(
+        r#"
+listeners = [
+    "udp://0.0.0.0:11010?reuse_addr=true",
+    "udp://127.0.0.1:11011",
+    "udp://127.0.0.1:11012/lo?x=a%20b&reuse_addr=false",
+    "udp://127.0.0.1:0",
+    "udp://127.0.0.1",
+    "udp://localhost:11013",
+    "udp://[::1]:11014",
+    "wg://127.0.0.1:11015",
+    "quic://127.0.0.1:11016",
+]
+"#,
+    )
+    .unwrap();
+    for (supported, enabled) in [(true, false), (true, true), (false, true)] {
+        let host = CoreInstanceHostConfig {
+            udp_reuse_addr_supported: supported,
+            ..Default::default()
+        };
+        let mut flags = config.get_flags();
+        flags.udp_reuse_addr = enabled;
+        config.set_flags(flags);
+        let normalized = CoreInstanceConfig::from_toml_with_host(&config, &host).unwrap();
+        assert!(!normalized.connectivity.direct.udp_bind.reuse_addr);
+        let plan = prepare_listener_plan::<(), ()>(
+            normalized.connectivity.listeners.as_ref(),
+            uuid::Uuid::new_v4(),
+            Some(&TestServerProtocol),
+            None,
+        )
+        .unwrap();
+        assert!(plan.failures.is_empty());
+        let expected = [
+            ("udp://0.0.0.0:11010", supported),
+            ("udp://[::]:11010", false),
+            ("udp://127.0.0.1:11011", supported && enabled),
+            ("udp://127.0.0.1:11012/lo?x=a%20b", false),
+            ("udp://127.0.0.1:0", false),
+            ("udp://127.0.0.1", false),
+            ("udp://localhost:11013", false),
+            ("udp://[::1]:11014", false),
+            ("wg://127.0.0.1:11015", false),
+            ("quic://127.0.0.1:11016", false),
+        ];
+        let listeners = &plan.transports[1..]; // Skip the ring listener.
+        assert_eq!(listeners.len(), expected.len());
+        for (transport, (address, reuse)) in listeners.iter().zip(expected) {
+            let TransportListenerConfig::Udp { url, request, .. } = transport else {
+                panic!("expected a UDP session for {address}");
+            };
+            assert_eq!(url.as_str(), address);
+            if url.path() == "/lo" {
+                assert_eq!(request.bind.bind_device.as_deref(), Some("lo"));
+            }
+            assert_eq!(request.bind.reuse_addr, reuse, "{url}");
+            assert!(!request.bind.reuse_port, "{url}");
+        }
+    }
+}
+
+#[test]
 fn unavailable_listener_reports_what_the_host_needs() {
     struct UnavailableFactory;
 
