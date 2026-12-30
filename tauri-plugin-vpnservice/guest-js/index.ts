@@ -20,6 +20,7 @@ export interface StartVpnRequest {
   dns?: string;
   disallowedApplications?: string[];
   mtu?: number;
+  allowIpv6?: boolean;
 }
 
 export interface VpnStatusResponse {
@@ -28,6 +29,7 @@ export interface VpnStatusResponse {
   ipv4Addrs?: string[];
   routes?: string[];
   dns?: string;
+  allowIpv6?: boolean;
 }
 
 export type VpnTileAction = 'start' | 'stop';

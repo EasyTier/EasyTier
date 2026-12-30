@@ -32,6 +32,7 @@ class StartVpnArgs {
     var dns: String? = null
     var disallowedApplications: Array<String> = emptyArray()
     var mtu: Int? = null
+    var allowIpv6: Boolean? = null
 }
 
 @TauriPlugin
@@ -142,6 +143,7 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 intent.putExtra(TauriVpnService.DNS, args.dns)
                 intent.putExtra(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
                 intent.putExtra(TauriVpnService.MTU, args.mtu)
+                intent.putExtra(TauriVpnService.ALLOW_IPV6, args.allowIpv6 ?: true)
 
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     activity.startForegroundService(intent)
@@ -172,6 +174,7 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("ipv4Addrs", JSONArray(TauriVpnService.ipv4Addrs))
         ret.put("routes", JSONArray(TauriVpnService.routes))
         ret.put("dns", TauriVpnService.dns)
+        ret.put("allowIpv6", TauriVpnService.allowIpv6)
         invoke.resolve(ret)
     }
 
