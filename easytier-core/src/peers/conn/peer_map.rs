@@ -159,6 +159,15 @@ impl PeerMap {
         DashSet::new()
     }
 
+    pub(crate) fn public_adjacency(&self, peer_id: PeerId) -> std::sync::Weak<()> {
+        // Keep the map entry pinned until the token is installed. Removal
+        // must invalidate it even if another task still owns the old Peer.
+        self.peer_map
+            .get(&peer_id)
+            .map(|peer| peer.public_adjacency())
+            .unwrap_or_default()
+    }
+
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
         peer_id == self.my_peer_id
             || self.peer_map.get(&peer_id).is_some_and(|peer| {
@@ -385,6 +394,9 @@ impl PeerMap {
 
     pub async fn close_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
         let remove_ret = self.peer_map.remove(&peer_id);
+        if let Some((_, peer)) = &remove_ret {
+            peer.invalidate_public_adjacency();
+        }
         shrink_dashmap(&self.peer_map, None);
 
         self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
@@ -423,6 +435,9 @@ impl PeerMap {
                 && current.pending_admissions.load(Ordering::Acquire) == 0
                 && !current.has_live_conns()
         });
+        if removed.is_some() {
+            peer.invalidate_public_adjacency();
+        }
         if removed.is_some() && peer.announced.load(Ordering::Acquire) {
             shrink_dashmap(&self.peer_map, None);
             self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
@@ -533,7 +548,7 @@ fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         packet::{FlowKey, PacketType},
@@ -569,7 +584,7 @@ mod tests {
         }
     }
 
-    async fn connection_pair() -> (PeerConn, PeerConn) {
+    pub(crate) async fn connection_pair() -> (PeerConn, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let mut client = PeerConn::new(1, admin_context(1), left, Arc::default());
         let mut server = PeerConn::new(2, admin_context(2), right, Arc::default());
@@ -582,7 +597,7 @@ mod tests {
         (client, server)
     }
 
-    async fn close_last_connection(peer: &Peer, conn_id: PeerConnId) {
+    pub(crate) async fn close_last_connection(peer: &Peer, conn_id: PeerConnId) {
         peer.close_peer_conn(&conn_id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while peer.has_live_conns() {
