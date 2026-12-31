@@ -61,6 +61,7 @@ pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
     result.dev_name = flags.dev_name;
+    result.dedicated_tun = flags.dedicated_tun;
     result.use_smoltcp = flags.use_smoltcp;
     result.disable_ipv6 = flags.enable_ipv6.map(|enabled| !enabled);
     result.enable_kcp_proxy = flags.enable_kcp_proxy;
@@ -532,6 +533,7 @@ impl NetworkConfigExt for NetworkConfig {
 
         cfg.patch_flags(FlagsPatch {
             dev_name: self.dev_name.clone(),
+            dedicated_tun: self.dedicated_tun,
             enable_ipv6: self.disable_ipv6.map(|disabled| !disabled),
             socket_mark: self.socket_mark,
             enable_encryption: self.disable_encryption.map(|disabled| !disabled),
@@ -956,6 +958,27 @@ records = [
         NetworkConfig {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dedicated_tun_preserves_named_device_and_flag_presence() {
+        for dedicated_tun in [None, Some(false), Some(true)] {
+            let input = NetworkConfig {
+                dev_name: Some("et-test".into()),
+                dedicated_tun,
+                ..standalone_config()
+            };
+            let config = input.gen_config().unwrap();
+            assert_eq!(
+                config.get_flags().dedicated_tun,
+                dedicated_tun.unwrap_or(false)
+            );
+            #[cfg(feature = "config-write")]
+            let config = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+            let output = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(output.dev_name, input.dev_name);
+            assert_eq!(output.dedicated_tun, dedicated_tun);
         }
     }
 

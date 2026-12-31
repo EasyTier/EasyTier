@@ -194,6 +194,36 @@ fn tun_ifindex(ns: &str, dev_name: &str) -> Option<u64> {
     links[0]["ifindex"].as_u64()
 }
 
+#[tokio::test]
+async fn named_tun_can_opt_out_of_sharing() {
+    let mut network = TestNetwork::new();
+    network.create_empty_namespace("named");
+    let ns = network.namespace("named");
+    for dedicated in [false, true] {
+        let runtime = SharedTestRuntime::new();
+        let dev = test_dev_name();
+        let config = test_config(
+            "named",
+            "named",
+            "named",
+            Some(ns),
+            Some(&dev),
+            "198.18.1.1/24",
+        );
+        if dedicated {
+            let mut flags = config.get_flags();
+            flags.dedicated_tun = true;
+            config.set_flags(flags);
+        }
+        let mut instance = runtime.instance(config);
+        instance.run().await.unwrap();
+        assert!(tun_ifindex(ns, &dev).is_some());
+        let shared = runtime.registry.lock().await.get_by_dev_name_for_test(&dev);
+        assert_eq!(shared.is_some(), !dedicated);
+        instance.clear_resources().await;
+    }
+}
+
 #[cfg(feature = "linux-netlink")]
 #[tokio::test]
 async fn missing_static_ipv4_is_restored_on_the_same_tun() {

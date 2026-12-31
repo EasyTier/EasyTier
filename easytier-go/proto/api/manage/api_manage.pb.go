@@ -211,6 +211,7 @@ type NetworkConfig struct {
 	EnableUdpFec     *bool                     `protobuf:"varint,78,opt,name=enable_udp_fec,json=enableUdpFec,proto3,oneof" json:"enable_udp_fec,omitempty"`
 	EnableUdpFecKcp  *bool                     `protobuf:"varint,79,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3,oneof" json:"enable_udp_fec_kcp,omitempty"`
 	EnableUdpFecQuic *bool                     `protobuf:"varint,80,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3,oneof" json:"enable_udp_fec_quic,omitempty"`
+	DedicatedTun     *bool                     `protobuf:"varint,81,opt,name=dedicated_tun,json=dedicatedTun,proto3,oneof" json:"dedicated_tun,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -786,6 +787,13 @@ func (x *NetworkConfig) GetEnableUdpFecKcp() bool {
 func (x *NetworkConfig) GetEnableUdpFecQuic() bool {
 	if x != nil && x.EnableUdpFecQuic != nil {
 		return *x.EnableUdpFecQuic
+	}
+	return false
+}
+
+func (x *NetworkConfig) GetDedicatedTun() bool {
+	if x != nil && x.DedicatedTun != nil {
+		return *x.DedicatedTun
 	}
 	return false
 }
@@ -2262,7 +2270,7 @@ var File_api_manage_proto protoreflect.FileDescriptor
 const file_api_manage_proto_rawDesc = "" +
 	"\n" +
 	"\x10api_manage.proto\x12\n" +
-	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\xe0'\n" +
+	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\x9c(\n" +
 	"\rNetworkConfig\x12$\n" +
 	"\vinstance_id\x18\x01 \x01(\tH\x00R\n" +
 	"instanceId\x88\x01\x01\x12\x17\n" +
@@ -2352,7 +2360,8 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x03dns\x18M \x01(\v2\x19.core_config.DnsConfigRawR\x03dns\x12)\n" +
 	"\x0eenable_udp_fec\x18N \x01(\bH>R\fenableUdpFec\x88\x01\x01\x120\n" +
 	"\x12enable_udp_fec_kcp\x18O \x01(\bH?R\x0fenableUdpFecKcp\x88\x01\x01\x122\n" +
-	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01B\x0e\n" +
+	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01\x12(\n" +
+	"\rdedicated_tun\x18Q \x01(\bHAR\fdedicatedTun\x88\x01\x01B\x0e\n" +
 	"\f_instance_idB\a\n" +
 	"\x05_dhcpB\x0f\n" +
 	"\r_virtual_ipv4B\x11\n" +
@@ -2417,7 +2426,8 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x0f_dhcp_ipv6_cidrB\x11\n" +
 	"\x0f_enable_udp_fecB\x15\n" +
 	"\x13_enable_udp_fec_kcpB\x16\n" +
-	"\x14_enable_udp_fec_quic\"\xa3\x02\n" +
+	"\x14_enable_udp_fec_quicB\x10\n" +
+	"\x0e_dedicated_tun\"\xa3\x02\n" +
 	"\x17ManagedCredentialConfig\x12#\n" +
 	"\rcredential_id\x18\x01 \x01(\tR\fcredentialId\x12+\n" +
 	"\x11credential_secret\x18\x02 \x01(\tR\x10credentialSecret\x12\x16\n" +
