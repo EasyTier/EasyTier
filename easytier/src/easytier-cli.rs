@@ -45,21 +45,23 @@ use easytier::{
             instance::{
                 AclManageRpc, AclManageRpcClientFactory, Connector, ConnectorManageRpc,
                 ConnectorManageRpcClientFactory, CredentialInfo, CredentialManageRpc,
-                CredentialManageRpcClientFactory, DumpRouteRequest, ForeignNetworkEntryPb,
-                GenerateCredentialRequest, GetAclStatsRequest, GetPrometheusStatsRequest,
-                GetStatsRequest, GetVpnPortalInfoRequest, GetWhitelistRequest,
-                GetWhitelistResponse, InstanceIdentifier, ListConnectorRequest,
-                ListCredentialsRequest, ListCredentialsResponse, ListForeignNetworkRequest,
-                ListGlobalForeignNetworkRequest, ListMappedListenerRequest, ListPeerRequest,
-                ListPeerResponse, ListPortForwardRequest, ListPortForwardResponse,
-                ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest,
-                ListRouteResponse, MappedListener, MappedListenerManageRpc,
-                MappedListenerManageRpcClientFactory, MetricSnapshot, NodeInfo, PeerInfo,
-                PeerManageRpc, PeerManageRpcClientFactory, PortForwardManageRpc,
-                PortForwardManageRpcClientFactory, RevokeCredentialRequest, Route as ApiRoute,
-                ShowNodeInfoRequest, StatsRpc, StatsRpcClientFactory, TcpProxyEntryState,
-                TcpProxyEntryTransportType, TcpProxyRpc, TcpProxyRpcClientFactory,
-                TrustedKeySourcePb, VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
+                CredentialManageRpcClientFactory, CredentialSourcePb, DumpRouteRequest,
+                ForeignNetworkEntryPb, GenerateCredentialRequest, GetAclStatsRequest,
+                GetPrometheusStatsRequest, GetStatsRequest, GetVpnPortalInfoRequest,
+                GetWhitelistRequest, GetWhitelistResponse, InstanceIdentifier,
+                ListConnectorRequest, ListCredentialsRequest, ListCredentialsResponse,
+                ListForeignNetworkRequest, ListGlobalForeignNetworkRequest,
+                ListMappedListenerRequest, ListPeerRequest, ListPeerResponse,
+                ListPortForwardRequest, ListPortForwardResponse, ListPublicIpv6InfoRequest,
+                ListPublicIpv6InfoResponse, ListRouteRequest, ListRouteResponse, MappedListener,
+                MappedListenerManageRpc, MappedListenerManageRpcClientFactory, MetricSnapshot,
+                NodeInfo, PeerInfo, PeerManageRpc, PeerManageRpcClientFactory,
+                PortForwardManageRpc, PortForwardManageRpcClientFactory,
+                RegisterPubkeyCredentialRequest, RenewPubkeyCredentialRequest,
+                RevokeCredentialRequest, Route as ApiRoute, ShowNodeInfoRequest, StatsRpc,
+                StatsRpcClientFactory, TcpProxyEntryState, TcpProxyEntryTransportType, TcpProxyRpc,
+                TcpProxyRpcClientFactory, TrustedKeySourcePb, VpnPortalInfo, VpnPortalRpc,
+                VpnPortalRpcClientFactory,
                 instance_identifier::{InstanceSelector, Selector},
                 list_global_foreign_network_response, list_peer_route_pair,
             },
@@ -556,6 +558,106 @@ enum CredentialSubCommand {
         )]
         reusable: bool,
     },
+    /// Register a public-key-only dynamic credential lease
+    RegisterPubkey {
+        #[arg(long, help = "caller-chosen credential ID")]
+        credential_id: String,
+        #[arg(long, help = "base64-encoded 32-byte X25519 public key")]
+        pubkey: String,
+        #[arg(
+            long,
+            conflicts_with = "ttl",
+            required_unless_present = "ttl",
+            help = "absolute expiry unix timestamp in seconds (must be > now and < i64::MAX; e.g. 253402300799)"
+        )]
+        expiry_unix: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with = "expiry_unix",
+            required_unless_present = "expiry_unix",
+            help = "TTL in seconds from now"
+        )]
+        ttl: Option<i64>,
+        #[arg(long, value_delimiter = ',', help = "ACL groups (comma-separated)")]
+        groups: Option<Vec<String>>,
+        #[arg(
+            long,
+            default_value = "false",
+            help = "allow relay through this credential node"
+        )]
+        allow_relay: bool,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "allowed proxy CIDRs (comma-separated)"
+        )]
+        allowed_proxy_cidrs: Option<Vec<String>>,
+        #[arg(
+            long,
+            action = ArgAction::Set,
+            default_value = "false",
+            value_parser = BoolishValueParser::new(),
+            help = "whether this credential may be reused by multiple peers concurrently"
+        )]
+        reusable: bool,
+    },
+    /// Renew an existing active public-key-only dynamic credential lease
+    RenewPubkey {
+        #[arg(long, help = "existing dynamic lease credential ID")]
+        credential_id: String,
+        #[arg(
+            long,
+            help = "base64-encoded 32-byte X25519 public key (must match active lease)"
+        )]
+        pubkey: String,
+        #[arg(
+            long,
+            conflicts_with = "ttl",
+            required_unless_present = "ttl",
+            help = "new absolute expiry unix timestamp in seconds (must be > now and < i64::MAX)"
+        )]
+        expiry_unix: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with = "expiry_unix",
+            required_unless_present = "expiry_unix",
+            help = "new TTL in seconds from now"
+        )]
+        ttl: Option<i64>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "ACL groups (comma-separated; omit to clear groups)"
+        )]
+        groups: Option<Vec<String>>,
+        #[arg(
+            long,
+            action = ArgAction::Set,
+            value_parser = BoolishValueParser::new(),
+            help = "override allow_relay (omit to preserve existing)"
+        )]
+        allow_relay: Option<bool>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            conflicts_with = "clear_allowed_proxy_cidrs",
+            help = "replace allowed proxy CIDRs (comma-separated; omit to preserve existing)"
+        )]
+        allowed_proxy_cidrs: Option<Vec<String>>,
+        #[arg(
+            long,
+            conflicts_with = "allowed_proxy_cidrs",
+            help = "clear allowed proxy CIDRs on the renewed lease"
+        )]
+        clear_allowed_proxy_cidrs: bool,
+        #[arg(
+            long,
+            action = ArgAction::Set,
+            value_parser = BoolishValueParser::new(),
+            help = "override whether this credential may be reused concurrently (omit to preserve existing)"
+        )]
+        reusable: Option<bool>,
+    },
     /// Revoke a credential by its ID
     Revoke {
         #[arg(help = "credential ID (UUID)")]
@@ -708,6 +810,109 @@ fn parse_vpn_portal_client_cidr(value: &str) -> anyhow::Result<cidr::Ipv4Inet> {
     value
         .parse::<cidr::Ipv4Inet>()
         .map_err(|error| anyhow::anyhow!("invalid client virtual IPv4 CIDR ({value}): {error}"))
+}
+
+fn decode_pubkey_arg(pubkey: &str) -> Result<Vec<u8>, Error> {
+    let decoded = BASE64_STANDARD
+        .decode(pubkey.trim())
+        .context("pubkey must be valid base64")?;
+    if decoded.len() != 32 {
+        anyhow::bail!(
+            "pubkey must decode to exactly 32 bytes, got {}",
+            decoded.len()
+        );
+    }
+    if decoded.iter().all(|&byte| byte == 0) {
+        anyhow::bail!("pubkey must not be all zeros");
+    }
+    Ok(decoded)
+}
+
+fn resolve_pubkey_expiry_unix(
+    expiry_unix: Option<i64>,
+    ttl: Option<i64>,
+    now_unix: i64,
+) -> Result<i64, Error> {
+    let resolved = match (expiry_unix, ttl) {
+        (Some(expiry), None) => expiry,
+        (None, Some(ttl)) => {
+            if ttl <= 0 {
+                anyhow::bail!("ttl must be positive");
+            }
+            now_unix
+                .checked_add(ttl)
+                .ok_or_else(|| anyhow::anyhow!("ttl overflows unix timestamp"))?
+        }
+        _ => anyhow::bail!("exactly one of --expiry-unix or --ttl must be specified"),
+    };
+    if resolved == i64::MAX {
+        anyhow::bail!("expiry_unix must be finite (< i64::MAX)");
+    }
+    if resolved <= now_unix {
+        anyhow::bail!("expiry_unix must be in the future");
+    }
+    Ok(resolved)
+}
+
+fn resolve_renew_allowed_proxy_cidrs(
+    allowed_proxy_cidrs: Option<Vec<String>>,
+    clear_allowed_proxy_cidrs: bool,
+) -> (bool, Vec<String>) {
+    if clear_allowed_proxy_cidrs {
+        (true, Vec::new())
+    } else if let Some(cidrs) = allowed_proxy_cidrs {
+        (true, cidrs)
+    } else {
+        (false, Vec::new())
+    }
+}
+
+fn format_credential_source(source: i32) -> &'static str {
+    match CredentialSourcePb::try_from(source) {
+        Ok(CredentialSourcePb::CredentialSourceLocalGenerated) => "local_generated",
+        Ok(CredentialSourcePb::CredentialSourceConfigManaged) => "config_managed",
+        Ok(CredentialSourcePb::CredentialSourceDynamicPubkeyLease) => "dynamic_pubkey_lease",
+        Ok(CredentialSourcePb::CredentialSourceUnspecified) | Err(_) => "unspecified",
+    }
+}
+
+fn format_credential_list(response: &ListCredentialsResponse, now_unix: i64) -> String {
+    if response.credentials.is_empty() {
+        return "No active credentials".to_owned();
+    }
+    use tabled::{builder::Builder, settings::Style};
+    let mut builder = Builder::default();
+    builder.push_record([
+        "ID",
+        "Source",
+        "Groups",
+        "Relay",
+        "Reusable",
+        "Expiry",
+        "Allowed CIDRs",
+    ]);
+    for cred in &response.credentials {
+        let remaining = cred.expiry_unix.saturating_sub(now_unix);
+        let expiry = if remaining > 0 {
+            format!("{}s remaining", remaining)
+        } else {
+            "expired".to_string()
+        };
+        builder.push_record([
+            &cred.credential_id[..],
+            format_credential_source(cred.source),
+            &cred.groups.join(","),
+            if cred.allow_relay { "yes" } else { "no" },
+            if cred.reusable.unwrap_or(true) {
+                "yes"
+            } else {
+                "no"
+            },
+            &expiry,
+            &cred.allowed_proxy_cidrs.join(","),
+        ]);
+    }
+    builder.build().with(Style::rounded()).to_string()
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1193,6 +1398,393 @@ records = [
         );
         assert!(data.credentials.is_empty());
         assert_eq!(format_credential_peers(&data), "No active credentials");
+    }
+
+    #[test]
+    fn credential_register_pubkey_command_parses_defaults_and_options() {
+        let pubkey_b64 = BASE64_STANDARD.encode([7u8; 32]);
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "credential",
+            "register-pubkey",
+            "--credential-id",
+            "lease-1",
+            "--pubkey",
+            &pubkey_b64,
+            "--ttl",
+            "3600",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Credential(CredentialArgs {
+                sub_command:
+                    CredentialSubCommand::RegisterPubkey {
+                        credential_id,
+                        pubkey,
+                        expiry_unix,
+                        ttl,
+                        groups,
+                        allow_relay,
+                        allowed_proxy_cidrs,
+                        reusable,
+                    },
+            }) => {
+                assert_eq!(credential_id, "lease-1");
+                assert_eq!(pubkey, pubkey_b64);
+                assert_eq!(expiry_unix, None);
+                assert_eq!(ttl, Some(3600));
+                assert_eq!(groups, None);
+                assert!(!allow_relay);
+                assert_eq!(allowed_proxy_cidrs, None);
+                assert!(!reusable);
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "credential",
+            "register-pubkey",
+            "--credential-id",
+            "lease-2",
+            "--pubkey",
+            &pubkey_b64,
+            "--expiry-unix",
+            "253402300799",
+            "--groups",
+            "dev,ops",
+            "--allow-relay",
+            "--allowed-proxy-cidrs",
+            "10.0.0.0/24,10.1.0.0/24",
+            "--reusable",
+            "true",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Credential(CredentialArgs {
+                sub_command:
+                    CredentialSubCommand::RegisterPubkey {
+                        credential_id,
+                        expiry_unix,
+                        ttl,
+                        groups,
+                        allow_relay,
+                        allowed_proxy_cidrs,
+                        reusable,
+                        ..
+                    },
+            }) => {
+                assert_eq!(credential_id, "lease-2");
+                assert_eq!(expiry_unix, Some(253_402_300_799));
+                assert_eq!(ttl, None);
+                assert_eq!(groups, Some(vec!["dev".to_owned(), "ops".to_owned()]));
+                assert!(allow_relay);
+                assert_eq!(
+                    allowed_proxy_cidrs,
+                    Some(vec!["10.0.0.0/24".to_owned(), "10.1.0.0/24".to_owned()])
+                );
+                assert!(reusable);
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        // Mutually exclusive --ttl and --expiry-unix, and at least one is required.
+        assert!(
+            Cli::try_parse_from([
+                "easytier-cli",
+                "credential",
+                "register-pubkey",
+                "--credential-id",
+                "lease-3",
+                "--pubkey",
+                &pubkey_b64,
+                "--ttl",
+                "60",
+                "--expiry-unix",
+                "1900000000",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "easytier-cli",
+                "credential",
+                "register-pubkey",
+                "--credential-id",
+                "lease-3",
+                "--pubkey",
+                &pubkey_b64,
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_renew_pubkey_command_parses_preserve_and_override_options() {
+        let pubkey_b64 = BASE64_STANDARD.encode([9u8; 32]);
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "credential",
+            "renew-pubkey",
+            "--credential-id",
+            "lease-1",
+            "--pubkey",
+            &pubkey_b64,
+            "--ttl",
+            "1800",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Credential(CredentialArgs {
+                sub_command:
+                    CredentialSubCommand::RenewPubkey {
+                        credential_id,
+                        pubkey,
+                        expiry_unix,
+                        ttl,
+                        groups,
+                        allow_relay,
+                        allowed_proxy_cidrs,
+                        clear_allowed_proxy_cidrs,
+                        reusable,
+                    },
+            }) => {
+                assert_eq!(credential_id, "lease-1");
+                assert_eq!(pubkey, pubkey_b64);
+                assert_eq!(expiry_unix, None);
+                assert_eq!(ttl, Some(1800));
+                assert_eq!(groups, None);
+                assert_eq!(allow_relay, None);
+                assert_eq!(allowed_proxy_cidrs, None);
+                assert!(!clear_allowed_proxy_cidrs);
+                assert_eq!(reusable, None);
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "credential",
+            "renew-pubkey",
+            "--credential-id",
+            "lease-1",
+            "--pubkey",
+            &pubkey_b64,
+            "--expiry-unix",
+            "1900000000",
+            "--groups",
+            "group-b",
+            "--allow-relay",
+            "true",
+            "--allowed-proxy-cidrs",
+            "10.2.0.0/24",
+            "--reusable",
+            "false",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Credential(CredentialArgs {
+                sub_command:
+                    CredentialSubCommand::RenewPubkey {
+                        expiry_unix,
+                        groups,
+                        allow_relay,
+                        allowed_proxy_cidrs,
+                        clear_allowed_proxy_cidrs,
+                        reusable,
+                        ..
+                    },
+            }) => {
+                assert_eq!(expiry_unix, Some(1_900_000_000));
+                assert_eq!(groups, Some(vec!["group-b".to_owned()]));
+                assert_eq!(allow_relay, Some(true));
+                assert_eq!(allowed_proxy_cidrs, Some(vec!["10.2.0.0/24".to_owned()]));
+                assert!(!clear_allowed_proxy_cidrs);
+                assert_eq!(reusable, Some(false));
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "credential",
+            "renew-pubkey",
+            "--credential-id",
+            "lease-1",
+            "--pubkey",
+            &pubkey_b64,
+            "--ttl",
+            "600",
+            "--clear-allowed-proxy-cidrs",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Credential(CredentialArgs {
+                sub_command:
+                    CredentialSubCommand::RenewPubkey {
+                        allowed_proxy_cidrs,
+                        clear_allowed_proxy_cidrs,
+                        ..
+                    },
+            }) => {
+                assert_eq!(allowed_proxy_cidrs, None);
+                assert!(clear_allowed_proxy_cidrs);
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        // Conflicts: --allowed-proxy-cidrs vs --clear-allowed-proxy-cidrs, --ttl vs --expiry-unix,
+        // and missing both --ttl and --expiry-unix.
+        assert!(
+            Cli::try_parse_from([
+                "easytier-cli",
+                "credential",
+                "renew-pubkey",
+                "--credential-id",
+                "lease-1",
+                "--pubkey",
+                &pubkey_b64,
+                "--ttl",
+                "60",
+                "--allowed-proxy-cidrs",
+                "10.0.0.0/24",
+                "--clear-allowed-proxy-cidrs",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "easytier-cli",
+                "credential",
+                "renew-pubkey",
+                "--credential-id",
+                "lease-1",
+                "--pubkey",
+                &pubkey_b64,
+                "--ttl",
+                "60",
+                "--expiry-unix",
+                "1900000000",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "easytier-cli",
+                "credential",
+                "renew-pubkey",
+                "--credential-id",
+                "lease-1",
+                "--pubkey",
+                &pubkey_b64,
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_pubkey_helpers_validate_pubkey_expiry_and_cidr_replace() {
+        let valid_key = [42u8; 32];
+        let valid_b64 = format!("  {}  ", BASE64_STANDARD.encode(valid_key));
+        assert_eq!(decode_pubkey_arg(&valid_b64).unwrap(), valid_key);
+        assert!(decode_pubkey_arg("not-base64!!!").is_err());
+        assert!(decode_pubkey_arg(&BASE64_STANDARD.encode([1u8; 31])).is_err());
+        assert!(decode_pubkey_arg(&BASE64_STANDARD.encode([1u8; 33])).is_err());
+        assert!(decode_pubkey_arg(&BASE64_STANDARD.encode([0u8; 32])).is_err());
+
+        let now = 1_700_000_000;
+        assert_eq!(
+            resolve_pubkey_expiry_unix(Some(now + 120), None, now).unwrap(),
+            now + 120
+        );
+        assert_eq!(
+            resolve_pubkey_expiry_unix(Some(253_402_300_799), None, now).unwrap(),
+            253_402_300_799
+        );
+        assert_eq!(
+            resolve_pubkey_expiry_unix(None, Some(300), now).unwrap(),
+            now + 300
+        );
+        assert!(resolve_pubkey_expiry_unix(Some(now), None, now).is_err());
+        assert!(resolve_pubkey_expiry_unix(Some(now - 1), None, now).is_err());
+        assert!(resolve_pubkey_expiry_unix(Some(i64::MAX), None, now).is_err());
+        assert!(resolve_pubkey_expiry_unix(None, Some(0), now).is_err());
+        assert!(resolve_pubkey_expiry_unix(None, Some(-5), now).is_err());
+        assert!(resolve_pubkey_expiry_unix(None, Some(i64::MAX), now).is_err());
+        assert!(resolve_pubkey_expiry_unix(None, Some(i64::MAX - now), now).is_err());
+
+        assert_eq!(
+            resolve_renew_allowed_proxy_cidrs(None, false),
+            (false, vec![])
+        );
+        assert_eq!(
+            resolve_renew_allowed_proxy_cidrs(None, true),
+            (true, vec![])
+        );
+        assert_eq!(
+            resolve_renew_allowed_proxy_cidrs(Some(vec!["10.0.0.0/24".to_owned()]), false),
+            (true, vec!["10.0.0.0/24".to_owned()])
+        );
+    }
+
+    #[test]
+    fn credential_list_formats_source_column() {
+        let now = 1_700_000_000;
+        assert_eq!(
+            format_credential_list(&ListCredentialsResponse::default(), now),
+            "No active credentials"
+        );
+        let response = ListCredentialsResponse {
+            credentials: vec![
+                CredentialInfo {
+                    credential_id: "c-local".to_owned(),
+                    groups: vec!["admins".to_owned()],
+                    allow_relay: true,
+                    expiry_unix: now + 60,
+                    allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
+                    reusable: Some(true),
+                    public_key_fingerprint: String::new(),
+                    source: CredentialSourcePb::CredentialSourceLocalGenerated as i32,
+                },
+                CredentialInfo {
+                    credential_id: "c-managed".to_owned(),
+                    groups: Vec::new(),
+                    allow_relay: false,
+                    expiry_unix: now + 120,
+                    allowed_proxy_cidrs: Vec::new(),
+                    reusable: Some(true),
+                    public_key_fingerprint: String::new(),
+                    source: CredentialSourcePb::CredentialSourceConfigManaged as i32,
+                },
+                CredentialInfo {
+                    credential_id: "c-lease".to_owned(),
+                    groups: vec!["dev".to_owned()],
+                    allow_relay: false,
+                    expiry_unix: now + 180,
+                    allowed_proxy_cidrs: Vec::new(),
+                    reusable: Some(false),
+                    public_key_fingerprint: String::new(),
+                    source: CredentialSourcePb::CredentialSourceDynamicPubkeyLease as i32,
+                },
+                CredentialInfo {
+                    credential_id: "c-legacy".to_owned(),
+                    groups: Vec::new(),
+                    allow_relay: false,
+                    expiry_unix: now - 5,
+                    allowed_proxy_cidrs: Vec::new(),
+                    reusable: None,
+                    public_key_fingerprint: String::new(),
+                    source: CredentialSourcePb::CredentialSourceUnspecified as i32,
+                },
+            ],
+        };
+        let table = format_credential_list(&response, now);
+        assert!(table.contains("Source"));
+        assert!(table.contains("local_generated"));
+        assert!(table.contains("config_managed"));
+        assert!(table.contains("dynamic_pubkey_lease"));
+        assert!(table.contains("unspecified"));
+        assert!(table.contains("expired"));
     }
 
     #[test]
@@ -3213,6 +3805,147 @@ impl<'a> CommandHandler<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_credential_register_pubkey(
+        &self,
+        credential_id: &str,
+        pubkey: &str,
+        expiry_unix: Option<i64>,
+        ttl: Option<i64>,
+        groups: Vec<String>,
+        allow_relay: bool,
+        allowed_proxy_cidrs: Vec<String>,
+        reusable: bool,
+    ) -> Result<(), Error> {
+        let credential_id = credential_id.trim().to_string();
+        if credential_id.is_empty() {
+            anyhow::bail!("credential_id must not be empty");
+        }
+        let public_key = decode_pubkey_arg(pubkey)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let resolved_expiry_unix = resolve_pubkey_expiry_unix(expiry_unix, ttl, now_unix)?;
+
+        let results = self
+            .collect_instance_results(|handler| {
+                let credential_id = credential_id.clone();
+                let public_key = public_key.clone();
+                let groups = groups.clone();
+                let allowed_proxy_cidrs = allowed_proxy_cidrs.clone();
+                Box::pin(async move {
+                    handler
+                        .get_credential_client()
+                        .await?
+                        .register_pubkey_credential(
+                            BaseController::default(),
+                            RegisterPubkeyCredentialRequest {
+                                credential_id,
+                                public_key,
+                                expiry_unix: resolved_expiry_unix,
+                                groups,
+                                allow_relay,
+                                allowed_proxy_cidrs,
+                                reusable: Some(reusable),
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.changed {
+                println!("Pubkey credential registered successfully:");
+            } else {
+                println!("Pubkey credential unchanged:");
+            }
+            println!("  credential_id: {}", credential_id);
+            println!("  expiry_unix:   {}", resolved_expiry_unix);
+            println!("  reusable:      {}", reusable);
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_credential_renew_pubkey(
+        &self,
+        credential_id: &str,
+        pubkey: &str,
+        expiry_unix: Option<i64>,
+        ttl: Option<i64>,
+        groups: Vec<String>,
+        allow_relay: Option<bool>,
+        allowed_proxy_cidrs: Option<Vec<String>>,
+        clear_allowed_proxy_cidrs: bool,
+        reusable: Option<bool>,
+    ) -> Result<(), Error> {
+        let credential_id = credential_id.trim().to_string();
+        if credential_id.is_empty() {
+            anyhow::bail!("credential_id must not be empty");
+        }
+        let public_key = decode_pubkey_arg(pubkey)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let resolved_expiry_unix = resolve_pubkey_expiry_unix(expiry_unix, ttl, now_unix)?;
+        let (replace_allowed_proxy_cidrs, resolved_cidrs) =
+            resolve_renew_allowed_proxy_cidrs(allowed_proxy_cidrs, clear_allowed_proxy_cidrs);
+
+        let results = self
+            .collect_instance_results(|handler| {
+                let credential_id = credential_id.clone();
+                let public_key = public_key.clone();
+                let groups = groups.clone();
+                let resolved_cidrs = resolved_cidrs.clone();
+                Box::pin(async move {
+                    handler
+                        .get_credential_client()
+                        .await?
+                        .renew_pubkey_credential(
+                            BaseController::default(),
+                            RenewPubkeyCredentialRequest {
+                                credential_id,
+                                public_key,
+                                expiry_unix: resolved_expiry_unix,
+                                groups,
+                                allow_relay,
+                                replace_allowed_proxy_cidrs,
+                                allowed_proxy_cidrs: resolved_cidrs,
+                                reusable,
+                                instance: Some(handler.instance_selector.clone()),
+                            },
+                        )
+                        .await
+                        .map_err(Into::into)
+                })
+            })
+            .await?;
+
+        if *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        self.print_results(&results, |response| {
+            if response.changed {
+                println!("Pubkey credential renewed successfully:");
+            } else {
+                println!("Pubkey credential unchanged:");
+            }
+            println!("  credential_id: {}", credential_id);
+            println!("  expiry_unix:   {}", resolved_expiry_unix);
+            Ok(())
+        })
+    }
+
     async fn handle_credential_revoke(&self, credential_id: &str) -> Result<(), Error> {
         let credential_id = credential_id.to_string();
         let results = self
@@ -3258,50 +3991,12 @@ impl<'a> CommandHandler<'a> {
             return self.print_json_results(results);
         }
 
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         self.print_results(&results, |response| {
-            if response.credentials.is_empty() {
-                println!("No active credentials");
-            } else {
-                use tabled::{builder::Builder, settings::Style};
-                let mut builder = Builder::default();
-                builder.push_record([
-                    "ID",
-                    "Groups",
-                    "Relay",
-                    "Reusable",
-                    "Expiry",
-                    "Allowed CIDRs",
-                ]);
-                for cred in &response.credentials {
-                    let expiry = {
-                        let secs = cred.expiry_unix;
-                        let remaining = secs
-                            - std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs() as i64;
-                        if remaining > 0 {
-                            format!("{}s remaining", remaining)
-                        } else {
-                            "expired".to_string()
-                        }
-                    };
-                    builder.push_record([
-                        &cred.credential_id[..],
-                        &cred.groups.join(","),
-                        if cred.allow_relay { "yes" } else { "no" },
-                        if cred.reusable.unwrap_or(true) {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        &expiry,
-                        &cred.allowed_proxy_cidrs.join(","),
-                    ]);
-                }
-                let table = builder.build().with(Style::rounded()).to_string();
-                println!("{}", table);
-            }
+            println!("{}", format_credential_list(response, now_unix));
             Ok(())
         })
     }
@@ -4351,6 +5046,54 @@ async fn main() -> Result<(), Error> {
                         groups.clone().unwrap_or_default(),
                         *allow_relay,
                         allowed_proxy_cidrs.clone().unwrap_or_default(),
+                        *reusable,
+                    )
+                    .await?;
+            }
+            CredentialSubCommand::RegisterPubkey {
+                credential_id,
+                pubkey,
+                expiry_unix,
+                ttl,
+                groups,
+                allow_relay,
+                allowed_proxy_cidrs,
+                reusable,
+            } => {
+                handler
+                    .handle_credential_register_pubkey(
+                        credential_id,
+                        pubkey,
+                        *expiry_unix,
+                        *ttl,
+                        groups.clone().unwrap_or_default(),
+                        *allow_relay,
+                        allowed_proxy_cidrs.clone().unwrap_or_default(),
+                        *reusable,
+                    )
+                    .await?;
+            }
+            CredentialSubCommand::RenewPubkey {
+                credential_id,
+                pubkey,
+                expiry_unix,
+                ttl,
+                groups,
+                allow_relay,
+                allowed_proxy_cidrs,
+                clear_allowed_proxy_cidrs,
+                reusable,
+            } => {
+                handler
+                    .handle_credential_renew_pubkey(
+                        credential_id,
+                        pubkey,
+                        *expiry_unix,
+                        *ttl,
+                        groups.clone().unwrap_or_default(),
+                        *allow_relay,
+                        allowed_proxy_cidrs.clone(),
+                        *clear_allowed_proxy_cidrs,
                         *reusable,
                     )
                     .await?;

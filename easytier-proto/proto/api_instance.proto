@@ -387,6 +387,46 @@ message UpsertCredentialResponse {
   bool changed = 1;
 }
 
+enum CredentialSourcePb {
+  CredentialSourceUnspecified = 0;
+  CredentialSourceLocalGenerated = 1;
+  CredentialSourceConfigManaged = 2;
+  CredentialSourceDynamicPubkeyLease = 3;
+}
+
+message RegisterPubkeyCredentialRequest {
+  string credential_id = 1;                // non-empty caller-chosen lease ID
+  bytes public_key = 2;                    // raw 32B non-zero X25519 pubkey (pbjson=base64)
+  int64 expiry_unix = 3;                   // required: > now && < i64::MAX (supports e.g. 253402300799)
+  repeated string groups = 4;
+  bool allow_relay = 5;
+  repeated string allowed_proxy_cidrs = 6;
+  optional bool reusable = 7;              // default false when omitted (legacy RPCs keep true)
+  InstanceIdentifier instance = 8;         // target network instance
+  // field 9 reserved for PR2: optional common.Ipv4Addr bound_ipv4 = 9;
+}
+
+message RegisterPubkeyCredentialResponse {
+  bool changed = 1;
+}
+
+message RenewPubkeyCredentialRequest {
+  string credential_id = 1;                // must match an existing active DynamicPubkeyLease
+  bytes public_key = 2;                    // raw 32B X25519 pubkey; must match existing active lease pubkey
+  int64 expiry_unix = 3;                   // required: > now && < i64::MAX (supports e.g. 253402300799)
+  repeated string groups = 4;
+  optional bool allow_relay = 5;           // omitted preserves existing allow_relay
+  bool replace_allowed_proxy_cidrs = 6;    // true replaces allowed_proxy_cidrs; false preserves existing
+  repeated string allowed_proxy_cidrs = 7;
+  optional bool reusable = 8;              // omitted preserves existing reusable
+  InstanceIdentifier instance = 9;         // target network instance
+  // field 10 reserved for PR2: optional common.Ipv4Addr bound_ipv4 = 10;
+}
+
+message RenewPubkeyCredentialResponse {
+  bool changed = 1;
+}
+
 message RevokeCredentialRequest {
   string credential_id = 1;
   InstanceIdentifier instance = 2;   // target network instance
@@ -408,6 +448,8 @@ message CredentialInfo {
   repeated string allowed_proxy_cidrs = 5;
   optional bool reusable = 6;
   string public_key_fingerprint = 7;
+  CredentialSourcePb source = 8;
+  // field 9 reserved for PR2: optional common.Ipv4Addr bound_ipv4 = 9;
 }
 
 message ListCredentialsResponse {
@@ -419,6 +461,8 @@ service CredentialManageRpc {
   rpc RevokeCredential(RevokeCredentialRequest) returns (RevokeCredentialResponse);
   rpc ListCredentials(ListCredentialsRequest) returns (ListCredentialsResponse);
   rpc UpsertCredential(UpsertCredentialRequest) returns (UpsertCredentialResponse);
+  rpc RegisterPubkeyCredential(RegisterPubkeyCredentialRequest) returns (RegisterPubkeyCredentialResponse);
+  rpc RenewPubkeyCredential(RenewPubkeyCredentialRequest) returns (RenewPubkeyCredentialResponse);
 }
 
 message PeerConnFecStats {
