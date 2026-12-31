@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
 use easytier_core::listener::{
@@ -10,18 +10,37 @@ use easytier_core::socket::SocketListener;
 use crate::common::netns::NetNS;
 use crate::socket::tcp::RuntimeTcpSocket;
 
-pub(crate) struct RuntimeExternalListenerFactory;
+type RuntimeAccepted = AcceptedTransport<RuntimeTcpSocket>;
 
-impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
-    for RuntimeExternalListenerFactory
-{
+/// Native external listeners: built-in `faketcp`/`unix`, plus one optional
+/// factory supplied by an external transport crate.
+#[derive(Default)]
+pub(crate) struct RuntimeExternalListenerFactory {
+    extra: Option<Arc<dyn ExternalListenerFactory<RuntimeAccepted>>>,
+}
+
+impl RuntimeExternalListenerFactory {
+    pub(crate) fn with_extra(extra: Arc<dyn ExternalListenerFactory<RuntimeAccepted>>) -> Self {
+        Self { extra: Some(extra) }
+    }
+
     #[allow(clippy::match_like_matches_macro)]
-    fn supports_scheme(&self, scheme: &str) -> bool {
+    fn builtin_supports(scheme: &str) -> bool {
         match scheme {
             "faketcp" => cfg!(feature = "faketcp") && self.unavailable_reason("faketcp").is_none(),
             "unix" => cfg!(unix),
             _ => false,
         }
+    }
+}
+
+impl ExternalListenerFactory<RuntimeAccepted> for RuntimeExternalListenerFactory {
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        Self::builtin_supports(scheme)
+            || self
+                .extra
+                .as_ref()
+                .is_some_and(|extra| extra.supports_scheme(scheme))
     }
 
     fn unavailable_reason(&self, scheme: &str) -> Option<String> {
@@ -35,7 +54,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     fn create(
         &self,
         request: ExternalListenerRequest,
-    ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
+    ) -> Box<dyn SocketListener<Accepted = RuntimeAccepted>> {
         match request.url.scheme() {
             #[cfg(feature = "faketcp")]
             "faketcp" => Box::new(RuntimeFakeTcpSocketListener::new(
@@ -44,7 +63,10 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
             )),
             #[cfg(unix)]
             "unix" => Box::new(RuntimeUnixStreamListener::new(request.url)),
-            scheme => unreachable!("core requested unsupported external listener: {scheme}"),
+            scheme => match &self.extra {
+                Some(extra) if extra.supports_scheme(scheme) => extra.create(request),
+                _ => unreachable!("core requested unsupported external listener: {scheme}"),
+            },
         }
     }
 }
@@ -176,9 +198,43 @@ impl SocketListener for RuntimeFakeTcpSocketListener {
 mod tests {
     use super::*;
 
+    struct MemExtFactory;
+
+    impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>> for MemExtFactory {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            scheme == "memext"
+        }
+
+        fn create(
+            &self,
+            request: ExternalListenerRequest,
+        ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
+            panic!("memext listener created for {}", request.url)
+        }
+    }
+
+    #[test]
+    fn extra_factory_adds_schemes_without_hiding_builtins() {
+        let factory = RuntimeExternalListenerFactory::with_extra(Arc::new(MemExtFactory));
+
+        assert!(factory.supports_scheme("memext"));
+        assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
+        assert!(!factory.supports_scheme("tcp"));
+    }
+
+    #[test]
+    #[should_panic(expected = "memext listener created for memext://local")]
+    fn extra_factory_creates_its_own_listeners() {
+        let factory = RuntimeExternalListenerFactory::with_extra(Arc::new(MemExtFactory));
+        let _ = factory.create(ExternalListenerRequest {
+            url: "memext://local".parse().unwrap(),
+            socket_context: Default::default(),
+        });
+    }
+
     #[test]
     fn external_listener_capabilities_follow_native_build() {
-        let factory = RuntimeExternalListenerFactory;
+        let factory = RuntimeExternalListenerFactory::default();
 
         assert_eq!(
             factory.supports_scheme("faketcp"),

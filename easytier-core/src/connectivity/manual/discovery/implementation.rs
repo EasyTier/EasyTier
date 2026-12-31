@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-use super::super::{ManualEndpointResolver, resolve_url_addrs, validate_manual_url};
+use super::super::{ManualEndpointResolver, resolve_url_addrs};
 use super::ManualEndpointDiscoveryConfig;
 
 const HTTP_DEFAULT_PORT: u16 = 80;
@@ -357,7 +357,6 @@ fn resolve_http_redirect(location: &str, base: &Url) -> anyhow::Result<ResolvedH
         .strip_prefix(&format!("{}://", url.scheme()))
         .filter(|rest| has_explicit_scheme_prefix(rest))
         .and_then(|rest| Url::parse(rest).ok())
-        .filter(|candidate| validate_manual_url(candidate).is_ok())
     {
         return Ok(ResolvedHttpEndpoint {
             url,
@@ -1178,7 +1177,10 @@ mod tests {
             },
         );
 
-        let endpoint = resolve_manual_endpoint(&resolver, "http://first.example/".parse().unwrap())
+        let endpoint =
+            resolve_manual_endpoint(&resolver, "http://first.example/".parse().unwrap(), |_| {
+                false
+            })
             .await
             .unwrap();
 
