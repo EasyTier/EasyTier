@@ -26,6 +26,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
             local_exit_node_fallback: cfg!(target_env = "ohos"),
         },
         force_exit_node: cfg!(target_env = "ohos"),
+        udp_device_binding_supported: crate::socket::udp::UDP_DEVICE_BINDING_SUPPORTED,
         allow_interface_bind: !cfg!(any(
             target_os = "android",
             target_os = "ios",
@@ -141,6 +142,43 @@ mod tests {
     use crate::common::global_ctx::tests::get_mock_global_ctx;
 
     use super::*;
+
+    #[test]
+    fn native_udp_device_setting_requires_the_platform_binding_implementation() {
+        let host = runtime_core_host_config();
+        let default = easytier_core::instance::CoreInstanceConfig::from_toml_with_host(
+            &TomlConfig::default(),
+            &host,
+        )
+        .unwrap();
+        assert!(
+            default
+                .connectivity
+                .direct
+                .udp_bind
+                .context
+                .udp_bind_device
+                .is_none()
+        );
+        let configured = TomlConfig::new_from_str("[flags]\nudp_bind_device='device0'\n").unwrap();
+        let result =
+            easytier_core::instance::CoreInstanceConfig::from_toml_with_host(&configured, &host);
+        if host.allow_interface_bind && crate::socket::udp::UDP_DEVICE_BINDING_SUPPORTED {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .connectivity
+                    .direct
+                    .udp_bind
+                    .context
+                    .udp_bind_device
+                    .as_deref(),
+                Some("device0")
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn native_host_config_contains_only_platform_policy() {

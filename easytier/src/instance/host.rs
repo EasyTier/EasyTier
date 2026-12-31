@@ -24,8 +24,12 @@ pub struct NativeInstanceEnvironment {
 
 impl NativeInstanceEnvironment {
     fn new(global_ctx: ArcGlobalCtx, runtime: Arc<NativeHostRuntime>) -> Self {
+        let flags = global_ctx.get_flags();
         let socket_context = SocketContext::default()
-            .with_socket_mark(global_ctx.get_flags().socket_mark)
+            .with_socket_mark(flags.socket_mark)
+            .with_udp_bind_device(
+                (!flags.udp_bind_device.is_empty()).then(|| flags.udp_bind_device.clone()),
+            )
             .with_netns(global_ctx.net_ns.name().map(NetNamespace::new));
         Self {
             global_ctx,
