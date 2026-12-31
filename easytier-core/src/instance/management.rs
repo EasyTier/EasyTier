@@ -9,7 +9,8 @@ use crate::{
     peers::{
         conn::peer_conn::PeerConnId,
         credential_manager::{
-            CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
+            CredentialCreateOptions, CredentialInfo, CredentialPubkeyRegisterOptions,
+            CredentialPubkeyRenewOptions, CredentialUpsertOptions, GeneratedCredential,
         },
         peer_manager::PeerSnapshot,
     },
@@ -197,6 +198,42 @@ where
             .peer_manager
             .credential_manager()
             .upsert_credential(options)
+            .map_err(anyhow::Error::msg)?;
+        if changed {
+            self.peer_manager.notify_credential_changed();
+        }
+        Ok(changed)
+    }
+
+    pub fn register_pubkey_credential(
+        &self,
+        options: CredentialPubkeyRegisterOptions,
+    ) -> anyhow::Result<bool> {
+        if !self.peer_manager.can_manage_credentials() {
+            anyhow::bail!("only admin nodes (with network_secret) can register pubkey credentials");
+        }
+        let changed = self
+            .peer_manager
+            .credential_manager()
+            .register_pubkey_credential(options)
+            .map_err(anyhow::Error::msg)?;
+        if changed {
+            self.peer_manager.notify_credential_changed();
+        }
+        Ok(changed)
+    }
+
+    pub fn renew_pubkey_credential(
+        &self,
+        options: CredentialPubkeyRenewOptions,
+    ) -> anyhow::Result<bool> {
+        if !self.peer_manager.can_manage_credentials() {
+            anyhow::bail!("only admin nodes (with network_secret) can renew pubkey credentials");
+        }
+        let changed = self
+            .peer_manager
+            .credential_manager()
+            .renew_pubkey_credential(options)
             .map_err(anyhow::Error::msg)?;
         if changed {
             self.peer_manager.notify_credential_changed();

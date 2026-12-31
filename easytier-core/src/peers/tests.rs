@@ -1150,3 +1150,6 @@ async fn client_only_sends_the_secret_digest_to_nodes_that_need_it() {
         assert_eq!(sent_digest, expected.map(|digest| digest.to_vec()));
     }
 }
+
+#[path = "pubkey_lease_contract_tests.rs"]
+mod pubkey_lease_contract_tests;

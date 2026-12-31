@@ -62,6 +62,7 @@ pub(crate) enum PeerContextEvent {
     PeerRemoved(PeerId),
     PeerConnAdded,
     PeerConnRemoved,
+    CredentialChanged,
 }
 
 pub(crate) type PeerContextEventSubscriber = tokio::sync::broadcast::Receiver<PeerContextEvent>;
@@ -1060,6 +1061,7 @@ impl PeerContext for CorePeerContext {
 
     fn issue_credential_changed(&self) {
         self.events.emit(CoreEvent::CredentialChanged);
+        let _ = self.peer_events.send(PeerContextEvent::CredentialChanged);
     }
 
     fn update_trusted_keys(&self, keys: TrustedKeyMap, network_name: &str) {
@@ -1500,6 +1502,7 @@ pub(crate) mod tests {
             Arc::new(()),
             test_core_context_adapters(events.clone()),
         );
+        let mut peer_events = context.subscribe_peer_events().unwrap();
         let public_key = vec![7; 32];
         let mut keys = TrustedKeyMap::new();
         keys.insert(
@@ -1516,6 +1519,14 @@ pub(crate) mod tests {
         assert!(context.is_pubkey_trusted(&public_key, "foreign"));
         assert_eq!(context.list_trusted_keys("foreign").len(), 1);
         assert!(events.credential_changed.load(Ordering::Acquire));
+        assert!(matches!(
+            events.events.lock().unwrap().as_slice(),
+            [CoreEvent::CredentialChanged]
+        ));
+        assert_eq!(
+            peer_events.try_recv().unwrap(),
+            PeerContextEvent::CredentialChanged
+        );
     }
 
     #[tokio::test]
@@ -1828,6 +1839,11 @@ pub(crate) mod tests {
         assert_eq!(
             events.recv().await.unwrap(),
             PeerContextEvent::PeerRemoved(7)
+        );
+        context.issue_credential_changed();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            PeerContextEvent::CredentialChanged
         );
     }
 

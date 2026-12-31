@@ -2928,7 +2928,10 @@ impl PeerRouteServiceImpl {
             .unwrap_or(false)
     }
 
-    fn handle_peer_context_event(&self, _event: &PeerContextEvent) {
+    fn handle_peer_context_event(&self, event: &PeerContextEvent) {
+        if matches!(event, PeerContextEvent::CredentialChanged) {
+            return;
+        }
         self.mark_interface_peers_dirty();
     }
 
@@ -7307,5 +7310,287 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[tokio::test]
+    async fn credential_changed_event_skips_mark_interface_peers_dirty() {
+        let service_impl = test_service_impl(1);
+        let peers = Arc::new(Mutex::new(vec![2, 3]));
+        let peer_identity_types = Arc::new(Mutex::new(HashMap::new()));
+        let list_peers_calls = Arc::new(AtomicU32::new(0));
+        let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
+        *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 1,
+            peers: peers.clone(),
+            peer_identity_types,
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
+        }));
+
+        let first: BTreeSet<_> = service_impl.list_peers_from_interface().await;
+        assert_eq!(first, BTreeSet::from([2, 3]));
+        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
+
+        *peers.lock() = vec![2, 4];
+        service_impl.handle_peer_context_event(&PeerContextEvent::CredentialChanged);
+
+        // Must NOT rescan interface peers because CredentialChanged skips mark_interface_peers_dirty.
+        let second: BTreeSet<_> = service_impl.list_peers_from_interface().await;
+        assert_eq!(second, BTreeSet::from([2, 3]));
+        assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn update_my_peer_info_routine_wakes_immediately_on_credential_changed() {
+        struct CredentialChangedTestContext {
+            network_identity: CoreNetworkIdentity,
+            proofs: Mutex<Vec<TrustedCredentialPubkeyProof>>,
+            peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
+        }
+
+        impl PeerContext for CredentialChangedTestContext {
+            fn network_identity(&self) -> CoreNetworkIdentity {
+                self.network_identity.clone()
+            }
+
+            fn trusted_credential_pubkeys(
+                &self,
+                _network_secret: &str,
+            ) -> Vec<TrustedCredentialPubkeyProof> {
+                self.proofs.lock().clone()
+            }
+
+            fn subscribe_peer_events(
+                &self,
+            ) -> Option<crate::peers::context::PeerContextEventSubscriber> {
+                Some(self.peer_events.subscribe())
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let context = Arc::new(CredentialChangedTestContext {
+            network_identity: CoreNetworkIdentity::new(
+                "test-net".to_owned(),
+                "test-secret".to_owned(),
+            ),
+            proofs: Mutex::new(Vec::new()),
+            peer_events: tx.clone(),
+        });
+
+        let service_impl = Arc::new(PeerRouteServiceImpl::new(1, context.clone()));
+        let interface = CountingInterface::with_admin_peer(1, 2);
+        let list_peers_calls = interface.list_peers_calls.clone();
+        *service_impl.interface.lock().await = Some(Box::new(interface));
+
+        let (client_rpc, _server_rpc) = paired_peer_rpc();
+        let session_mgr = RouteSessionManager::new(service_impl.clone(), client_rpc);
+        let mut sync_rx = session_mgr.sync_now_broadcast.subscribe();
+
+        let task = tokio::spawn(PeerRoute::update_my_peer_info_routine(
+            service_impl.clone(),
+            session_mgr.clone(),
+        ));
+
+        // Wait for the initial update_my_infos() + sync_now().
+        tokio::time::timeout(Duration::from_secs(2), sync_rx.recv())
+            .await
+            .expect("initial sync_now timed out")
+            .expect("sync_now channel closed");
+
+        let initial_route_info_version = service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&1)
+            .unwrap()
+            .version;
+        let initial_synced_version = service_impl.synced_route_info.version.get();
+        let initial_list_calls = list_peers_calls.load(Ordering::Relaxed);
+        assert_eq!(initial_list_calls, 1);
+
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let cred_pubkey = vec![9u8; 32];
+        context
+            .proofs
+            .lock()
+            .push(TrustedCredentialPubkeyProof::new_signed(
+                TrustedCredentialPubkey {
+                    pubkey: cred_pubkey.clone(),
+                    groups: vec!["dev".to_owned()],
+                    allow_relay: true,
+                    allowed_proxy_cidrs: vec![],
+                    expiry_unix: now + 600,
+                    reusable: Some(false),
+                },
+                "test-secret",
+            ));
+
+        // Trigger immediate wake via PeerContextEvent::CredentialChanged.
+        tx.send(PeerContextEvent::CredentialChanged).unwrap();
+
+        tokio::time::timeout(Duration::from_millis(400), sync_rx.recv())
+            .await
+            .expect("update_my_peer_info_routine did not wake immediately on CredentialChanged")
+            .expect("sync_now channel closed");
+
+        let updated_route_info_version = service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&1)
+            .unwrap()
+            .version;
+        let updated_synced_version = service_impl.synced_route_info.version.get();
+        assert!(
+            updated_route_info_version > initial_route_info_version,
+            "RoutePeerInfo.version did not bump"
+        );
+        assert!(
+            updated_synced_version > initial_synced_version,
+            "SyncedRouteInfo.version did not bump"
+        );
+        assert_eq!(
+            list_peers_calls.load(Ordering::Relaxed),
+            initial_list_calls,
+            "CredentialChanged must skip mark_interface_peers_dirty"
+        );
+        assert!(
+            service_impl
+                .synced_route_info
+                .get_credential_info_by_pubkey(&cred_pubkey)
+                .is_some(),
+            "refresh_credential_trusts_and_disconnect must ingest new credential"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn extending_expiry_unix_for_valid_pubkey_never_closes_peer() {
+        struct RecordingCloseInterface {
+            closed: Arc<Mutex<Vec<PeerId>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl RouteInterface for RecordingCloseInterface {
+            async fn list_peers(&self) -> Vec<PeerId> {
+                vec![2]
+            }
+            fn my_peer_id(&self) -> PeerId {
+                1
+            }
+            async fn close_peer(&self, peer_id: PeerId) {
+                self.closed.lock().push(peer_id);
+            }
+        }
+
+        let context = Arc::new(NoopPeerContext::new(CoreNetworkIdentity::new(
+            "test-net".to_owned(),
+            "test-secret".to_owned(),
+        )));
+        let service_impl = PeerRouteServiceImpl::new(1, context);
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        *service_impl.interface.lock().await = Some(Box::new(RecordingCloseInterface {
+            closed: closed.clone(),
+        }));
+
+        let cred_pubkey = vec![7u8; 32];
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let make_admin = |version: u32, expiry_unix: i64, groups: Vec<&str>| RoutePeerInfo {
+            peer_id: 1,
+            version,
+            noise_static_pubkey: vec![1u8; 32],
+            trusted_credential_pubkeys: vec![TrustedCredentialPubkeyProof::new_signed(
+                TrustedCredentialPubkey {
+                    pubkey: cred_pubkey.clone(),
+                    groups: groups.into_iter().map(str::to_owned).collect(),
+                    allow_relay: true,
+                    allowed_proxy_cidrs: vec![],
+                    expiry_unix,
+                    reusable: Some(false),
+                },
+                "test-secret",
+            )],
+            ..Default::default()
+        };
+        let cred_peer = RoutePeerInfo {
+            peer_id: 2,
+            version: 1,
+            noise_static_pubkey: cred_pubkey.clone(),
+            feature_flag: Some(PeerFeatureFlag {
+                is_credential_peer: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        {
+            let mut peer_infos = service_impl.synced_route_info.peer_infos.write();
+            peer_infos.insert(1, make_admin(1, now + 600, vec!["dev", "admin"]));
+            peer_infos.insert(2, cred_peer);
+        }
+        assert!(
+            !service_impl
+                .refresh_credential_trusts_and_disconnect()
+                .await
+        );
+        assert!(closed.lock().is_empty());
+
+        // Extend expiry_unix and update groups in-place: peer must NOT be closed.
+        let extended_expiry = now + 3600;
+        {
+            let mut peer_infos = service_impl.synced_route_info.peer_infos.write();
+            peer_infos.insert(1, make_admin(2, extended_expiry, vec!["dev"]));
+        }
+        assert!(
+            !service_impl
+                .refresh_credential_trusts_and_disconnect()
+                .await
+        );
+        assert!(closed.lock().is_empty());
+        assert_eq!(
+            service_impl
+                .synced_route_info
+                .get_credential_info_by_pubkey(&cred_pubkey)
+                .unwrap()
+                .expiry_unix,
+            extended_expiry
+        );
+        assert_eq!(
+            service_impl
+                .synced_route_info
+                .group_trust_map_cache
+                .get(&2)
+                .unwrap()
+                .as_slice(),
+            &["dev".to_owned()]
+        );
+
+        // Sanity check: revoking the credential completely DOES close peer 2.
+        {
+            let mut peer_infos = service_impl.synced_route_info.peer_infos.write();
+            peer_infos.insert(
+                1,
+                RoutePeerInfo {
+                    peer_id: 1,
+                    version: 3,
+                    noise_static_pubkey: vec![1u8; 32],
+                    trusted_credential_pubkeys: vec![],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            service_impl
+                .refresh_credential_trusts_and_disconnect()
+                .await
+        );
+        assert_eq!(*closed.lock(), vec![2]);
     }
 }

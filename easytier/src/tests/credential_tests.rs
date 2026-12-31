@@ -5,13 +5,24 @@
 //! - Credential nodes use X25519 keypairs to authenticate without network_secret
 //! - Credentials can be revoked and propagate across the network
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use easytier_core::{
     foundation::stats::{LabelSet, LabelType, MetricName},
-    peers::credential_manager::CredentialCreateOptions,
+    peers::credential_manager::{
+        CredentialCreateOptions, CredentialInfo, CredentialPubkeyRegisterOptions,
+        CredentialPubkeyRenewOptions, CredentialSource, CredentialUpsertOptions,
+    },
     process_runtime::CoreProcessRuntime,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(feature = "wireguard")]
 use crate::{
@@ -21,16 +32,24 @@ use crate::{
 };
 use crate::{
     common::{
-        config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
+        config::{
+            ConfigLoader, ManagedCredentialConfig as TomlManagedCredentialConfig, NetworkIdentity,
+            PeerConfig, TomlConfigLoader,
+        },
         global_ctx::GlobalCtxEvent,
+        netns::NetNS,
     },
     instance::test_instance::TestInstance as Instance,
-    proto::api::config::InstanceConfigPatch,
+    proto::{
+        acl::{Acl, AclV1, Action, Chain, ChainType, Protocol, Rule},
+        api::{
+            config::InstanceConfigPatch,
+            manage::{ManagedCredentialConfig as ManagedCredentialConfigPb, ManagedCredentialSet},
+        },
+    },
     tests::three_node::{generate_secure_mode_config, generate_secure_mode_config_with_key},
-    tunnel::common::tests::wait_for_condition,
+    tunnel::common::tests::{wait_for_condition, wait_for_condition_named},
 };
-#[cfg(feature = "wireguard")]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[cfg(feature = "wireguard")]
 use defguard_wireguard_rs::key::Key;
 #[cfg(feature = "wireguard")]
@@ -248,8 +267,6 @@ fn prepare_credential_network() -> TestNetwork {
 }
 
 fn credential_private_key_from_secret(credential_secret: &str) -> x25519_dalek::StaticSecret {
-    use base64::Engine as _;
-
     let privkey_bytes: [u8; 32] = base64::prelude::BASE64_STANDARD
         .decode(credential_secret)
         .unwrap()
@@ -550,7 +567,6 @@ async fn wait_foreign_network_count(inst: &Instance, expected: usize, timeout: D
 #[case("tcp")]
 #[case("udp")]
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
     #[case] admin_listener_scheme: &str,
 ) {
@@ -703,7 +719,6 @@ async fn credential_peers_p2p_to_need_p2p_admin_through_public_server(
 
 #[cfg(feature = "wireguard")]
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1028,7 +1043,6 @@ async fn wait_credential_routes_on_admins(
 #[case(false)]
 #[case(true)]
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_basic_connectivity(#[case] pin_admin: bool) {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1133,7 +1147,6 @@ async fn credential_basic_connectivity(#[case] pin_admin: bool) {
 
 /// A credential node must reject an admin whose Noise key does not match its pin.
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_rejects_incorrect_admin_pin() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1205,7 +1218,6 @@ async fn credential_rejects_incorrect_admin_pin() {
 #[case(true)]
 #[case(false)]
 #[tokio::test]
-#[serial_test::serial]
 async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1502,7 +1514,6 @@ async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
 /// grows from two to three hops when both admins suppress their direct target
 /// edge. Each admin must still retain its own direct fallback route.
 #[tokio::test]
-#[serial_test::serial]
 async fn prefer_peer_relay_uses_forwarded_coverage_across_two_admins() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1882,7 +1893,6 @@ async fn prefer_peer_relay_uses_forwarded_coverage_across_two_admins() {
 /// Topology: Admin ← Credential_A, Admin ← Credential_B
 /// Verifies that multiple credential nodes can connect to the same admin
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_two_credentials_communicate_tcp() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -1959,7 +1969,6 @@ async fn credential_two_credentials_communicate_tcp() {
 /// Topology: Admin ← Credential
 /// Verifies that when credential is revoked, it's removed from admin's route table
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_revocation_propagates() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -2085,7 +2094,6 @@ async fn credential_revocation_propagates() {
 
 /// Test: A non-reusable credential only allows one peer at a time.
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_non_reusable_allows_only_one_peer() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -2259,7 +2267,6 @@ async fn credential_non_reusable_allows_only_one_peer() {
 /// Topology: Admin
 /// Verifies that credential nodes with unknown/random keys cannot connect
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_unknown_rejected() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -2327,7 +2334,6 @@ async fn credential_unknown_rejected() {
 /// network's route domain.
 #[rstest::rstest]
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_unknown_via_shared_rejected(#[values(true, false)] test_revoke: bool) {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -2509,7 +2515,6 @@ async fn credential_unknown_via_shared_rejected(#[values(true, false)] test_revo
 
 #[rstest::rstest]
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_admin_shared_admin_credential_connectivity(
     #[values(true, false)] connect_to_admin: bool,
 ) {
@@ -2642,7 +2647,6 @@ async fn credential_admin_shared_admin_credential_connectivity(
 }
 
 #[tokio::test]
-#[serial_test::serial]
 async fn credential_non_reusable_across_two_admins_allows_only_one_peer() {
     let network = prepare_credential_network();
     let process_runtime = CoreProcessRuntime::new();
@@ -2870,4 +2874,2023 @@ async fn credential_non_reusable_across_two_admins_allows_only_one_peer() {
         ])
         .await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// PR1: Dynamic pubkey leases, stateful ACL group revocation, and storage
+// contract integration tests.
+// ---------------------------------------------------------------------------
+
+const PUBKEY_TEST_MANAGER_IPV4: &str = "10.144.144.1";
+const PUBKEY_TEST_PEER_IPV4: &str = "10.144.144.2";
+const PUBKEY_TEST_CLIENT_IPV4: &str = "10.144.144.3";
+const ECHO_LISTEN_PORT: u16 = 22222;
+const ECHO_SERVER_ADDRESS: &str = "10.144.144.2:22222";
+const ECHO_PAYLOAD_LEN: usize = 16;
+const SMOOTH_RENEWAL_INITIAL_TTL_SECS: i64 = 8;
+const SMOOTH_RENEWAL_RENEWED_TTL_SECS: i64 = 60;
+const SMOOTH_RENEWAL_POST_EXPIRY_SECS: i64 = 2;
+const FAR_FUTURE_SAFE_EXPIRY_UNIX: i64 = 253_402_300_799;
+const CLIENT_PROBE_FRAME_PREFIX: &[u8; 4] = b"CLNT";
+const SERVER_PUSH_FRAME_PREFIX: &[u8; 4] = b"PUSH";
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after the unix epoch")
+        .as_secs() as i64
+}
+
+fn random_x25519_secret() -> x25519_dalek::StaticSecret {
+    x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng)
+}
+
+fn x25519_public_key_bytes(private: &x25519_dalek::StaticSecret) -> [u8; 32] {
+    *x25519_dalek::PublicKey::from(private).as_bytes()
+}
+
+fn random_public_key() -> [u8; 32] {
+    x25519_public_key_bytes(&random_x25519_secret())
+}
+
+fn register_dynamic_pubkey_lease(
+    inst: &Instance,
+    lease_id: &str,
+    public_key: [u8; 32],
+    groups: Vec<String>,
+    expiry_unix: i64,
+) -> anyhow::Result<bool> {
+    inst.get_core_instance()
+        .register_pubkey_credential(CredentialPubkeyRegisterOptions {
+            credential_id: lease_id.to_string(),
+            public_key,
+            groups,
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            expiry_unix,
+            reusable: false,
+        })
+}
+
+fn renew_dynamic_pubkey_lease(
+    inst: &Instance,
+    lease_id: &str,
+    public_key: [u8; 32],
+    groups: Vec<String>,
+    expiry_unix: i64,
+) -> anyhow::Result<bool> {
+    inst.get_core_instance()
+        .renew_pubkey_credential(CredentialPubkeyRenewOptions {
+            credential_id: lease_id.to_string(),
+            public_key,
+            groups,
+            allow_relay: None,
+            allowed_proxy_cidrs: None,
+            expiry_unix,
+            reusable: None,
+        })
+}
+
+fn credential_snapshot(inst: &Instance, credential_id: &str) -> Option<CredentialInfo> {
+    inst.get_core_instance()
+        .credential_snapshots()
+        .into_iter()
+        .find(|info| info.credential_id == credential_id)
+}
+
+fn managed_credential_entry(
+    credential_id: &str,
+    secret_bytes: [u8; 32],
+    groups: Vec<String>,
+    expiry_unix: i64,
+) -> TomlManagedCredentialConfig {
+    TomlManagedCredentialConfig {
+        credential_id: credential_id.to_string(),
+        credential_secret: BASE64_STANDARD.encode(secret_bytes),
+        groups,
+        allow_relay: false,
+        allowed_proxy_cidrs: Vec::new(),
+        expiry_unix,
+        reusable: true,
+    }
+}
+
+fn managed_credential_patch_entry(
+    credential_id: &str,
+    credential_secret: String,
+    groups: Vec<String>,
+    expiry_unix: i64,
+) -> ManagedCredentialConfigPb {
+    ManagedCredentialConfigPb {
+        credential_id: credential_id.to_string(),
+        credential_secret,
+        groups,
+        allow_relay: false,
+        allowed_proxy_cidrs: Vec::new(),
+        expiry_unix,
+        reusable: Some(true),
+    }
+}
+
+fn managed_credentials_patch(entries: Vec<ManagedCredentialConfigPb>) -> InstanceConfigPatch {
+    InstanceConfigPatch {
+        managed_credentials: Some(ManagedCredentialSet { entries }),
+        ..Default::default()
+    }
+}
+
+async fn start_admin_pair(
+    network: &TestNetwork,
+    process_runtime: Arc<CoreProcessRuntime>,
+    peer_acl: Option<Acl>,
+) -> (Instance, Instance) {
+    let manager_config = create_admin_config(
+        "manager",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    let mut manager = Instance::new_with_process_runtime(manager_config, process_runtime.clone());
+    manager.run().await.unwrap();
+
+    let peer_config = create_admin_config(
+        "peer",
+        Some(network.namespace("ns_c1")),
+        PUBKEY_TEST_PEER_IPV4,
+        "fd00::2/64",
+    );
+    if let Some(acl) = peer_acl {
+        peer_config.set_acl(Some(acl));
+    }
+    let mut peer = Instance::new_with_process_runtime(peer_config, process_runtime);
+    peer.run().await.unwrap();
+
+    peer.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+    wait_direct_peer(
+        &peer,
+        manager.peer_id(),
+        Duration::from_secs(10),
+        "peer -> manager",
+    )
+    .await;
+    (manager, peer)
+}
+
+async fn start_pubkey_credential_client(
+    manager: &Instance,
+    network: &TestNetwork,
+    process_runtime: Arc<CoreProcessRuntime>,
+    private_key: &x25519_dalek::StaticSecret,
+) -> Instance {
+    let network_name = manager
+        .get_global_ctx()
+        .get_network_identity()
+        .network_name
+        .clone();
+    let client_config = build_credential_config(
+        network_name,
+        private_key,
+        "credential-client",
+        Some(network.namespace("ns_c2")),
+        PUBKEY_TEST_CLIENT_IPV4,
+        "fd00::3/64",
+    );
+    let mut client = Instance::new_with_process_runtime(client_config, process_runtime);
+    client.run().await.unwrap();
+    client.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+    client
+}
+
+async fn wait_for_pubkey_credential_route(
+    inst: &Instance,
+    target_peer_id: u32,
+    timeout: Duration,
+    label: &str,
+) {
+    wait_for_condition_named(
+        || async {
+            inst.get_core_instance()
+                .route_snapshots()
+                .await
+                .iter()
+                .any(|route| route.peer_id == target_peer_id)
+        },
+        timeout,
+        label,
+    )
+    .await;
+}
+
+async fn wait_for_pubkey_credential_mesh(
+    network: &TestNetwork,
+    manager: &Instance,
+    peer: &Instance,
+    client: &Instance,
+) {
+    wait_direct_peer(
+        client,
+        manager.peer_id(),
+        Duration::from_secs(10),
+        "credential client -> manager",
+    )
+    .await;
+    let client_peer_id = client.peer_id();
+    let peer_peer_id = peer.peer_id();
+    wait_for_pubkey_credential_route(
+        client,
+        peer_peer_id,
+        Duration::from_secs(10),
+        "client route to peer",
+    )
+    .await;
+    wait_for_pubkey_credential_route(
+        peer,
+        client_peer_id,
+        Duration::from_secs(10),
+        "peer route to client",
+    )
+    .await;
+    wait_for_pubkey_credential_route(
+        manager,
+        client_peer_id,
+        Duration::from_secs(10),
+        "manager route to client",
+    )
+    .await;
+    // The client -> peer ping proves both route directions are usable; on the
+    // ACL topology it also proves the client's initial group membership is
+    // effective because the peer's inbound chain defaults to Drop.
+    wait_ping_reachability(
+        network.namespace("ns_c2"),
+        PUBKEY_TEST_PEER_IPV4,
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+fn spawn_tcp_echo_server(
+    namespace: String,
+    port: u16,
+    echoed_packets: Arc<AtomicU64>,
+    ready: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let net_ns = NetNS::new(Some(namespace));
+        let listener = net_ns
+            .run_async(|| async {
+                tokio::net::TcpListener::bind(("0.0.0.0", port))
+                    .await
+                    .expect("peer tcp echo listener should bind inside its namespace")
+            })
+            .await;
+        ready.store(true, Ordering::SeqCst);
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let echoed_packets = echoed_packets.clone();
+            tokio::spawn(async move {
+                let mut payload = [0u8; ECHO_PAYLOAD_LEN];
+                loop {
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    echoed_packets.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    })
+}
+
+async fn wait_for_echo_listener_ready(ready: &AtomicBool, timeout: Duration) {
+    wait_for_condition_named(
+        || async { ready.load(Ordering::SeqCst) },
+        timeout,
+        "peer tcp echo listener ready",
+    )
+    .await;
+}
+
+async fn connect_echo_stream_from_client_ns(network: &TestNetwork) -> tokio::net::TcpStream {
+    let client_net_ns = NetNS::new(Some(network.namespace("ns_c2").to_string()));
+    client_net_ns
+        .run_async(|| async {
+            tokio::net::TcpStream::connect(ECHO_SERVER_ADDRESS)
+                .await
+                .expect("credential client should connect to peer echo server")
+        })
+        .await
+}
+
+#[derive(Debug)]
+enum EchoProbeError {
+    Timeout,
+    Other(#[allow(dead_code)] String),
+}
+
+async fn tcp_echo_roundtrip(
+    stream: &mut tokio::net::TcpStream,
+    seq: u64,
+    read_timeout: Duration,
+) -> Result<(), EchoProbeError> {
+    let mut payload = [0u8; ECHO_PAYLOAD_LEN];
+    payload[..8].copy_from_slice(&seq.to_be_bytes());
+    payload[8..].copy_from_slice(b"ws1test\0");
+    if let Err(error) = stream.write_all(&payload).await {
+        return Err(EchoProbeError::Other(format!(
+            "echo write failed for seq {seq}: {error}"
+        )));
+    }
+    let mut echoed = [0u8; ECHO_PAYLOAD_LEN];
+    match tokio::time::timeout(read_timeout, stream.read_exact(&mut echoed)).await {
+        Err(_) => Err(EchoProbeError::Timeout),
+        Ok(Err(error)) => Err(EchoProbeError::Other(format!(
+            "echo read failed for seq {seq}: {error}"
+        ))),
+        Ok(Ok(_)) => {
+            if echoed == payload {
+                Ok(())
+            } else {
+                Err(EchoProbeError::Other(format!(
+                    "echo payload mismatch for seq {seq}: got {echoed:?}"
+                )))
+            }
+        }
+    }
+}
+
+fn stateful_group_a_inbound_acl() -> Acl {
+    Acl {
+        acl_v1: Some(AclV1 {
+            chains: vec![Chain {
+                name: "allow_group_a_stateful".to_string(),
+                chain_type: ChainType::Inbound as i32,
+                enabled: true,
+                default_action: Action::Drop as i32,
+                rules: vec![Rule {
+                    name: "allow_group_a_stateful".to_string(),
+                    priority: 100,
+                    enabled: true,
+                    action: Action::Allow as i32,
+                    protocol: Protocol::Any as i32,
+                    source_groups: vec!["group-a".to_string()],
+                    stateful: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    }
+}
+
+async fn direct_peer_conn_fingerprint(inst: &Instance, peer_id: u32) -> String {
+    inst.get_core_instance()
+        .peer_snapshots()
+        .await
+        .into_iter()
+        .find(|peer| peer.peer_id == peer_id)
+        .map(|peer| {
+            let mut conn_ids = peer
+                .directly_connected_conns
+                .iter()
+                .map(|conn_id| format!("{conn_id:?}"))
+                .collect::<Vec<_>>();
+            conn_ids.sort();
+            conn_ids.join(",")
+        })
+        .unwrap_or_default()
+}
+
+fn group_trust_map_section(dump: &str) -> &str {
+    let Some(key_index) = dump.find("group_trust_map:") else {
+        return "";
+    };
+    let rest = &dump[key_index..];
+    let Some(open_index) = rest.find('{') else {
+        return "";
+    };
+    let from_open = &rest[open_index..];
+    let mut depth = 0i32;
+    for (index, ch) in from_open.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &from_open[..=index];
+                }
+            }
+            _ => {}
+        }
+    }
+    from_open
+}
+
+fn group_trust_map_has_group(dump: &str, group: &str) -> bool {
+    group_trust_map_section(dump).contains(&format!("\"{group}\""))
+}
+
+async fn wait_for_group_trust_state(
+    peer: &Instance,
+    group: &str,
+    expected_present: bool,
+    timeout: Duration,
+    label: &str,
+) {
+    wait_for_condition_named(
+        || async {
+            let dump = peer.get_core_instance().dump_route().await;
+            group_trust_map_has_group(&dump, group) == expected_present
+        },
+        timeout,
+        label,
+    )
+    .await;
+}
+
+#[derive(Default)]
+struct ProbeServerCounters {
+    accepted_conns: AtomicU64,
+    received_frames: AtomicU64,
+    echo_replies_sent: AtomicU64,
+    pushes_sent: AtomicU64,
+}
+
+#[derive(Default)]
+struct ProbeClientCounters {
+    echo_replies_received: AtomicU64,
+    server_pushes_received: AtomicU64,
+    other_frames_received: AtomicU64,
+}
+
+fn build_client_probe_frame(seq: u64) -> [u8; ECHO_PAYLOAD_LEN] {
+    let mut frame = [0u8; ECHO_PAYLOAD_LEN];
+    frame[..4].copy_from_slice(CLIENT_PROBE_FRAME_PREFIX);
+    frame[4..12].copy_from_slice(&seq.to_be_bytes());
+    frame[12..].copy_from_slice(b"ws1t");
+    frame
+}
+
+fn build_server_push_frame(seq: u64) -> [u8; ECHO_PAYLOAD_LEN] {
+    let mut frame = [0u8; ECHO_PAYLOAD_LEN];
+    frame[..4].copy_from_slice(SERVER_PUSH_FRAME_PREFIX);
+    frame[4..12].copy_from_slice(&seq.to_be_bytes());
+    frame[12..].copy_from_slice(b"push");
+    frame
+}
+
+fn spawn_bidirectional_probe_server(
+    namespace: String,
+    port: u16,
+    counters: Arc<ProbeServerCounters>,
+    ready: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let net_ns = NetNS::new(Some(namespace));
+        let listener = net_ns
+            .run_async(|| async {
+                tokio::net::TcpListener::bind(("0.0.0.0", port))
+                    .await
+                    .expect("probe tcp listener should bind inside its namespace")
+            })
+            .await;
+        ready.store(true, Ordering::SeqCst);
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            counters.accepted_conns.fetch_add(1, Ordering::SeqCst);
+            let counters = counters.clone();
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.into_split();
+                let (echo_tx, mut echo_rx) =
+                    tokio::sync::mpsc::channel::<[u8; ECHO_PAYLOAD_LEN]>(64);
+                let writer_counters = counters.clone();
+                let writer_task = tokio::spawn(async move {
+                    let mut push_seq = 1u64;
+                    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+                    loop {
+                        tokio::select! {
+                            echoed = echo_rx.recv() => {
+                                let Some(frame) = echoed else {
+                                    break;
+                                };
+                                if writer.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                                writer_counters
+                                    .echo_replies_sent
+                                    .fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ = ticker.tick() => {
+                                let frame = build_server_push_frame(push_seq);
+                                if writer.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                                writer_counters.pushes_sent.fetch_add(1, Ordering::SeqCst);
+                                push_seq += 1;
+                            }
+                        }
+                    }
+                });
+                let mut frame = [0u8; ECHO_PAYLOAD_LEN];
+                loop {
+                    if reader.read_exact(&mut frame).await.is_err() {
+                        break;
+                    }
+                    counters.received_frames.fetch_add(1, Ordering::SeqCst);
+                    if echo_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                drop(echo_tx);
+                let _ = writer_task.await;
+            });
+        }
+    })
+}
+
+fn spawn_client_probe_reader(
+    mut read_half: tokio::net::tcp::OwnedReadHalf,
+    counters: Arc<ProbeClientCounters>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut frame = [0u8; ECHO_PAYLOAD_LEN];
+        loop {
+            if read_half.read_exact(&mut frame).await.is_err() {
+                break;
+            }
+            if &frame[..4] == CLIENT_PROBE_FRAME_PREFIX {
+                counters
+                    .echo_replies_received
+                    .fetch_add(1, Ordering::SeqCst);
+            } else if &frame[..4] == SERVER_PUSH_FRAME_PREFIX {
+                counters
+                    .server_pushes_received
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                counters
+                    .other_frames_received
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    })
+}
+
+async fn try_connect_echo_stream_from_client_ns(
+    network: &TestNetwork,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream, String> {
+    let client_net_ns = NetNS::new(Some(network.namespace("ns_c2").to_string()));
+    let connect_result = client_net_ns
+        .run_async(|| async move {
+            tokio::time::timeout(timeout, tokio::net::TcpStream::connect(ECHO_SERVER_ADDRESS)).await
+        })
+        .await;
+    match connect_result {
+        Err(_) => Err("TCP handshake timed out (SYN was not delivered)".to_string()),
+        Ok(Err(error)) => Err(format!("TCP connect failed: {error}")),
+        Ok(Ok(stream)) => Ok(stream),
+    }
+}
+
+#[tokio::test]
+async fn dynamic_pubkey_lease_smooth_renewal_keeps_tcp_stream_alive_past_expiry() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let (manager, peer) = start_admin_pair(&network, process_runtime.clone(), None).await;
+    let manager_peer_id = manager.peer_id();
+    let peer_peer_id = peer.peer_id();
+
+    let client_private = random_x25519_secret();
+    let client_public_key = x25519_public_key_bytes(&client_private);
+    let lease_id = "smooth-renewal-lease";
+    let lease_groups = vec!["group-a".to_string(), "group-b".to_string()];
+    let original_expiry_unix = unix_now_secs() + SMOOTH_RENEWAL_INITIAL_TTL_SECS;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &manager,
+            lease_id,
+            client_public_key,
+            lease_groups.clone(),
+            original_expiry_unix,
+        )
+        .expect("initial dynamic pubkey lease registration must succeed"),
+        "registering a new dynamic pubkey lease must report a change"
+    );
+    let initial_snapshot =
+        credential_snapshot(&manager, lease_id).expect("registered lease must be listed");
+    assert_eq!(
+        initial_snapshot.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert_eq!(initial_snapshot.expiry_unix, original_expiry_unix);
+    assert_eq!(initial_snapshot.groups, lease_groups);
+
+    let client =
+        start_pubkey_credential_client(&manager, &network, process_runtime, &client_private).await;
+    wait_for_pubkey_credential_mesh(&network, &manager, &peer, &client).await;
+
+    let echoed_packets = Arc::new(AtomicU64::new(0));
+    let echo_ready = Arc::new(AtomicBool::new(false));
+    let echo_server = spawn_tcp_echo_server(
+        network.namespace("ns_c1").to_string(),
+        ECHO_LISTEN_PORT,
+        echoed_packets.clone(),
+        echo_ready.clone(),
+    );
+    wait_for_echo_listener_ready(&echo_ready, Duration::from_secs(5)).await;
+
+    let mut stream = connect_echo_stream_from_client_ns(&network).await;
+    let mut seq = 1u64;
+    tcp_echo_roundtrip(&mut stream, seq, Duration::from_secs(2))
+        .await
+        .expect("initial tcp echo roundtrip over the credential tunnel must succeed");
+    seq += 1;
+
+    // Keep the established TCP stream active until the renewal window opens.
+    // Renew at least 3 seconds before the original expiry so the lease never
+    // lapses while traffic is flowing.
+    let renew_at_unix = original_expiry_unix - 3;
+    while unix_now_secs() < renew_at_unix {
+        tcp_echo_roundtrip(&mut stream, seq, Duration::from_secs(2))
+            .await
+            .expect("tcp echo roundtrip before the renewal window must succeed");
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let renewed_expiry_unix = unix_now_secs() + SMOOTH_RENEWAL_RENEWED_TTL_SECS;
+    assert!(
+        renewed_expiry_unix > original_expiry_unix,
+        "renewed expiry {renewed_expiry_unix} must extend past original expiry {original_expiry_unix}"
+    );
+    let conn_fingerprint_before_renewal =
+        direct_peer_conn_fingerprint(&client, manager_peer_id).await;
+    assert!(
+        !conn_fingerprint_before_renewal.is_empty(),
+        "credential client must have an established direct PeerConn to the admin"
+    );
+    let renewal_started = std::time::Instant::now();
+    assert!(
+        renew_dynamic_pubkey_lease(
+            &manager,
+            lease_id,
+            client_public_key,
+            lease_groups.clone(),
+            renewed_expiry_unix,
+        )
+        .expect("in-place dynamic pubkey lease renewal must succeed"),
+        "renewing expiry_unix in place must report a change"
+    );
+
+    // Continuously exchange packets on the existing stream across the renewal,
+    // the OSPF propagation, and past the original expiry. The marker is the
+    // renewed expiry observed in the peer's synced route info for the admin.
+    let renewed_expiry_marker = format!("expiry_unix: {renewed_expiry_unix}");
+    let marker = renewed_expiry_marker.as_str();
+    let mut ospf_convergence_ms: Option<u128> = None;
+    let mut packets_after_expiry = 0u64;
+    loop {
+        let before_exchange_unix = unix_now_secs();
+        tcp_echo_roundtrip(&mut stream, seq, Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|error| {
+                panic!("tcp stream on seq {seq} broke across credential renewal/expiry: {error:?}")
+            });
+        seq += 1;
+        if before_exchange_unix >= original_expiry_unix {
+            packets_after_expiry += 1;
+        }
+
+        if ospf_convergence_ms.is_none() {
+            let dump = peer.get_core_instance().dump_route().await;
+            if dump.contains(marker) {
+                let convergence_ms = renewal_started.elapsed().as_millis();
+                println!(
+                    "[ws1-tests] smooth renewal OSPF convergence latency: {convergence_ms} ms"
+                );
+                ospf_convergence_ms = Some(convergence_ms);
+            }
+        }
+
+        // No PeerConn drop and no route loss while traffic keeps flowing.
+        assert!(
+            client
+                .get_core_instance()
+                .connected_peers()
+                .await
+                .contains(&manager_peer_id),
+            "credential client lost its direct PeerConn to the admin"
+        );
+        assert!(
+            peer.get_core_instance()
+                .connected_peers()
+                .await
+                .contains(&manager_peer_id),
+            "peer lost its direct PeerConn to the admin"
+        );
+        assert!(
+            client
+                .get_core_instance()
+                .route_snapshots()
+                .await
+                .iter()
+                .any(|route| route.peer_id == peer_peer_id),
+            "credential client lost its route to the peer"
+        );
+
+        let now_unix = unix_now_secs();
+        if ospf_convergence_ms.is_some()
+            && now_unix >= original_expiry_unix + SMOOTH_RENEWAL_POST_EXPIRY_SECS
+            && packets_after_expiry >= 2
+        {
+            break;
+        }
+        assert!(
+            renewal_started.elapsed() < Duration::from_secs(15),
+            "renewal traffic loop exceeded 15s (ospf_converged={}, packets_after_expiry={packets_after_expiry})",
+            ospf_convergence_ms.is_some(),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let ospf_convergence_ms = ospf_convergence_ms.unwrap_or_else(|| {
+        panic!("peer never observed the renewed credential expiry in its OSPF route info")
+    });
+    println!(
+        "[ws1-tests] smooth renewal converged in {ospf_convergence_ms} ms; packets after original expiry: {packets_after_expiry}; echoed total: {}",
+        echoed_packets.load(Ordering::SeqCst)
+    );
+    assert!(
+        ospf_convergence_ms <= 10_000,
+        "OSPF convergence for the renewed credential took {ospf_convergence_ms} ms (limit 10000 ms)"
+    );
+    assert!(
+        packets_after_expiry >= 2,
+        "expected at least 2 echoed packets after the original expiry_unix, got {packets_after_expiry}"
+    );
+
+    let renewed_snapshot =
+        credential_snapshot(&manager, lease_id).expect("renewed lease must still be listed");
+    assert_eq!(
+        renewed_snapshot.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert_eq!(renewed_snapshot.expiry_unix, renewed_expiry_unix);
+    assert_eq!(renewed_snapshot.groups, lease_groups);
+
+    // Re-submitting identical lease fields through renewal must be a no-op.
+    assert!(
+        !renew_dynamic_pubkey_lease(
+            &manager,
+            lease_id,
+            client_public_key,
+            lease_groups,
+            renewed_expiry_unix,
+        )
+        .expect("identical dynamic pubkey lease renewal must succeed"),
+        "identical lease renewal must report no change"
+    );
+    let conn_fingerprint_after_renewal =
+        direct_peer_conn_fingerprint(&client, manager_peer_id).await;
+    assert_eq!(
+        conn_fingerprint_before_renewal, conn_fingerprint_after_renewal,
+        "smooth renewal must not drop or recreate the client's PeerConn to the admin"
+    );
+    println!(
+        "[ws1-tests] smooth renewal PeerConn preserved: {}",
+        conn_fingerprint_after_renewal
+    );
+
+    drop(stream);
+    echo_server.abort();
+    drop_insts(vec![manager, peer, client]).await;
+}
+
+#[tokio::test]
+async fn override2_empirical_stateful_acl_group_shrinkage_measurement() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let (manager, peer) = start_admin_pair(
+        &network,
+        process_runtime.clone(),
+        Some(stateful_group_a_inbound_acl()),
+    )
+    .await;
+
+    let lease_id = "override2-group-shrinkage-lease";
+    let client_private = random_x25519_secret();
+    let client_public_key = x25519_public_key_bytes(&client_private);
+    let expiry_unix = unix_now_secs() + 3600;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &manager,
+            lease_id,
+            client_public_key,
+            vec!["group-a".to_string(), "group-b".to_string()],
+            expiry_unix,
+        )
+        .expect("Override 2 dynamic pubkey lease registration must succeed"),
+        "registering the Override 2 lease must report a change"
+    );
+    let initial_snapshot =
+        credential_snapshot(&manager, lease_id).expect("Override 2 lease must be listed");
+    assert_eq!(
+        initial_snapshot.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert_eq!(
+        initial_snapshot.groups,
+        vec!["group-a".to_string(), "group-b".to_string()]
+    );
+
+    // The credential client is built by `build_credential_config`, which sets
+    // no group_secret and no static peer group memberships. `group-a` therefore
+    // comes exclusively from the dynamic pubkey lease grant.
+    let client =
+        start_pubkey_credential_client(&manager, &network, process_runtime, &client_private).await;
+    wait_for_pubkey_credential_mesh(&network, &manager, &peer, &client).await;
+
+    wait_for_group_trust_state(
+        &peer,
+        "group-a",
+        true,
+        Duration::from_secs(10),
+        "peer OSPF group trust includes lease-granted group-a",
+    )
+    .await;
+    wait_for_group_trust_state(
+        &peer,
+        "group-b",
+        true,
+        Duration::from_secs(10),
+        "peer OSPF group trust includes lease-granted group-b",
+    )
+    .await;
+
+    let server_counters = Arc::new(ProbeServerCounters::default());
+    let probe_ready = Arc::new(AtomicBool::new(false));
+    let probe_server = spawn_bidirectional_probe_server(
+        network.namespace("ns_c1").to_string(),
+        ECHO_LISTEN_PORT,
+        server_counters.clone(),
+        probe_ready.clone(),
+    );
+    wait_for_echo_listener_ready(&probe_ready, Duration::from_secs(5)).await;
+
+    let stream = connect_echo_stream_from_client_ns(&network).await;
+    let (reader_half, mut writer_half) = stream.into_split();
+    let client_counters = Arc::new(ProbeClientCounters::default());
+    let client_reader = spawn_client_probe_reader(reader_half, client_counters.clone());
+
+    writer_half
+        .write_all(&build_client_probe_frame(1))
+        .await
+        .expect("initial client probe frame should be written to the established stream");
+    wait_for_condition_named(
+        || async {
+            server_counters.received_frames.load(Ordering::SeqCst) >= 1
+                && client_counters.echo_replies_received.load(Ordering::SeqCst) >= 1
+                && client_counters
+                    .server_pushes_received
+                    .load(Ordering::SeqCst)
+                    >= 1
+        },
+        Duration::from_secs(5),
+        "bidirectional probe traffic before group removal",
+    )
+    .await;
+    assert_eq!(
+        server_counters.accepted_conns.load(Ordering::SeqCst),
+        1,
+        "exactly one established probe connection should exist before group removal"
+    );
+
+    let removal_started = std::time::Instant::now();
+    assert!(
+        renew_dynamic_pubkey_lease(
+            &manager,
+            lease_id,
+            client_public_key,
+            vec!["group-b".to_string()],
+            expiry_unix,
+        )
+        .expect("Override 2 renewal removing group-a must succeed"),
+        "removing group-a from the active dynamic pubkey lease must report a change"
+    );
+
+    wait_for_group_trust_state(
+        &peer,
+        "group-a",
+        false,
+        Duration::from_secs(15),
+        "peer OSPF group trust drops group-a after renewal",
+    )
+    .await;
+    let ospf_group_update_convergence_ms = removal_started.elapsed().as_millis();
+    wait_for_group_trust_state(
+        &peer,
+        "group-b",
+        true,
+        Duration::from_secs(2),
+        "peer OSPF group trust retains group-b after renewal",
+    )
+    .await;
+
+    let renewed_snapshot =
+        credential_snapshot(&manager, lease_id).expect("renewed lease must still be listed");
+    assert_eq!(renewed_snapshot.groups, vec!["group-b".to_string()]);
+    assert_eq!(renewed_snapshot.expiry_unix, expiry_unix);
+
+    // (b) A newly initiated connection after group-a removal must be blocked.
+    let accepted_before_new_attempt = server_counters.accepted_conns.load(Ordering::SeqCst);
+    let mut new_connection_usable = false;
+    let new_connection_detail =
+        match try_connect_echo_stream_from_client_ns(&network, Duration::from_secs(3)).await {
+            Err(reason) => reason,
+            Ok(mut new_stream) => {
+                let frame = build_client_probe_frame(0xfeed);
+                let mut reply = [0u8; ECHO_PAYLOAD_LEN];
+                let echo_result = tokio::time::timeout(Duration::from_secs(1), async {
+                    new_stream.write_all(&frame).await?;
+                    new_stream.read_exact(&mut reply).await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+                new_connection_usable = matches!(echo_result, Ok(Ok(()))) && reply == frame;
+                format!("TCP connect established; probe usable={new_connection_usable}")
+            }
+        };
+    let accepted_after_new_attempt = server_counters.accepted_conns.load(Ordering::SeqCst);
+    let new_attempt_accept_delta =
+        accepted_after_new_attempt.saturating_sub(accepted_before_new_attempt);
+    assert!(
+        !new_connection_usable && new_attempt_accept_delta == 0,
+        "newly initiated connection after group-a removal must be blocked: detail={new_connection_detail}, accepted_delta={new_attempt_accept_delta}"
+    );
+    let new_connection_blocked = !new_connection_usable && new_attempt_accept_delta == 0;
+
+    // (c-forward) Existing established TCP stream, client -> server direction.
+    let forward_before = server_counters.received_frames.load(Ordering::SeqCst);
+    for seq in 100u64..105u64 {
+        writer_half
+            .write_all(&build_client_probe_frame(seq))
+            .await
+            .expect("local write on existing established stream must still succeed");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let forward_after = server_counters.received_frames.load(Ordering::SeqCst);
+    let forward_delivered_delta = forward_after.saturating_sub(forward_before);
+    let forward_observation = if forward_delivered_delta > 0 {
+        "DELIVERED"
+    } else {
+        "BLOCKED"
+    };
+
+    // (c-reverse) Existing established TCP stream, server -> client direction.
+    let pushes_sent_before = server_counters.pushes_sent.load(Ordering::SeqCst);
+    let pushes_received_before = client_counters
+        .server_pushes_received
+        .load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pushes_sent_after = server_counters.pushes_sent.load(Ordering::SeqCst);
+    let pushes_received_after = client_counters
+        .server_pushes_received
+        .load(Ordering::SeqCst);
+    let pushes_sent_delta = pushes_sent_after.saturating_sub(pushes_sent_before);
+    let pushes_received_delta = pushes_received_after.saturating_sub(pushes_received_before);
+    let reverse_observation = if pushes_received_delta > 0 {
+        "DELIVERED"
+    } else {
+        "BLOCKED"
+    };
+
+    assert!(
+        ospf_group_update_convergence_ms <= 15_000,
+        "OSPF group update convergence took {ospf_group_update_convergence_ms} ms"
+    );
+    println!(
+        "==================== WS1 OVERRIDE 2 EMPIRICAL GROUP-SHRINKAGE REPORT ===================="
+    );
+    println!("lease_id: {lease_id}");
+    println!("test_node_static_group_secret: NONE (group-a granted ONLY via dynamic pubkey lease)");
+    println!("groups_before_renewal: [group-a, group-b]");
+    println!("groups_after_renewal: [group-b]");
+    println!("(a) ospf_group_update_convergence_latency_ms: {ospf_group_update_convergence_ms}");
+    println!(
+        "(b) newly_initiated_connection_after_removal: blocked={new_connection_blocked} accepted_delta={new_attempt_accept_delta} detail={new_connection_detail}"
+    );
+    println!(
+        "(c-forward) existing_established_tcp_client_to_server: observed={forward_observation} frames_delivered_delta={forward_delivered_delta}"
+    );
+    println!(
+        "(c-reverse) existing_established_tcp_server_to_client: observed={reverse_observation} pushes_received_delta={pushes_received_delta} pushes_sent_delta={pushes_sent_delta}"
+    );
+    println!(
+        "note: PR1 leaves easytier-core/src/peers/acl/ untouched per Override 1.4; existing-stream forward/reverse outcomes are recorded empirically and only newly initiated connection blocking is asserted per Override 2."
+    );
+    println!("==================== END WS1 OVERRIDE 2 EMPIRICAL REPORT ====================");
+
+    drop(writer_half);
+    client_reader.abort();
+    probe_server.abort();
+    drop_insts(vec![manager, peer, client]).await;
+}
+
+#[tokio::test]
+async fn late_renew_after_revoke_or_expiry_is_rejected_and_never_resurrects() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+    let now = unix_now_secs();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let credential_file = temp_dir.path().join("late-renew.json");
+    let admin_config = create_admin_config(
+        "late-renew-admin",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    admin_config.set_credential_file(Some(credential_file.clone()));
+    let mut admin = Instance::new_with_process_runtime(admin_config, process_runtime);
+    admin.run().await.unwrap();
+    let core = admin.get_core_instance();
+
+    // --- Revoked lease: late renew must error and stay out of memory + disk. ---
+    let revoked_private = random_x25519_secret();
+    let revoked_public = x25519_public_key_bytes(&revoked_private);
+    let revoked_expiry = now + 3600;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "late-revoke-lease",
+            revoked_public,
+            vec!["group-a".to_string()],
+            revoked_expiry,
+        )
+        .expect("registering the lease to be revoked must succeed"),
+        "registering late-revoke-lease must report a change"
+    );
+    assert!(
+        credential_snapshot(&admin, "late-revoke-lease").is_some(),
+        "late-revoke-lease must be active before revocation"
+    );
+    let persisted_before_revoke: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    assert!(
+        persisted_before_revoke.get("late-revoke-lease").is_some(),
+        "late-revoke-lease must be persisted before revocation"
+    );
+
+    assert!(
+        core.revoke_credential("late-revoke-lease")
+            .expect("revoking late-revoke-lease must succeed"),
+        "revoking an active lease must report a change"
+    );
+    assert!(
+        credential_snapshot(&admin, "late-revoke-lease").is_none(),
+        "late-revoke-lease must disappear from active snapshots after revocation"
+    );
+    let persisted_after_revoke: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    assert!(
+        persisted_after_revoke.get("late-revoke-lease").is_none(),
+        "revocation must remove late-revoke-lease from the persisted credential file"
+    );
+
+    let late_revoked_expiry = unix_now_secs() + 3600;
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "late-revoke-lease",
+        revoked_public,
+        vec!["group-b".to_string()],
+        late_revoked_expiry,
+    )
+    .expect_err("late renewal of a revoked lease must fail");
+    assert_eq!(
+        err.to_string(),
+        "credential_id late-revoke-lease does not exist or has been revoked and cannot be renewed"
+    );
+    assert!(
+        credential_snapshot(&admin, "late-revoke-lease").is_none(),
+        "late renew must NEVER resurrect a revoked lease in memory"
+    );
+    let persisted_after_late_revoke_renew: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    assert!(
+        persisted_after_late_revoke_renew
+            .get("late-revoke-lease")
+            .is_none(),
+        "late renew must NEVER resurrect a revoked lease on disk"
+    );
+
+    // --- Expired lease: late renew must error and leave the stale entry untouched. ---
+    let expired_private = random_x25519_secret();
+    let expired_public = x25519_public_key_bytes(&expired_private);
+    let expired_expiry = unix_now_secs() + 2;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "late-expired-lease",
+            expired_public,
+            vec!["group-a".to_string()],
+            expired_expiry,
+        )
+        .expect("registering the short-lived lease must succeed while expiry is in the future"),
+        "registering late-expired-lease must report a change"
+    );
+    let persisted_before_expiry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    assert!(
+        persisted_before_expiry.get("late-expired-lease").is_some(),
+        "late-expired-lease must be persisted before expiry"
+    );
+
+    while unix_now_secs() <= expired_expiry + 1 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        credential_snapshot(&admin, "late-expired-lease").is_none(),
+        "expired lease must not be listed in active snapshots"
+    );
+
+    let late_expired_expiry = unix_now_secs() + 3600;
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "late-expired-lease",
+        expired_public,
+        vec!["group-b".to_string()],
+        late_expired_expiry,
+    )
+    .expect_err("late renewal of an expired lease must fail");
+    let message = err.to_string();
+    assert!(
+        message == "credential_id late-expired-lease has expired and cannot be renewed"
+            || message
+                == "credential_id late-expired-lease does not exist or has been revoked and cannot be renewed",
+        "late renewal of an expired lease must return an explicit rejection, got: {message}"
+    );
+    assert!(
+        credential_snapshot(&admin, "late-expired-lease").is_none(),
+        "late renew must NEVER resurrect an expired lease in memory"
+    );
+    let persisted_after_late_expired_renew: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    if let Some(stale_entry) = persisted_after_late_expired_renew.get("late-expired-lease") {
+        // If the background expiry sweep has not pruned the entry yet, the
+        // rejected renew must have left the stale entry completely untouched.
+        assert_eq!(
+            stale_entry
+                .get("expiry_unix")
+                .and_then(|value| value.as_i64()),
+            Some(expired_expiry),
+            "rejected late renew must not update the persisted expiry_unix"
+        );
+        assert_eq!(
+            stale_entry
+                .get("groups")
+                .and_then(|value| value.as_array())
+                .map(|groups| groups
+                    .iter()
+                    .filter_map(|group| group.as_str())
+                    .collect::<Vec<_>>()),
+            Some(vec!["group-a"]),
+            "rejected late renew must not update the persisted groups"
+        );
+    }
+
+    // A subsequent valid registration prunes expired base entries and persists
+    // the pruned state; the expired lease must remain gone.
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "prune-trigger-lease",
+            random_public_key(),
+            vec!["group-c".to_string()],
+            unix_now_secs() + 3600,
+        )
+        .expect("registering a fresh lease after expiry must succeed"),
+        "registering prune-trigger-lease must report a change"
+    );
+    assert!(
+        credential_snapshot(&admin, "late-expired-lease").is_none(),
+        "expired lease must stay absent after storage pruning"
+    );
+    let persisted_after_prune: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    assert!(
+        persisted_after_prune.get("late-expired-lease").is_none(),
+        "pruning must remove the expired lease from disk"
+    );
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "late-expired-lease",
+        expired_public,
+        vec!["group-b".to_string()],
+        unix_now_secs() + 3600,
+    )
+    .expect_err("late renewal after expiry pruning must still fail");
+    assert_eq!(
+        err.to_string(),
+        "credential_id late-expired-lease does not exist or has been revoked and cannot be renewed"
+    );
+
+    drop_insts(vec![admin]).await;
+}
+
+#[tokio::test]
+async fn pubkey_credential_register_renew_and_generate_contracts() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+    let now = unix_now_secs();
+
+    let admin_config = create_admin_config(
+        "contract-admin",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    admin_config.set_managed_credentials(vec![managed_credential_entry(
+        "managed-a",
+        [1u8; 32],
+        vec!["managed-group".to_string()],
+        now + 3600,
+    )]);
+    let mut admin = Instance::new_with_process_runtime(admin_config, process_runtime);
+    admin.run().await.unwrap();
+    let core = admin.get_core_instance();
+
+    // A ConfigManaged credential_id cannot be overwritten by a dynamic lease.
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "managed-a",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        now + 3600,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id managed-a is managed by configuration"
+    );
+
+    // A secret-backed LocalGenerated credential_id cannot become a lease.
+    let generated = core
+        .generate_credential(CredentialCreateOptions {
+            groups: vec!["group-a".to_string()],
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            ttl: Duration::from_secs(600),
+            credential_id: Some("local-secret-id".to_string()),
+            reusable: true,
+        })
+        .expect("generate_credential with an explicit id must succeed");
+    assert_eq!(generated.credential_id, "local-secret-id");
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "local-secret-id",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        now + 3600,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id local-secret-id is owned by a secret-backed credential"
+    );
+
+    // Dynamic pubkey leases: create, unchanged no-op, and changed renewal.
+    let lease_a_private = random_x25519_secret();
+    let lease_a_public = x25519_public_key_bytes(&lease_a_private);
+    let lease_expiry = now + 3600;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "lease-a",
+            lease_a_public,
+            vec!["group-a".to_string()],
+            lease_expiry,
+        )
+        .unwrap(),
+        "new lease-a must report a change"
+    );
+    assert!(
+        !register_dynamic_pubkey_lease(
+            &admin,
+            "lease-a",
+            lease_a_public,
+            vec!["group-a".to_string()],
+            lease_expiry,
+        )
+        .unwrap(),
+        "unchanged lease-a upsert must report no change"
+    );
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "lease-a",
+            lease_a_public,
+            vec!["group-a".to_string()],
+            lease_expiry + 60,
+        )
+        .unwrap(),
+        "changed lease-a expiry must report a change"
+    );
+
+    // RenewPubkeyCredential is strict renew-only: managed, local-secret-backed,
+    // nonexistent and pubkey-mismatched targets must all be rejected.
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "managed-a",
+        [1u8; 32],
+        vec!["managed-group".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id managed-a is managed by configuration and cannot be renewed"
+    );
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "local-secret-id",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id local-secret-id is owned by a secret-backed credential and cannot be renewed"
+    );
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "missing-lease",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id missing-lease does not exist or has been revoked and cannot be renewed"
+    );
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "lease-a",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        lease_expiry + 120,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id lease-a public_key does not match the active lease"
+    );
+
+    // The same public key cannot be bound to another credential_id.
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "lease-b",
+        lease_a_public,
+        vec!["group-b".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential public key is already bound to another active credential_id"
+    );
+
+    // Empty credential_id is rejected.
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("credential"),
+        "empty credential_id rejection should mention the credential id: {err}"
+    );
+
+    // All-zero public key is rejected.
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "zero-pubkey-lease",
+        [0u8; 32],
+        vec!["group-a".to_string()],
+        lease_expiry,
+    )
+    .unwrap_err();
+    let message = err.to_string().to_lowercase();
+    assert!(
+        message.contains("pubkey")
+            || message.contains("public_key")
+            || message.contains("public key"),
+        "all-zero public key rejection should mention the public key: {message}"
+    );
+
+    // expiry_unix must be in the future and must not be i64::MAX.
+    for (index, (label, expiry)) in [
+        ("expiry equal to now", now),
+        ("expiry in the past", now - 60),
+        ("expiry at i64::MAX", i64::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = register_dynamic_pubkey_lease(
+            &admin,
+            &format!("bad-expiry-{index}"),
+            random_public_key(),
+            vec!["group-a".to_string()],
+            expiry,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("expiry"),
+            "{label} rejection should mention expiry: {err}"
+        );
+    }
+
+    // GenerateCredential must fail clearly on a pubkey-only credential_id.
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "pubkey-only-id",
+            random_public_key(),
+            vec!["group-b".to_string()],
+            lease_expiry,
+        )
+        .unwrap(),
+        "pubkey-only lease must report a change"
+    );
+    let err = core
+        .generate_credential(CredentialCreateOptions {
+            groups: vec!["group-b".to_string()],
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            ttl: Duration::from_secs(600),
+            credential_id: Some("pubkey-only-id".to_string()),
+            reusable: true,
+        })
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id pubkey-only-id is a pubkey-only credential and has no stored secret"
+    );
+
+    // The legacy secret upsert path refuses dynamic pubkey lease IDs.
+    let err = core
+        .upsert_credential(CredentialUpsertOptions {
+            credential_id: "lease-a".to_string(),
+            credential_secret: BASE64_STANDARD.encode([9u8; 32]),
+            groups: vec!["group-a".to_string()],
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            expiry_unix: lease_expiry + 60,
+            reusable: false,
+        })
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "credential_id lease-a is owned by a dynamic pubkey lease"
+    );
+
+    // Snapshot sources reflect the three credential origins.
+    let snapshots = core.credential_snapshots();
+    let managed_info = snapshots
+        .iter()
+        .find(|info| info.credential_id == "managed-a")
+        .expect("managed-a must be listed");
+    assert_eq!(managed_info.source, CredentialSource::ConfigManaged);
+    let local_info = snapshots
+        .iter()
+        .find(|info| info.credential_id == "local-secret-id")
+        .expect("local-secret-id must be listed");
+    assert_eq!(local_info.source, CredentialSource::LocalGenerated);
+    let lease_info = snapshots
+        .iter()
+        .find(|info| info.credential_id == "lease-a")
+        .expect("lease-a must be listed");
+    assert_eq!(lease_info.source, CredentialSource::DynamicPubkeyLease);
+    assert_eq!(lease_info.expiry_unix, lease_expiry + 60);
+    let pubkey_only_info = snapshots
+        .iter()
+        .find(|info| info.credential_id == "pubkey-only-id")
+        .expect("pubkey-only-id must be listed");
+    assert_eq!(
+        pubkey_only_info.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+
+    drop_insts(vec![admin]).await;
+}
+
+#[tokio::test]
+async fn managed_credentials_hot_reload_preserves_dynamic_pubkey_leases() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+    let now = unix_now_secs();
+
+    let admin_config = create_admin_config(
+        "reload-admin",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    admin_config.set_managed_credentials(vec![managed_credential_entry(
+        "managed-a",
+        [1u8; 32],
+        vec!["managed-group-a".to_string()],
+        now + 3600,
+    )]);
+    let mut admin = Instance::new_with_process_runtime(admin_config, process_runtime);
+    admin.run().await.unwrap();
+    let core = admin.get_core_instance();
+
+    let lease_private = random_x25519_secret();
+    let lease_public = x25519_public_key_bytes(&lease_private);
+    let lease_expiry = now + 3600;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "lease-1",
+            lease_public,
+            vec!["group-a".to_string()],
+            lease_expiry,
+        )
+        .unwrap(),
+        "registering lease-1 must report a change"
+    );
+
+    let initial_lease = credential_snapshot(&admin, "lease-1").expect("lease-1 snapshot");
+    assert_eq!(initial_lease.source, CredentialSource::DynamicPubkeyLease);
+    assert_eq!(initial_lease.groups, vec!["group-a".to_string()]);
+    assert_eq!(initial_lease.expiry_unix, lease_expiry);
+    let initial_managed = credential_snapshot(&admin, "managed-a").expect("managed-a snapshot");
+    assert_eq!(initial_managed.source, CredentialSource::ConfigManaged);
+
+    // Hot-reload replaces managed-a with managed-b; the dynamic lease must stay
+    // untouched in its own origin domain.
+    let managed_b = managed_credential_patch_entry(
+        "managed-b",
+        BASE64_STANDARD.encode([2u8; 32]),
+        vec!["managed-group-b".to_string()],
+        now + 3600,
+    );
+    admin
+        .get_config_patcher()
+        .apply_patch(managed_credentials_patch(vec![managed_b]))
+        .await
+        .expect("managed credential hot reload must succeed");
+
+    assert!(
+        credential_snapshot(&admin, "managed-a").is_none(),
+        "managed-a must be removed by the hot reload"
+    );
+    let reloaded_managed = credential_snapshot(&admin, "managed-b").expect("managed-b snapshot");
+    assert_eq!(reloaded_managed.source, CredentialSource::ConfigManaged);
+    assert_eq!(reloaded_managed.groups, vec!["managed-group-b".to_string()]);
+    let preserved_lease =
+        credential_snapshot(&admin, "lease-1").expect("lease-1 must survive the hot reload");
+    assert_eq!(preserved_lease.source, CredentialSource::DynamicPubkeyLease);
+    assert_eq!(preserved_lease.expiry_unix, lease_expiry);
+    assert_eq!(preserved_lease.groups, vec!["group-a".to_string()]);
+
+    // A managed reload must not claim a credential_id owned by the file/leases.
+    let conflicting_id = managed_credentials_patch(vec![managed_credential_patch_entry(
+        "lease-1",
+        BASE64_STANDARD.encode([3u8; 32]),
+        vec!["managed-group-c".to_string()],
+        now + 3600,
+    )]);
+    let err = admin
+        .get_config_patcher()
+        .apply_patch(conflicting_id)
+        .await
+        .expect_err("managed reload colliding with a lease credential_id must be rejected");
+    assert_eq!(
+        err.to_string(),
+        "credential_id lease-1 is already owned by the credential file"
+    );
+
+    // A managed reload must not reuse a public key already bound to a lease.
+    let conflicting_pubkey = managed_credentials_patch(vec![managed_credential_patch_entry(
+        "managed-conflict",
+        BASE64_STANDARD.encode(*lease_private.as_bytes()),
+        vec!["managed-group-c".to_string()],
+        now + 3600,
+    )]);
+    let err = admin
+        .get_config_patcher()
+        .apply_patch(conflicting_pubkey)
+        .await
+        .expect_err("managed reload colliding with a lease public key must be rejected");
+    assert_eq!(
+        err.to_string(),
+        "credential public key is already registered"
+    );
+
+    // Rejected reloads must leave the previous runtime credential state intact.
+    let after_conflicts_lease =
+        credential_snapshot(&admin, "lease-1").expect("lease-1 must remain after rejected reloads");
+    assert_eq!(
+        after_conflicts_lease.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert!(
+        credential_snapshot(&admin, "managed-b").is_some(),
+        "managed-b must remain after rejected reloads"
+    );
+    assert!(
+        credential_snapshot(&admin, "managed-conflict").is_none(),
+        "rejected managed reload must not install its entries"
+    );
+    assert!(
+        credential_snapshot(&admin, "managed-a").is_none(),
+        "managed-a must not be resurrected by rejected reloads"
+    );
+    let _ = core;
+
+    drop_insts(vec![admin]).await;
+}
+
+#[tokio::test]
+async fn far_future_safe_expiry_and_domain_isolation_persist_across_reload() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+    let now = unix_now_secs();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let credential_file = temp_dir.path().join("far-future-credentials.json");
+
+    let far_private = random_x25519_secret();
+    let far_public = x25519_public_key_bytes(&far_private);
+    let far_groups = vec!["group-a".to_string(), "group-b".to_string()];
+
+    let managed_secret_bytes = [7u8; 32];
+    let managed_private = x25519_dalek::StaticSecret::from(managed_secret_bytes);
+    let managed_public = x25519_public_key_bytes(&managed_private);
+
+    let admin_config = create_admin_config(
+        "far-future-admin",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    admin_config.set_managed_credentials(vec![managed_credential_entry(
+        "managed-stay",
+        managed_secret_bytes,
+        vec!["managed-group".to_string()],
+        now + 3600,
+    )]);
+    admin_config.set_credential_file(Some(credential_file.clone()));
+    let mut admin = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin.run().await.unwrap();
+
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "far-future-lease",
+            far_public,
+            far_groups.clone(),
+            FAR_FUTURE_SAFE_EXPIRY_UNIX,
+        )
+        .expect("expiry_unix 253402300799 is below i64::MAX and must be accepted"),
+        "registering far-future-lease must report a change"
+    );
+    let initial_lease =
+        credential_snapshot(&admin, "far-future-lease").expect("far-future-lease snapshot");
+    assert_eq!(initial_lease.source, CredentialSource::DynamicPubkeyLease);
+    assert_eq!(initial_lease.expiry_unix, FAR_FUTURE_SAFE_EXPIRY_UNIX);
+    assert_eq!(initial_lease.groups, far_groups);
+
+    // Managed configuration domain isolation: the managed credential_id and its
+    // public key cannot be claimed by a dynamic lease or renewed as one.
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "managed-stay",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        now + 3600,
+    )
+    .expect_err("dynamic lease must not overwrite a managed credential_id");
+    assert_eq!(
+        err.to_string(),
+        "credential_id managed-stay is managed by configuration"
+    );
+    let err = renew_dynamic_pubkey_lease(
+        &admin,
+        "managed-stay",
+        managed_public,
+        vec!["managed-group".to_string()],
+        now + 3600,
+    )
+    .expect_err("renew must not operate on a managed credential_id");
+    assert_eq!(
+        err.to_string(),
+        "credential_id managed-stay is managed by configuration and cannot be renewed"
+    );
+    let err = register_dynamic_pubkey_lease(
+        &admin,
+        "far-future-other",
+        managed_public,
+        vec!["group-a".to_string()],
+        FAR_FUTURE_SAFE_EXPIRY_UNIX,
+    )
+    .expect_err("dynamic lease must not reuse a managed credential public key");
+    assert_eq!(
+        err.to_string(),
+        "credential public key is already bound to another active credential_id"
+    );
+    let managed_info =
+        credential_snapshot(&admin, "managed-stay").expect("managed-stay must remain active");
+    assert_eq!(managed_info.source, CredentialSource::ConfigManaged);
+
+    let persisted_before_reload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    let persisted_lease = persisted_before_reload
+        .get("far-future-lease")
+        .expect("far-future-lease must be persisted to disk");
+    assert_eq!(
+        persisted_lease
+            .get("expiry_unix")
+            .and_then(|value| value.as_i64()),
+        Some(FAR_FUTURE_SAFE_EXPIRY_UNIX),
+        "far-future expiry must round-trip through JSON persistence"
+    );
+    assert!(
+        persisted_lease.get("secret").is_none(),
+        "far-future pubkey lease must remain pubkey-only on disk"
+    );
+    assert_eq!(
+        persisted_lease
+            .get("source")
+            .and_then(|value| value.as_str()),
+        Some("dynamic_pubkey_lease")
+    );
+
+    drop_insts(vec![admin]).await;
+
+    let reloaded_config = create_admin_config(
+        "far-future-admin-reloaded",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    reloaded_config.set_managed_credentials(vec![managed_credential_entry(
+        "managed-stay",
+        managed_secret_bytes,
+        vec!["managed-group".to_string()],
+        now + 3600,
+    )]);
+    reloaded_config.set_credential_file(Some(credential_file.clone()));
+    let mut reloaded = Instance::new_with_process_runtime(reloaded_config, process_runtime);
+    reloaded.run().await.unwrap();
+
+    let reloaded_lease = credential_snapshot(&reloaded, "far-future-lease")
+        .expect("far-future-lease must survive a credential-file reload");
+    assert_eq!(reloaded_lease.source, CredentialSource::DynamicPubkeyLease);
+    assert_eq!(reloaded_lease.expiry_unix, FAR_FUTURE_SAFE_EXPIRY_UNIX);
+    assert_eq!(reloaded_lease.groups, far_groups);
+    let reloaded_managed = credential_snapshot(&reloaded, "managed-stay")
+        .expect("managed-stay must remain installed after reload");
+    assert_eq!(reloaded_managed.source, CredentialSource::ConfigManaged);
+
+    // Far-future expiry is also safe on the renew path: identical renewal is a
+    // no-op, while i64::MAX remains rejected.
+    assert!(
+        !renew_dynamic_pubkey_lease(
+            &reloaded,
+            "far-future-lease",
+            far_public,
+            far_groups,
+            FAR_FUTURE_SAFE_EXPIRY_UNIX,
+        )
+        .expect("renewing a far-future lease with identical fields must succeed"),
+        "identical far-future renewal must report no change"
+    );
+    let err = register_dynamic_pubkey_lease(
+        &reloaded,
+        "max-expiry-lease",
+        random_public_key(),
+        vec!["group-a".to_string()],
+        i64::MAX,
+    )
+    .expect_err("expiry_unix i64::MAX must be rejected");
+    assert_eq!(err.to_string(), "expiry_unix must be finite (< i64::MAX)");
+
+    drop_insts(vec![reloaded]).await;
+}
+
+#[tokio::test]
+async fn credential_file_legacy_json_backward_compat_and_lease_persistence() {
+    let network = prepare_credential_network();
+    let process_runtime = CoreProcessRuntime::new();
+    let now = unix_now_secs();
+
+    let legacy_private = random_x25519_secret();
+    let legacy_secret = BASE64_STANDARD.encode(legacy_private.as_bytes());
+    let legacy_pubkey = BASE64_STANDARD.encode(x25519_public_key_bytes(&legacy_private));
+    let file_lease_private = random_x25519_secret();
+    let file_lease_pubkey = BASE64_STANDARD.encode(x25519_public_key_bytes(&file_lease_private));
+    let legacy_expiry = now + 3600;
+    let file_lease_expiry = now + 1800;
+
+    // Backward-compatible credential file: a legacy secret entry without a
+    // `source` field, and a pubkey-only entry that omits `secret`.
+    let legacy_file = serde_json::json!({
+        "legacy-secret": {
+            "pubkey": legacy_pubkey,
+            "secret": legacy_secret,
+            "groups": ["legacy-group"],
+            "allow_relay": false,
+            "allowed_proxy_cidrs": [],
+            "reusable": true,
+            "expiry_unix": legacy_expiry,
+            "created_at_unix": now - 120
+        },
+        "legacy-pubkey-lease": {
+            "pubkey": file_lease_pubkey,
+            "groups": ["group-a", "group-b"],
+            "allow_relay": false,
+            "allowed_proxy_cidrs": [],
+            "reusable": false,
+            "expiry_unix": file_lease_expiry,
+            "created_at_unix": now - 60
+        }
+    });
+    let temp_dir = tempfile::tempdir().unwrap();
+    let credential_file = temp_dir.path().join("credentials.json");
+    std::fs::write(
+        &credential_file,
+        serde_json::to_string_pretty(&legacy_file).unwrap(),
+    )
+    .unwrap();
+
+    let admin_config = create_admin_config(
+        "file-admin",
+        Some(network.namespace("ns_adm")),
+        PUBKEY_TEST_MANAGER_IPV4,
+        "fd00::1/64",
+    );
+    admin_config.set_credential_file(Some(credential_file.clone()));
+    let mut admin = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
+    admin.run().await.unwrap();
+
+    // Legacy entries load with effective sources derived from their shape.
+    let legacy_secret_info =
+        credential_snapshot(&admin, "legacy-secret").expect("legacy-secret must load");
+    assert_eq!(legacy_secret_info.source, CredentialSource::LocalGenerated);
+    assert_eq!(legacy_secret_info.groups, vec!["legacy-group".to_string()]);
+    assert_eq!(legacy_secret_info.expiry_unix, legacy_expiry);
+    assert_eq!(legacy_secret_info.reusable, Some(true));
+    let legacy_lease_info =
+        credential_snapshot(&admin, "legacy-pubkey-lease").expect("legacy-pubkey-lease must load");
+    assert_eq!(
+        legacy_lease_info.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert_eq!(
+        legacy_lease_info.groups,
+        vec!["group-a".to_string(), "group-b".to_string()]
+    );
+    assert_eq!(legacy_lease_info.expiry_unix, file_lease_expiry);
+    assert_eq!(legacy_lease_info.reusable, Some(false));
+
+    // The loaded legacy secret credential must still authenticate.
+    let network_name = admin
+        .get_global_ctx()
+        .get_network_identity()
+        .network_name
+        .clone();
+    let client_config = build_credential_config(
+        network_name,
+        &legacy_private,
+        "file-client",
+        Some(network.namespace("ns_c2")),
+        PUBKEY_TEST_CLIENT_IPV4,
+        "fd00::3/64",
+    );
+    let mut client = Instance::new_with_process_runtime(client_config, process_runtime);
+    client.run().await.unwrap();
+    client.add_connector_url("tcp://10.1.1.1:11010".parse().unwrap());
+    wait_direct_peer(
+        &client,
+        admin.peer_id(),
+        Duration::from_secs(10),
+        "file-client -> file-admin",
+    )
+    .await;
+    wait_ping_reachability(
+        network.namespace("ns_adm"),
+        PUBKEY_TEST_CLIENT_IPV4,
+        true,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // New dynamic leases persist as pubkey-only entries (no stored secret).
+    let api_lease_private = random_x25519_secret();
+    let api_lease_public = x25519_public_key_bytes(&api_lease_private);
+    let api_lease_pubkey = BASE64_STANDARD.encode(api_lease_public);
+    let api_lease_expiry = now + 1200;
+    assert!(
+        register_dynamic_pubkey_lease(
+            &admin,
+            "api-dynamic-lease",
+            api_lease_public,
+            vec!["group-a".to_string()],
+            api_lease_expiry,
+        )
+        .expect("api lease upsert on a credential-file admin must succeed"),
+        "registering api-dynamic-lease must report a change"
+    );
+    let persisted_snapshot =
+        credential_snapshot(&admin, "api-dynamic-lease").expect("api-dynamic-lease must be listed");
+    assert_eq!(
+        persisted_snapshot.source,
+        CredentialSource::DynamicPubkeyLease
+    );
+    assert_eq!(persisted_snapshot.expiry_unix, api_lease_expiry);
+
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credential_file).unwrap()).unwrap();
+    let api_entry = persisted
+        .get("api-dynamic-lease")
+        .expect("api-dynamic-lease must be persisted to the credential file");
+    assert!(
+        api_entry.get("secret").is_none(),
+        "pubkey-only lease must not persist a secret field: {api_entry}"
+    );
+    assert_eq!(
+        api_entry.get("pubkey").and_then(|v| v.as_str()),
+        Some(api_lease_pubkey.as_str())
+    );
+    assert_eq!(
+        api_entry.get("source").and_then(|v| v.as_str()),
+        Some("dynamic_pubkey_lease")
+    );
+    assert_eq!(
+        api_entry.get("expiry_unix").and_then(|v| v.as_i64()),
+        Some(api_lease_expiry)
+    );
+    assert_eq!(
+        api_entry
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|groups| groups.iter().filter_map(|g| g.as_str()).collect::<Vec<_>>()),
+        Some(vec!["group-a"])
+    );
+
+    // Legacy entries survive the rewrite unchanged in their essential fields.
+    let legacy_secret_entry = persisted
+        .get("legacy-secret")
+        .expect("legacy-secret must remain in the credential file");
+    assert_eq!(
+        legacy_secret_entry.get("secret").and_then(|v| v.as_str()),
+        Some(legacy_secret.as_str())
+    );
+    assert_eq!(
+        legacy_secret_entry.get("pubkey").and_then(|v| v.as_str()),
+        Some(legacy_pubkey.as_str())
+    );
+    assert_eq!(
+        legacy_secret_entry
+            .get("expiry_unix")
+            .and_then(|v| v.as_i64()),
+        Some(legacy_expiry)
+    );
+    let legacy_lease_entry = persisted
+        .get("legacy-pubkey-lease")
+        .expect("legacy-pubkey-lease must remain in the credential file");
+    assert!(
+        legacy_lease_entry.get("secret").is_none(),
+        "legacy pubkey-only entry must stay without a secret field: {legacy_lease_entry}"
+    );
+    assert_eq!(
+        legacy_lease_entry.get("pubkey").and_then(|v| v.as_str()),
+        Some(file_lease_pubkey.as_str())
+    );
+    assert_eq!(
+        legacy_lease_entry
+            .get("expiry_unix")
+            .and_then(|v| v.as_i64()),
+        Some(file_lease_expiry)
+    );
+
+    drop_insts(vec![admin, client]).await;
 }

@@ -5,16 +5,18 @@ use easytier_proto::{
         config::ConfigRpc,
         instance::{
             AclManageRpc, ConnectorManageRpc, CredentialInfo, CredentialManageRpc,
-            GenerateCredentialRequest, GenerateCredentialResponse, GetAclStatsRequest,
-            GetAclStatsResponse, GetPrometheusStatsRequest, GetPrometheusStatsResponse,
-            GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
-            GetWhitelistRequest, GetWhitelistResponse, ListCredentialsRequest,
-            ListCredentialsResponse, ListMappedListenerRequest, ListMappedListenerResponse,
-            ListPortForwardRequest, ListPortForwardResponse, MappedListener,
-            MappedListenerManageRpc, MetricSnapshot, PeerManageRpc, PortForwardManageRpc,
-            RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpsertCredentialRequest,
-            UpsertCredentialResponse, VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
-            VpnPortalRpc,
+            CredentialSourcePb, GenerateCredentialRequest, GenerateCredentialResponse,
+            GetAclStatsRequest, GetAclStatsResponse, GetPrometheusStatsRequest,
+            GetPrometheusStatsResponse, GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest,
+            GetVpnPortalInfoResponse, GetWhitelistRequest, GetWhitelistResponse,
+            InstanceIdentifier, ListCredentialsRequest, ListCredentialsResponse,
+            ListMappedListenerRequest, ListMappedListenerResponse, ListPortForwardRequest,
+            ListPortForwardResponse, MappedListener, MappedListenerManageRpc, MetricSnapshot,
+            PeerManageRpc, PortForwardManageRpc, RegisterPubkeyCredentialRequest,
+            RegisterPubkeyCredentialResponse, RenewPubkeyCredentialRequest,
+            RenewPubkeyCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse,
+            StatsRpc, UpsertCredentialRequest, UpsertCredentialResponse, VpnPortalClientInfo,
+            VpnPortalClientState, VpnPortalInfo, VpnPortalRpc,
         },
     },
     common::PortForwardConfigPb,
@@ -33,7 +35,9 @@ use crate::{
         manager::{InstanceFactory, InstanceManager},
     },
     peers::credential_manager::{
-        CredentialCreateOptions, CredentialInfo as CoreCredentialInfo, CredentialUpsertOptions,
+        CredentialCreateOptions, CredentialInfo as CoreCredentialInfo,
+        CredentialPubkeyRegisterOptions, CredentialPubkeyRenewOptions, CredentialSource,
+        CredentialUpsertOptions,
     },
 };
 
@@ -101,6 +105,16 @@ where
     }
 }
 
+fn credential_source_to_pb(source: CredentialSource) -> CredentialSourcePb {
+    match source {
+        CredentialSource::LocalGenerated => CredentialSourcePb::CredentialSourceLocalGenerated,
+        CredentialSource::ConfigManaged => CredentialSourcePb::CredentialSourceConfigManaged,
+        CredentialSource::DynamicPubkeyLease => {
+            CredentialSourcePb::CredentialSourceDynamicPubkeyLease
+        }
+    }
+}
+
 fn credential_info_to_api(info: CoreCredentialInfo) -> CredentialInfo {
     CredentialInfo {
         credential_id: info.credential_id,
@@ -110,7 +124,53 @@ fn credential_info_to_api(info: CoreCredentialInfo) -> CredentialInfo {
         allowed_proxy_cidrs: info.allowed_proxy_cidrs,
         reusable: info.reusable,
         public_key_fingerprint: info.public_key_fingerprint,
+        source: credential_source_to_pb(info.source) as i32,
     }
+}
+
+fn parse_register_pubkey_request(
+    request: RegisterPubkeyCredentialRequest,
+) -> anyhow::Result<(Option<InstanceIdentifier>, CredentialPubkeyRegisterOptions)> {
+    let public_key: [u8; 32] = request
+        .public_key
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("public_key must contain 32 bytes"))?;
+    let options = CredentialPubkeyRegisterOptions {
+        credential_id: request.credential_id,
+        public_key,
+        groups: request.groups,
+        allow_relay: request.allow_relay,
+        allowed_proxy_cidrs: request.allowed_proxy_cidrs,
+        expiry_unix: request.expiry_unix,
+        reusable: request.reusable.unwrap_or(false),
+    };
+    Ok((request.instance, options))
+}
+
+fn parse_renew_pubkey_request(
+    request: RenewPubkeyCredentialRequest,
+) -> anyhow::Result<(Option<InstanceIdentifier>, CredentialPubkeyRenewOptions)> {
+    let public_key: [u8; 32] = request
+        .public_key
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("public_key must contain 32 bytes"))?;
+    if !request.replace_allowed_proxy_cidrs && !request.allowed_proxy_cidrs.is_empty() {
+        anyhow::bail!(
+            "replace_allowed_proxy_cidrs must be true when allowed_proxy_cidrs is non-empty"
+        );
+    }
+    let options = CredentialPubkeyRenewOptions {
+        credential_id: request.credential_id,
+        public_key,
+        groups: request.groups,
+        allow_relay: request.allow_relay,
+        allowed_proxy_cidrs: request
+            .replace_allowed_proxy_cidrs
+            .then_some(request.allowed_proxy_cidrs),
+        expiry_unix: request.expiry_unix,
+        reusable: request.reusable,
+    };
+    Ok((request.instance, options))
 }
 
 #[async_trait::async_trait]
@@ -363,6 +423,30 @@ where
         Ok(UpsertCredentialResponse { changed })
     }
 
+    async fn register_pubkey_credential(
+        &self,
+        _: BaseController,
+        request: RegisterPubkeyCredentialRequest,
+    ) -> rpc_types::error::Result<RegisterPubkeyCredentialResponse> {
+        let (instance, options) = parse_register_pubkey_request(request)?;
+        let changed = self
+            .instance(instance.as_ref())?
+            .register_pubkey_credential(options)?;
+        Ok(RegisterPubkeyCredentialResponse { changed })
+    }
+
+    async fn renew_pubkey_credential(
+        &self,
+        _: BaseController,
+        request: RenewPubkeyCredentialRequest,
+    ) -> rpc_types::error::Result<RenewPubkeyCredentialResponse> {
+        let (instance, options) = parse_renew_pubkey_request(request)?;
+        let changed = self
+            .instance(instance.as_ref())?
+            .renew_pubkey_credential(options)?;
+        Ok(RenewPubkeyCredentialResponse { changed })
+    }
+
     async fn revoke_credential(
         &self,
         _: BaseController,
@@ -490,5 +574,182 @@ mod tests {
         assert_eq!(failed.endpoint, None);
         assert_eq!(failed.tunnel_ip, None);
         assert_eq!(failed.error.as_deref(), Some("activation failed"));
+    }
+
+    #[test]
+    fn parse_register_pubkey_request_validates_key_length_and_defaults_reusable_false() {
+        let valid_key = vec![9u8; 32];
+        let (instance, options) = parse_register_pubkey_request(RegisterPubkeyCredentialRequest {
+            credential_id: "lease-1".to_owned(),
+            public_key: valid_key.clone(),
+            expiry_unix: 253_402_300_799,
+            groups: vec!["dev".to_owned()],
+            allow_relay: true,
+            allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
+            reusable: None,
+            instance: None,
+        })
+        .unwrap();
+        assert!(instance.is_none());
+        assert_eq!(options.credential_id, "lease-1");
+        assert_eq!(options.public_key, [9u8; 32]);
+        assert_eq!(options.groups, vec!["dev".to_owned()]);
+        assert!(options.allow_relay);
+        assert_eq!(options.allowed_proxy_cidrs, vec!["10.0.0.0/24"]);
+        assert_eq!(options.expiry_unix, 253_402_300_799);
+        assert!(!options.reusable);
+
+        let (_, reusable_true) = parse_register_pubkey_request(RegisterPubkeyCredentialRequest {
+            credential_id: "lease-2".to_owned(),
+            public_key: valid_key,
+            expiry_unix: 1_900_000_000,
+            groups: Vec::new(),
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            reusable: Some(true),
+            instance: None,
+        })
+        .unwrap();
+        assert!(reusable_true.reusable);
+
+        for bad_len in [0usize, 31, 33] {
+            let err = parse_register_pubkey_request(RegisterPubkeyCredentialRequest {
+                credential_id: "bad-key".to_owned(),
+                public_key: vec![1u8; bad_len],
+                expiry_unix: 1_900_000_000,
+                groups: Vec::new(),
+                allow_relay: false,
+                allowed_proxy_cidrs: Vec::new(),
+                reusable: None,
+                instance: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("32 bytes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_renew_pubkey_request_handles_preserve_replace_and_validation() {
+        let valid_key = vec![5u8; 32];
+        let (instance, preserved) = parse_renew_pubkey_request(RenewPubkeyCredentialRequest {
+            credential_id: "lease-1".to_owned(),
+            public_key: valid_key.clone(),
+            expiry_unix: 1_900_000_123,
+            groups: vec!["group-b".to_owned()],
+            allow_relay: None,
+            replace_allowed_proxy_cidrs: false,
+            allowed_proxy_cidrs: Vec::new(),
+            reusable: None,
+            instance: None,
+        })
+        .unwrap();
+        assert!(instance.is_none());
+        assert_eq!(preserved.credential_id, "lease-1");
+        assert_eq!(preserved.public_key, [5u8; 32]);
+        assert_eq!(preserved.expiry_unix, 1_900_000_123);
+        assert_eq!(preserved.groups, vec!["group-b".to_owned()]);
+        assert_eq!(preserved.allow_relay, None);
+        assert_eq!(preserved.allowed_proxy_cidrs, None);
+        assert_eq!(preserved.reusable, None);
+
+        let (_, cleared) = parse_renew_pubkey_request(RenewPubkeyCredentialRequest {
+            credential_id: "lease-1".to_owned(),
+            public_key: valid_key.clone(),
+            expiry_unix: 253_402_300_799,
+            groups: Vec::new(),
+            allow_relay: Some(true),
+            replace_allowed_proxy_cidrs: true,
+            allowed_proxy_cidrs: Vec::new(),
+            reusable: Some(false),
+            instance: None,
+        })
+        .unwrap();
+        assert_eq!(cleared.allow_relay, Some(true));
+        assert_eq!(cleared.allowed_proxy_cidrs, Some(Vec::new()));
+        assert_eq!(cleared.reusable, Some(false));
+        assert_eq!(cleared.expiry_unix, 253_402_300_799);
+
+        let (_, replaced) = parse_renew_pubkey_request(RenewPubkeyCredentialRequest {
+            credential_id: "lease-1".to_owned(),
+            public_key: valid_key.clone(),
+            expiry_unix: 1_900_000_456,
+            groups: vec!["ops".to_owned()],
+            allow_relay: Some(false),
+            replace_allowed_proxy_cidrs: true,
+            allowed_proxy_cidrs: vec!["10.1.0.0/24".to_owned()],
+            reusable: Some(true),
+            instance: None,
+        })
+        .unwrap();
+        assert_eq!(
+            replaced.allowed_proxy_cidrs,
+            Some(vec!["10.1.0.0/24".to_owned()])
+        );
+
+        let ambiguous = parse_renew_pubkey_request(RenewPubkeyCredentialRequest {
+            credential_id: "lease-1".to_owned(),
+            public_key: valid_key,
+            expiry_unix: 1_900_000_456,
+            groups: Vec::new(),
+            allow_relay: None,
+            replace_allowed_proxy_cidrs: false,
+            allowed_proxy_cidrs: vec!["10.1.0.0/24".to_owned()],
+            reusable: None,
+            instance: None,
+        })
+        .unwrap_err();
+        assert!(
+            ambiguous
+                .to_string()
+                .contains("replace_allowed_proxy_cidrs"),
+            "{ambiguous}"
+        );
+
+        for bad_len in [0usize, 31, 33] {
+            let err = parse_renew_pubkey_request(RenewPubkeyCredentialRequest {
+                credential_id: "bad-key".to_owned(),
+                public_key: vec![1u8; bad_len],
+                expiry_unix: 1_900_000_000,
+                groups: Vec::new(),
+                allow_relay: None,
+                replace_allowed_proxy_cidrs: false,
+                allowed_proxy_cidrs: Vec::new(),
+                reusable: None,
+                instance: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("32 bytes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn credential_info_to_api_maps_all_sources() {
+        for (source, expected_pb) in [
+            (
+                CredentialSource::LocalGenerated,
+                CredentialSourcePb::CredentialSourceLocalGenerated as i32,
+            ),
+            (
+                CredentialSource::ConfigManaged,
+                CredentialSourcePb::CredentialSourceConfigManaged as i32,
+            ),
+            (
+                CredentialSource::DynamicPubkeyLease,
+                CredentialSourcePb::CredentialSourceDynamicPubkeyLease as i32,
+            ),
+        ] {
+            let api = credential_info_to_api(CoreCredentialInfo {
+                credential_id: "cred-1".to_owned(),
+                groups: vec!["ops".to_owned()],
+                allow_relay: false,
+                expiry_unix: 1_900_000_000,
+                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
+                reusable: Some(false),
+                public_key_fingerprint: "ab".repeat(32),
+                source,
+            });
+            assert_eq!(api.source, expected_pb);
+            assert_eq!(api.reusable, Some(false));
+        }
     }
 }
