@@ -4,13 +4,10 @@ use anyhow::Context as _;
 use super::CompressorAlgo;
 
 #[cfg(feature = "lzo")]
-pub(super) fn compress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    lzokay_native::compress(data).with_context(|| {
-        format!(
-            "Failed to compress data with algorithm: {:?}",
-            compress_algo
-        )
-    })
+pub(super) fn compress(data: &[u8], _compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    lzo1x::compress_fast_into(data, &mut out);
+    Ok(out)
 }
 
 #[cfg(not(feature = "lzo"))]

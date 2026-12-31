@@ -2912,6 +2912,7 @@ dependencies = [
  "rand 0.8.8",
  "reed-solomon-erasure",
  "ring",
+ "rust-lzo1x",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -8231,6 +8232,11 @@ dependencies = [
  "toml 0.8.23",
  "triomphe",
 ]
+
+[[package]]
+name = "rust-lzo1x"
+version = "0.5.0"
+source = "git+https://github.com/antimatter-studios/rust-lzo1x?rev=25a51187866de3e2f890ff28b68a3d5ea156cc88#25a51187866de3e2f890ff28b68a3d5ea156cc88"
 
 [[package]]
 name = "rust_decimal"
