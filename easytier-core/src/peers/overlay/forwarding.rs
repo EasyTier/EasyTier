@@ -33,6 +33,10 @@ pub(super) async fn run(
         let Some(header) = packet.peer_manager_header() else {
             continue;
         };
+        if !ingress.accepts_sender(header, node.id) {
+            tracing::debug!(?header, ?ingress, "overlay drops unauthenticated packet");
+            continue;
+        }
         let destination = header.to_peer_id.get();
         if destination == node.id {
             for packet in packet.into_batch() {

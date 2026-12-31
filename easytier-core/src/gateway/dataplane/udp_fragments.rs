@@ -242,19 +242,19 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let ip = Ipv4Packet::new_checked(bytes.as_slice()).unwrap();
+                let ip = Ipv4Packet::new_checked(&bytes[..]).unwrap();
                 assert!(ip.more_frags() || ip.frag_offset() != 0);
                 let last = !ip.more_frags();
                 // Keep the old route live regardless of test-machine scheduling.
                 for context in cache.packets.values_mut() {
                     context.last_seen = Instant::now();
                 }
-                let mut packet = ZCPacket::new_with_payload(&bytes);
+                let mut packet = ZCPacket::new_with_payload(&bytes[..]);
                 packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
                 let result = cache.process(packet, Some(UDP_LOCAL_IP), &flows, &sender);
                 if port == local.port() {
                     assert!(matches!(result, PeerPacketFilterResult::Consumed));
-                    assert_eq!(receiver.try_recv().unwrap().payload(), bytes);
+                    assert_eq!(receiver.try_recv().unwrap().payload(), &bytes[..]);
                 } else {
                     assert!(matches!(result, PeerPacketFilterResult::Pass(_)));
                     assert!(receiver.try_recv().is_err());

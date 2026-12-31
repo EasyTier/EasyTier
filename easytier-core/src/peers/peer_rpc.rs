@@ -7,8 +7,27 @@ use crate::{
     config::PeerId,
     foundation::stats::{ArcRpcMetrics, RpcMetricsProvider},
     packet::ZCPacket,
+    proto::rpc_types::{
+        self,
+        controller::{BaseController, Controller as _},
+    },
     rpc::{self, bidirect::BidirectRpcManager},
 };
+
+/// Refuses a request that names another peer than the one that sent it.
+pub(crate) fn ensure_caller(
+    ctrl: &BaseController,
+    claimed_peer_id: PeerId,
+) -> rpc_types::error::Result<()> {
+    if ctrl.caller_peer_id() != Some(claimed_peer_id) {
+        return Err(anyhow::anyhow!(
+            "peer {:?} sent a request for peer {claimed_peer_id}",
+            ctrl.caller_peer_id()
+        )
+        .into());
+    }
+    Ok(())
+}
 
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]

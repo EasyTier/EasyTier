@@ -370,6 +370,7 @@ pub struct PeerConn {
 
     my_peer_id: PeerId,
     peer_id_hint: Option<PeerId>,
+    local_network_only: bool,
     context: ArcPeerContext,
 
     secure_mode_cfg: Option<SecureModeConfig>,
@@ -485,6 +486,7 @@ impl PeerConn {
 
             my_peer_id,
             peer_id_hint,
+            local_network_only: false,
             context,
 
             secure_mode_cfg,
@@ -1022,17 +1024,6 @@ impl PeerConn {
             .secret_proof(&handshake_hash_for_proof)
             .map(|mac| mac.finalize().into_bytes().to_vec());
 
-        // Send a full digest even without a network secret, so servers that
-        // expect exactly 32 bytes can read it.
-        let secret_digest =
-            Self::noise_secret_digest_from_msg3(&self.context.secret_digest(&network))?;
-
-        let msg3_pb = PeerConnNoiseMsg3Pb {
-            a_conn_id_echo: Some(a_conn_id.into()),
-            b_conn_id_echo: msg2_pb.b_conn_id,
-            secret_proof_32,
-            secret_digest: secret_digest.to_vec(),
-        };
         let remote_static_key = Self::remote_key(&hs)?;
 
         // Verify server authentication using unified logic
@@ -1059,13 +1050,32 @@ impl PeerConn {
         );
 
         let algo = self.context.flags().encryption_algorithm.clone();
-        if (self.is_attached() || self.context.feature_flags().overlay_owner_peer_id.is_some())
+        if (self.is_attached()
+            || self.local_network_only
+            || self.context.feature_flags().overlay_owner_peer_id.is_some())
             && network.network_name != remote_network_name
         {
             return Err(Error::SecretKeyError(
                 "peer outside local network".to_owned(),
             ));
         }
+        // Send a full digest even without a network secret, so servers that
+        // expect exactly 32 bytes can read it.
+        let secret_digest =
+            Self::noise_secret_digest_from_msg3(&self.context.secret_digest(&network))?;
+        // A shared node admits nodes of our network by the digest alone. A credential
+        // peer must not learn it, and doesn't need it to recognize us.
+        let sent_secret_digest = if peer_identity_type == PeerIdentityType::Credential {
+            NetworkSecretDigest::default()
+        } else {
+            secret_digest
+        };
+        let msg3_pb = PeerConnNoiseMsg3Pb {
+            a_conn_id_echo: Some(a_conn_id.into()),
+            b_conn_id_echo: msg2_pb.b_conn_id,
+            secret_proof_32,
+            secret_digest: sent_secret_digest.to_vec(),
+        };
         let root_key = RootContext {
             msg1_hash: &server_handshake_hash,
             network: &network.network_name,
@@ -1398,6 +1408,11 @@ impl PeerConn {
             .ok_or_else(|| Error::WaitRespError("missing remote static key".to_owned()))
     }
 
+    /// Makes the Noise handshake as a client fail if the server is in another network.
+    pub(crate) fn set_local_network_only(&mut self, local_network_only: bool) {
+        self.local_network_only = local_network_only;
+    }
+
     pub(crate) fn set_foreign_context(&mut self, context: ArcPeerContext) {
         self.foreign_context = Some(context);
     }
@@ -1679,6 +1694,10 @@ impl PeerConn {
             peer_id: self.get_peer_id(),
             conn_id: self.conn_id,
             origin: self.origin,
+            noise_identity: self
+                .noise_handshake_result
+                .as_ref()
+                .map(|noise| noise.peer_identity_type),
         };
         let control_network_name = conn_info_for_instrument.network_name.clone();
 

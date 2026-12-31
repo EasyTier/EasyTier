@@ -979,6 +979,7 @@ async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
             peer_id: 1,
             conn_id: server_conn_id,
             origin: PeerConnectionOrigin::Attached,
+            noise_identity: None,
         }
     );
 }
@@ -1068,4 +1069,84 @@ async fn peer_map_reselects_cached_connection_after_close() {
         client_map.get_peer_default_conn_id(2).await,
         Some(first_conn_id)
     );
+}
+
+/// An admin node that trusts every credential.
+struct TrustingAdminContext(NoopPeerContext);
+
+impl crate::peers::context::PeerContext for TrustingAdminContext {
+    fn network_identity(&self) -> NetworkIdentity {
+        self.0.network_identity()
+    }
+
+    fn flags(&self) -> crate::proto::common::Flags {
+        self.0.flags()
+    }
+
+    fn secure_mode(&self) -> Option<crate::proto::common::SecureModeConfig> {
+        self.0.secure_mode()
+    }
+
+    fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+        self.0.secret_proof(challenge)
+    }
+
+    fn is_credential_trusted(&self, _pubkey: &[u8], _network_name: &str) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn client_only_sends_the_secret_digest_to_nodes_that_need_it() {
+    let identity = NetworkIdentity::new("net".into(), "secret".into());
+    let digest = identity.secret_digest().unwrap();
+    // The server is a credential peer, an admin node or a shared node.
+    for (role_hint, knows_secret, local_network_only, expected) in [
+        (1, false, false, Some([0; 32])),
+        (1, true, false, Some(digest)),
+        (1, true, true, Some(digest)),
+        (2, false, false, Some(digest)),
+        (2, false, true, None),
+    ] {
+        let context: ArcPeerContext = Arc::new(TrustingAdminContext(
+            NoopPeerContext::new(identity.clone()).with_secure_mode(secure_mode_config(1)),
+        ));
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, context.clone(), client_tunnel, Arc::default());
+        client.set_local_network_only(local_network_only);
+        let mut server = NoiseTestPeer::new(2, server_tunnel, false);
+        let responder = async {
+            let (msg1, client_peer_id) = server
+                .recv::<PeerConnNoiseMsg1Pb>(PacketType::NoiseHandshakeMsg1)
+                .await;
+            let proof = context.secret_proof(server.handshake_hash()).unwrap();
+            let msg2 = PeerConnNoiseMsg2Pb {
+                b_network_name: if role_hint == 1 {
+                    msg1.a_network_name.clone()
+                } else {
+                    format!("fg-{}", msg1.a_network_name)
+                },
+                role_hint,
+                action: PeerConnSessionActionPb::Create as i32,
+                root_key_32: Some(vec![9; 32]),
+                b_conn_id: Some(uuid::Uuid::new_v4().into()),
+                a_conn_id_echo: msg1.a_conn_id,
+                secret_proof_32: knows_secret
+                    .then(|| hmac::Mac::finalize(proof).into_bytes().to_vec()),
+                server_encryption_algorithm: "aes-gcm".to_owned(),
+                ..Default::default()
+            };
+            server
+                .send(msg2, PacketType::NoiseHandshakeMsg2, client_peer_id)
+                .await;
+            let msg3 = server.recv::<PeerConnNoiseMsg3Pb>(PacketType::NoiseHandshakeMsg3);
+            timeout(Duration::from_millis(200), msg3)
+                .await
+                .ok()
+                .map(|(msg3, _)| msg3.secret_digest)
+        };
+        let (client_ret, sent_digest) = tokio::join!(client.do_handshake_as_client(), responder);
+        assert_eq!(client_ret.is_ok(), expected.is_some(), "{client_ret:?}");
+        assert_eq!(sent_digest, expected.map(|digest| digest.to_vec()));
+    }
 }
