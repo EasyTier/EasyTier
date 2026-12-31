@@ -16,6 +16,12 @@ export class GUIRemoteClient implements Api.RemoteClient {
     async get_vpn_portal_info(inst_id: string): Promise<NetworkTypes.VpnPortalInfo | undefined> {
         return backend.getVpnPortalInfo(inst_id);
     }
+    async set_wireguard_client(inst_id: string, config: NetworkTypes.WireGuardClientConfig): Promise<undefined> {
+        await backend.setWireGuardClient(inst_id, config);
+    }
+    async remove_wireguard_client(inst_id: string, name?: string): Promise<undefined> {
+        await backend.removeWireGuardClient(inst_id, name);
+    }
     async add_vpn_portal_client(inst_id: string, client: { name: string, virtual_ip: string, groups: string[] }): Promise<undefined> {
         await backend.addVpnPortalClient(inst_id, client);
     }

@@ -8,7 +8,9 @@ use crate::management::remote_client::{ListNetworkProps, RemoteClientManager, St
 use crate::rpc::bidirect::BidirectRpcManager;
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
-use easytier_proto::api::config::{ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch};
+use easytier_proto::api::config::{
+    ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch, WireGuardClientPatch,
+};
 use easytier_proto::api::logger::{LoggerRpc, LoggerRpcClientFactory, SetLoggerConfigRequest};
 use easytier_proto::api::manage::RunNetworkInstanceRequest;
 use easytier_proto::api::manage::{WebClientService, WebClientServiceClientFactory};
@@ -610,6 +612,18 @@ impl<H: ManagementHost> ApplicationClient<H> {
     ) -> anyhow::Result<()> {
         let _operation = self.operations.lock().await;
         self.handle_patch_vpn_portal_clients(app, instance_id, patches)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
+    pub async fn patch_wireguard_client(
+        &self,
+        app: H,
+        instance_id: Uuid,
+        patch: WireGuardClientPatch,
+    ) -> anyhow::Result<()> {
+        let _operation = self.operations.lock().await;
+        self.handle_patch_wireguard_client(app, instance_id, patch)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
     }

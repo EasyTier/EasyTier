@@ -60,6 +60,7 @@ use easytier::{
                 ShowNodeInfoRequest, StatsRpc, StatsRpcClientFactory, TcpProxyEntryState,
                 TcpProxyEntryTransportType, TcpProxyRpc, TcpProxyRpcClientFactory,
                 TrustedKeySourcePb, VpnPortalInfo, VpnPortalRpc, VpnPortalRpcClientFactory,
+                WireGuardClientInfo, WireGuardClientStatePb,
                 instance_identifier::{InstanceSelector, Selector},
                 list_global_foreign_network_response, list_peer_route_pair,
             },
@@ -138,7 +139,7 @@ enum SubCommand {
     Route(RouteArgs),
     #[command(about = "show global peers info")]
     PeerCenter,
-    #[command(about = "manage vpn portal (wireguard) clients")]
+    #[command(about = "manage vpn portal (wireguard) devices and external client")]
     VpnPortal(VpnPortalArgs),
     #[command(about = "inspect self easytier-core status")]
     Node(NodeArgs),
@@ -1331,6 +1332,45 @@ records = [
             vec!["--daemon"]
         );
     }
+
+    #[test]
+    fn format_wg_client_status_renders_connected_and_unconfigured() {
+        let unconfigured = format_wg_client_status(&WireGuardClientInfo::default());
+        assert!(unconfigured.contains("not configured"), "{unconfigured}");
+
+        let info = WireGuardClientInfo {
+            name: "office".to_owned(),
+            configured: true,
+            running: true,
+            state: WireGuardClientStatePb::Connected as i32,
+            endpoint: "wg.example.com:51820".to_owned(),
+            resolved_endpoint: Some("198.51.100.10:51820".to_owned()),
+            local_address: "10.8.0.2/24".to_owned(),
+            public_key: "client-pub".to_owned(),
+            peer_public_key: "server-pub".to_owned(),
+            allowed_ips: vec!["10.8.0.1/32".to_owned(), "192.168.50.0/24".to_owned()],
+            advertised_cidrs: vec!["10.8.0.1/32".to_owned(), "192.168.50.0/24".to_owned()],
+            local_tun_cidrs: vec!["10.8.0.1/32".to_owned()],
+            mtu: 1420,
+            persistent_keepalive: Some(25),
+            tx_bytes: 1024,
+            rx_bytes: 2048,
+            tx_packets: 10,
+            rx_packets: 20,
+            last_handshake_unix_secs: Some(1_700_000_000),
+            last_handshake_age_secs: Some(15),
+            last_error: None,
+        };
+        let rendered = format_wg_client_status(&info);
+        assert!(rendered.contains("office"), "{rendered}");
+        assert!(rendered.contains("connected"), "{rendered}");
+        assert!(
+            rendered.contains("wg.example.com:51820 (198.51.100.10:51820)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("10.8.0.2/24"), "{rendered}");
+        assert!(rendered.contains("15s ago"), "{rendered}");
+    }
 }
 
 fn format_proxy_cidrs(value: &str) -> String {
@@ -1339,6 +1379,75 @@ fn format_proxy_cidrs(value: &str) -> String {
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn format_wg_client_status(info: &WireGuardClientInfo) -> String {
+    if !info.configured && !info.running {
+        return "WireGuard client is not configured".to_owned();
+    }
+
+    let state = if !info.running {
+        "configured (not running)"
+    } else {
+        match WireGuardClientStatePb::try_from(info.state) {
+            Ok(WireGuardClientStatePb::Connected) => "connected",
+            Ok(WireGuardClientStatePb::Connecting) => "connecting",
+            Ok(WireGuardClientStatePb::Disconnected) => "disconnected",
+            Ok(WireGuardClientStatePb::Error) => "error",
+            _ => "unknown",
+        }
+    };
+
+    let endpoint = match info.resolved_endpoint.as_deref() {
+        Some(resolved) if resolved != info.endpoint => format!("{} ({resolved})", info.endpoint),
+        _ => info.endpoint.clone(),
+    };
+    let keepalive = match info.persistent_keepalive {
+        Some(secs) if secs > 0 => format!("{secs}s"),
+        _ => "disabled".to_owned(),
+    };
+    let last_handshake = match info.last_handshake_age_secs {
+        Some(age) => format!("{age}s ago"),
+        None => "never".to_owned(),
+    };
+    let traffic = format!(
+        "TX {} ({} pkts) / RX {} ({} pkts)",
+        format_size(info.tx_bytes, humansize::BINARY),
+        info.tx_packets,
+        format_size(info.rx_bytes, humansize::BINARY),
+        info.rx_packets,
+    );
+
+    let mut builder = tabled::builder::Builder::default();
+    builder.push_record(["Field", "Value"]);
+    if !info.name.is_empty() {
+        builder.push_record(["Name", info.name.as_str()]);
+    }
+    builder.push_record(["State", state]);
+    builder.push_record(["Endpoint", endpoint.as_str()]);
+    builder.push_record(["Local Tunnel IP", info.local_address.as_str()]);
+    if !info.public_key.is_empty() {
+        builder.push_record(["Public Key", info.public_key.as_str()]);
+    }
+    builder.push_record(["Peer Public Key", info.peer_public_key.as_str()]);
+    builder.push_record(["Allowed IPs", info.allowed_ips.join(", ").as_str()]);
+    if !info.advertised_cidrs.is_empty() {
+        builder.push_record([
+            "Advertised CIDRs",
+            info.advertised_cidrs.join(", ").as_str(),
+        ]);
+    }
+    if !info.local_tun_cidrs.is_empty() {
+        builder.push_record(["Local TUN CIDRs", info.local_tun_cidrs.join(", ").as_str()]);
+    }
+    builder.push_record(["MTU", info.mtu.to_string().as_str()]);
+    builder.push_record(["Keepalive", keepalive.as_str()]);
+    builder.push_record(["Last Handshake", last_handshake.as_str()]);
+    builder.push_record(["Traffic", traffic.as_str()]);
+    if let Some(error) = info.last_error.as_deref() {
+        builder.push_record(["Last Error", error]);
+    }
+    builder.build().with(Style::markdown()).to_string()
 }
 
 #[derive(serde::Serialize)]
@@ -3494,6 +3603,17 @@ impl<'a> CommandHandler<'a> {
                 );
                 if let Some(error) = &client.error {
                     println!("error: {error}");
+                }
+            }
+            let wg_clients: Vec<&WireGuardClientInfo> = resp
+                .wireguard_clients
+                .iter()
+                .filter(|info| info.configured || info.running)
+                .collect();
+            if !wg_clients.is_empty() {
+                println!("\nExternal WireGuard Clients ({}):", wg_clients.len());
+                for wg_client in wg_clients {
+                    println!("{}", format_wg_client_status(wg_client));
                 }
             }
             Ok(())

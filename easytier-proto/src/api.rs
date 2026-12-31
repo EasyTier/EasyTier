@@ -434,6 +434,7 @@ mod tests {
             wireguard_listen: "0.0.0.0:51820".to_owned(),
             wireguard_private_key: Some("private-key-material".to_owned()),
             clients: Vec::new(),
+            client: None,
         };
 
         let debug = format!("{config:?}");

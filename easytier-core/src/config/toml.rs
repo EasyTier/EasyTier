@@ -7,7 +7,14 @@ use std::{
 };
 
 use super::{DhcpConfig, normalize_secure_mode_config};
-pub use super::{EncryptionAlgorithm, gateway::PortForwardConfig as PortForwardRule};
+pub use super::{
+    EncryptionAlgorithm,
+    gateway::PortForwardConfig as PortForwardRule,
+    wireguard_client::{
+        DEFAULT_WIREGUARD_MTU, DEFAULT_WIREGUARD_PERSISTENT_KEEPALIVE_SECS, MIN_WIREGUARD_MTU,
+        ValidatedWireGuardClientConfig, WireGuardClientConfig, WireGuardEndpoint,
+    },
+};
 use anyhow::Context;
 #[cfg(feature = "rich-config-errors")]
 use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, ReportKind, Source};
@@ -144,6 +151,11 @@ pub trait ConfigLoader: Send + Sync {
 
     fn get_vpn_portal_config(&self) -> Option<VpnPortalConfig>;
     fn set_vpn_portal_config(&self, config: VpnPortalConfig);
+
+    fn get_wireguard_client_configs(&self) -> Vec<WireGuardClientConfig> {
+        Vec::new()
+    }
+    fn set_wireguard_client_configs(&self, _configs: Vec<WireGuardClientConfig>) {}
 
     fn get_flags(&self) -> Flags;
     /// Replace all flags with explicitly supplied values.
@@ -371,11 +383,14 @@ impl LoggingConfigLoader for &LoggingConfig {
 pub struct VpnPortalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    pub wireguard_listen: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_listen: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_private_key: Option<String>,
     #[serde(default)]
     pub clients: Vec<VpnPortalClientConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_clients: Vec<WireGuardClientConfig>,
 }
 
 impl std::fmt::Debug for VpnPortalConfig {
@@ -389,6 +404,7 @@ impl std::fmt::Debug for VpnPortalConfig {
                 &self.wireguard_private_key.as_ref().map(|_| "<redacted>"),
             )
             .field("clients", &self.clients)
+            .field("external_clients", &self.external_clients)
             .finish()
     }
 }
@@ -585,13 +601,15 @@ impl TomlConfig {
         {
             *private_key = REDACTED.to_owned();
         }
-        if let Some(private_key) = config
-            .vpn_portal_config
-            .as_mut()
-            .and_then(|portal| portal.wireguard_private_key.as_mut())
-            && !private_key.is_empty()
-        {
-            *private_key = REDACTED.to_owned();
+        if let Some(portal) = config.vpn_portal_config.as_mut() {
+            if let Some(private_key) = portal.wireguard_private_key.as_mut()
+                && !private_key.is_empty()
+            {
+                *private_key = REDACTED.to_owned();
+            }
+            for wg_client in &mut portal.external_clients {
+                wg_client.redact_secrets();
+            }
         }
         if let Some(declarations) = config
             .acl
@@ -644,6 +662,15 @@ impl TomlConfig {
             .map(normalize_secure_mode_config)
             .transpose()
             .context("failed to normalize [secure_mode] config")?;
+        if let Some(portal) = config
+            .vpn_portal_config
+            .as_ref()
+            .filter(|portal| portal.enabled != Some(false))
+            && !portal.external_clients.is_empty()
+        {
+            super::wireguard_client::validate_wireguard_clients(&portal.external_clients)
+                .context("failed to validate [vpn_portal_config.external_clients] config")?;
+        }
         let has_network_identity = config.network_identity.is_some();
 
         let config = TomlConfig {
@@ -951,6 +978,60 @@ impl ConfigLoader for TomlConfig {
     }
     fn set_vpn_portal_config(&self, config: VpnPortalConfig) {
         self.config.lock().unwrap().vpn_portal_config = Some(config);
+    }
+
+    fn get_wireguard_client_configs(&self) -> Vec<WireGuardClientConfig> {
+        self.config
+            .lock()
+            .unwrap()
+            .vpn_portal_config
+            .as_ref()
+            .filter(|portal| portal.enabled != Some(false))
+            .map(|portal| {
+                portal
+                    .external_clients
+                    .iter()
+                    .cloned()
+                    .map(|mut cfg| {
+                        cfg.name = cfg.normalized_name();
+                        cfg
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn set_wireguard_client_configs(&self, clients: Vec<WireGuardClientConfig>) {
+        let normalized: Vec<WireGuardClientConfig> = clients
+            .into_iter()
+            .map(|mut cfg| {
+                cfg.name = cfg.normalized_name();
+                cfg
+            })
+            .collect();
+        let mut guard = self.config.lock().unwrap();
+        match (guard.vpn_portal_config.as_mut(), normalized.is_empty()) {
+            (Some(portal), _) => {
+                portal.external_clients = normalized;
+                if portal.wireguard_listen.is_none()
+                    && portal.clients.is_empty()
+                    && portal.external_clients.is_empty()
+                    && portal.wireguard_private_key.is_none()
+                {
+                    guard.vpn_portal_config = None;
+                }
+            }
+            (None, false) => {
+                guard.vpn_portal_config = Some(VpnPortalConfig {
+                    enabled: Some(true),
+                    wireguard_listen: None,
+                    wireguard_private_key: None,
+                    clients: Vec::new(),
+                    external_clients: normalized,
+                });
+            }
+            (None, true) => {}
+        }
     }
 
     fn get_flags(&self) -> Flags {
@@ -1986,6 +2067,83 @@ source = "user"
         assert!(loaded.get_ipv6_public_addr_provider());
         assert!(loaded.get_ipv6_public_addr_auto());
         assert_eq!(loaded.get_ipv6_public_addr_prefix(), Some(prefix));
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn test_wireguard_client_toml_roundtrip_and_redaction() {
+        let client_secret = x25519_dalek::StaticSecret::from([11u8; 32]);
+        let server_secret = x25519_dalek::StaticSecret::from([22u8; 32]);
+        let server_public = x25519_dalek::PublicKey::from(&server_secret);
+        let private_key_b64 = BASE64_STANDARD.encode(client_secret.to_bytes());
+        let peer_public_b64 = BASE64_STANDARD.encode(server_public.as_bytes());
+        let psk_b64 = BASE64_STANDARD.encode([33u8; 32]);
+
+        let toml_input = format!(
+            r#"
+[[vpn_portal_config.external_clients]]
+name = "office"
+private_key = "{private_key_b64}"
+address = "10.9.0.2/24"
+peer_public_key = "{peer_public_b64}"
+preshared_key = "{psk_b64}"
+endpoint = "wg.example.com:51820"
+allowed_ips = ["10.9.0.1/32", "192.168.88.0/24"]
+persistent_keepalive = 30
+mtu = 1380
+"#
+        );
+
+        let config = TomlConfigLoader::new_from_str(&toml_input).unwrap();
+        let wg = config.get_wireguard_client_configs().pop().unwrap();
+        assert_eq!(wg.name, "office");
+        assert!(wg.is_enabled());
+        assert_eq!(wg.address, "10.9.0.2/24".parse().unwrap());
+        assert_eq!(wg.endpoint, "wg.example.com:51820");
+        assert_eq!(wg.persistent_keepalive, Some(30));
+        assert_eq!(wg.mtu, Some(1380));
+        assert_eq!(wg.allowed_ips.len(), 2);
+
+        let dumped = config.dump();
+        let reloaded = TomlConfigLoader::new_from_str(&dumped).unwrap();
+        assert_eq!(reloaded.get_wireguard_client_configs(), vec![wg]);
+
+        let redacted = config.dump_redacted();
+        assert!(!redacted.contains(&private_key_b64));
+        assert!(!redacted.contains(&psk_b64));
+        assert!(redacted.contains(&peer_public_b64));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn test_wireguard_client_toml_validation_and_disabled_passthrough() {
+        let invalid_enabled = r#"
+[[vpn_portal_config.external_clients]]
+private_key = "bad"
+address = "10.9.0.2/32"
+peer_public_key = "bad"
+endpoint = "198.51.100.1:51820"
+allowed_ips = ["10.9.0.1/32"]
+"#;
+        let err = TomlConfigLoader::new_from_str(invalid_enabled).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("failed to validate [vpn_portal_config.external_clients] config"),
+            "{err:#}"
+        );
+
+        let disabled = r#"
+[[vpn_portal_config.external_clients]]
+enabled = false
+private_key = ""
+address = "10.9.0.2/32"
+peer_public_key = ""
+endpoint = ""
+allowed_ips = []
+"#;
+        let cfg = TomlConfigLoader::new_from_str(disabled).unwrap();
+        let wg = cfg.get_wireguard_client_configs().pop().unwrap();
+        assert!(!wg.is_enabled());
     }
 }
 

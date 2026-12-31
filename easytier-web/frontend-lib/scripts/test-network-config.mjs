@@ -141,6 +141,18 @@ function allFieldFixture() {
         virtual_ip: '10.9.8.10',
         groups: ['ops'],
       }],
+      external_clients: [{
+        name: 'office',
+        enabled: true,
+        private_key: 'wg-client-private-key',
+        address: '10.8.0.2/24',
+        peer_public_key: 'wg-server-public-key',
+        preshared_key: 'wg-preshared-key',
+        endpoint: 'wg.example.com:51820',
+        allowed_ips: ['10.8.0.1/32', '192.168.50.0/24'],
+        persistent_keepalive: 25,
+        mtu: 1380,
+      }],
     },
     advanced_settings: true,
     listener_urls: ['tcp://0.0.0.0:12010', 'udp://0.0.0.0:12010'],
@@ -311,6 +323,11 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.vpn_portal_config.wireguard_listen, '0.0.0.0:23000')
   assert.equal(backend.vpn_portal_config.clients[0].name, 'phone-a')
   assert.deepEqual(backend.vpn_portal_config.clients[0].groups, ['ops'])
+  assert.equal(backend.vpn_portal_config.external_clients[0].name, 'office')
+  assert.equal(backend.vpn_portal_config.external_clients[0].endpoint, 'wg.example.com:51820')
+  assert.equal(backend.vpn_portal_config.external_clients[0].address, '10.8.0.2/24')
+  assert.deepEqual(backend.vpn_portal_config.external_clients[0].allowed_ips, ['10.8.0.1/32', '192.168.50.0/24'])
+  assert.equal(backend.vpn_portal_config.external_clients[0].mtu, 1380)
   assert.equal(backend.secure_mode.enabled, true)
   assert.equal(backend.secure_mode.local_private_key, 'private-key')
   assert.equal(backend.acl.acl_v1.chains[0].chain_type, 'Forward')

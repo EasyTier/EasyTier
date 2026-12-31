@@ -18,6 +18,8 @@ mod socks5;
 #[cfg(feature = "proxy-packet")]
 pub mod udp_broadcast;
 pub mod vpn_portal;
+#[cfg(feature = "vpn-portal")]
+pub mod wg_client;
 
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use dataplane::DataPlaneRuntime;

@@ -26,4 +26,14 @@ where
     ) -> anyhow::Result<Vec<PortalClientConfig>> {
         self.vpn_portal.update_clients(clients, runtime).await
     }
+
+    /// Replaces the outbound WireGuard client bridge configurations at runtime
+    /// without restarting the instance.
+    #[cfg(feature = "vpn-portal")]
+    pub(crate) async fn update_wireguard_clients(
+        &self,
+        configs: Vec<crate::config::wireguard_client::WireGuardClientConfig>,
+    ) -> anyhow::Result<()> {
+        self.wireguard_bridge.update_configs(configs).await
+    }
 }

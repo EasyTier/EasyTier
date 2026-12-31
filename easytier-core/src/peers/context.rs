@@ -888,14 +888,22 @@ impl PeerContext for CorePeerContext {
     }
 
     fn proxy_cidrs(&self) -> Vec<Ipv4Cidr> {
-        self.snapshot()
+        let snapshot = self.config.snapshot();
+        let mut cidrs: Vec<Ipv4Cidr> = snapshot
+            .peer
             .runtime
             .core
             .routes
             .proxy_networks
             .iter()
             .filter_map(|proxy| config_ipv4_cidr(proxy.mapped.as_ref().unwrap_or(&proxy.real)))
-            .collect()
+            .collect();
+        for cidr in &snapshot.services.wg_bridge_advertised_cidrs {
+            if !cidrs.contains(cidr) {
+                cidrs.push(*cidr);
+            }
+        }
+        cidrs
     }
 
     fn proxy_networks(&self) -> Vec<ProxyNetworkConfig> {

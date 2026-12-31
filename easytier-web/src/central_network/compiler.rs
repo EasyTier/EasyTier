@@ -1117,6 +1117,7 @@ mod tests {
             wireguard_listen: "0.0.0.0:22020".to_owned(),
             wireguard_private_key: Some(credential_secret("portal")),
             clients: vec![client.clone()],
+            external_clients: Vec::new(),
         };
         let mut overrides = NetworkConfig {
             vpn_portal_config: Some(portal.clone()),

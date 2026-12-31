@@ -259,6 +259,7 @@ message VpnPortalInfo {
   repeated string connected_clients = 3 [deprecated = true];
   repeated VpnPortalClientInfo clients = 4;
   optional string listener = 5;
+  repeated WireGuardClientInfo wireguard_clients = 6;
 }
 
 message GetVpnPortalInfoRequest { InstanceIdentifier instance = 1; }
@@ -267,6 +268,38 @@ message GetVpnPortalInfoResponse { VpnPortalInfo vpn_portal_info = 1; }
 service VpnPortalRpc {
   rpc GetVpnPortalInfo(GetVpnPortalInfoRequest)
       returns (GetVpnPortalInfoResponse);
+}
+
+enum WireGuardClientStatePb {
+  WIRE_GUARD_CLIENT_STATE_PB_UNSPECIFIED = 0;
+  WIRE_GUARD_CLIENT_STATE_PB_DISCONNECTED = 1;
+  WIRE_GUARD_CLIENT_STATE_PB_CONNECTING = 2;
+  WIRE_GUARD_CLIENT_STATE_PB_CONNECTED = 3;
+  WIRE_GUARD_CLIENT_STATE_PB_ERROR = 4;
+}
+
+message WireGuardClientInfo {
+  bool configured = 1;
+  bool running = 2;
+  WireGuardClientStatePb state = 3;
+  string endpoint = 4;
+  optional string resolved_endpoint = 5;
+  string local_address = 6;
+  string public_key = 7;
+  string peer_public_key = 8;
+  repeated string allowed_ips = 9;
+  repeated string advertised_cidrs = 10;
+  repeated string local_tun_cidrs = 11;
+  uint32 mtu = 12;
+  optional uint32 persistent_keepalive = 13;
+  uint64 tx_bytes = 14;
+  uint64 rx_bytes = 15;
+  uint64 tx_packets = 16;
+  uint64 rx_packets = 17;
+  optional int64 last_handshake_unix_secs = 18;
+  optional uint64 last_handshake_age_secs = 19;
+  optional string last_error = 20;
+  string name = 21;
 }
 
 enum TcpProxyEntryTransportType {

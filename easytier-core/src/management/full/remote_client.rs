@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use easytier_proto::{
-    api::config::{ConfigRpc, InstanceConfigPatch, PatchConfigRequest, VpnPortalClientPatch},
+    api::config::{
+        ConfigRpc, InstanceConfigPatch, PatchConfigRequest, VpnPortalClientPatch,
+        WireGuardClientPatch,
+    },
     api::instance::{InstanceIdentifier, instance_identifier},
     api::manage::{
         CollectNetworkInfoRequest, CollectNetworkInfoResponse, DeleteNetworkInstanceRequest,
@@ -99,6 +102,78 @@ where
 
         // PatchConfig persists the node's TOML file, when present. GUI and
         // Web also own saved configurations that must retain this change.
+        let (config, source) = if let Some(desired) = desired {
+            desired
+        } else {
+            let rpc = self
+                .get_rpc_client(identify.clone())
+                .ok_or(RemoteClientError::ClientNotFound)?;
+            let response = rpc
+                .get_network_instance_config(
+                    BaseController::default(),
+                    GetNetworkInstanceConfigRequest {
+                        inst_id: Some(inst_id.into()),
+                    },
+                )
+                .await?;
+            let config = response.config.ok_or_else(|| {
+                RemoteClientError::NotFound(format!("No running network instance: {inst_id}"))
+            })?;
+            let source = config_source_from_rpc(response.source).unwrap_or(ConfigSource::User);
+            (config, source)
+        };
+        self.get_storage()
+            .insert_or_update_user_network_config(identify, inst_id, config, source)
+            .await
+            .map_err(RemoteClientError::PersistentError)
+    }
+
+    async fn handle_patch_wireguard_client(
+        &self,
+        identify: T,
+        inst_id: uuid::Uuid,
+        patch: WireGuardClientPatch,
+    ) -> Result<(), RemoteClientError<E>> {
+        let stored = self
+            .get_storage()
+            .get_network_config(identify.clone(), &inst_id.to_string())
+            .await
+            .map_err(RemoteClientError::PersistentError)?;
+        let mut desired = None;
+        if let Some(stored) = stored {
+            let mut config = stored
+                .get_network_config()
+                .map_err(RemoteClientError::PersistentError)?;
+            let candidate = config
+                .gen_config()
+                .map_err(|e| RemoteClientError::Other(e.to_string()))?;
+            super::config_patch::apply_wireguard_client_patch(&candidate, patch.clone())
+                .map_err(|e| RemoteClientError::Other(e.to_string()))?;
+            let _ = crate::instance::CoreInstanceConfig::from_toml(&candidate)
+                .map_err(|e| RemoteClientError::Other(e.to_string()))?;
+            let updated = NetworkConfig::new_from_config(&candidate)
+                .map_err(|e| RemoteClientError::Other(e.to_string()))?;
+            config.vpn_portal_config = updated.vpn_portal_config;
+            desired = Some((config, stored.get_network_config_source()));
+        }
+        let client = self
+            .get_config_rpc_client(identify.clone())
+            .ok_or(RemoteClientError::ClientNotFound)?;
+        client
+            .patch_config(
+                BaseController::default(),
+                PatchConfigRequest {
+                    instance: Some(InstanceIdentifier {
+                        selector: Some(instance_identifier::Selector::Id(inst_id.into())),
+                    }),
+                    patch: Some(InstanceConfigPatch {
+                        wireguard_client: Some(patch),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await?;
+
         let (config, source) = if let Some(desired) = desired {
             desired
         } else {

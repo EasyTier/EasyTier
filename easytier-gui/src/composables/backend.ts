@@ -77,6 +77,14 @@ export async function getVpnPortalInfo(instanceId: string) {
   return info ? NetworkTypes.normalizeVpnPortalInfo(info) : undefined
 }
 
+export async function setWireGuardClient(instanceId: string, config: NetworkTypes.WireGuardClientConfig) {
+  return invoke('patch_wireguard_client', { instanceId, action: 'add', config })
+}
+
+export async function removeWireGuardClient(instanceId: string, name?: string) {
+  return invoke('patch_wireguard_client', { instanceId, action: 'remove', name })
+}
+
 export async function addVpnPortalClient(instanceId: string, client: { name: string, virtual_ip: string, groups: string[] }) {
   return invoke('patch_vpn_portal_clients', { instanceId, action: 'add', name: client.name, virtualIp: client.virtual_ip, groups: client.groups })
 }

@@ -14,7 +14,7 @@ use easytier_proto::{
             MappedListenerManageRpc, MetricSnapshot, PeerManageRpc, PortForwardManageRpc,
             RevokeCredentialRequest, RevokeCredentialResponse, StatsRpc, UpsertCredentialRequest,
             UpsertCredentialResponse, VpnPortalClientInfo, VpnPortalClientState, VpnPortalInfo,
-            VpnPortalRpc,
+            VpnPortalRpc, WireGuardClientInfo, WireGuardClientStatePb,
         },
     },
     common::PortForwardConfigPb,
@@ -25,8 +25,10 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
+#[cfg(feature = "vpn-portal")]
+use crate::gateway::wg_client::{WireGuardBridgeStatus, WireGuardClientState};
 use crate::{
-    config::toml::ConfigLoader as _,
+    config::{toml::ConfigLoader as _, wireguard_client::WireGuardClientConfig},
     gateway::vpn_portal::{PortalClientState, PortalInfoSnapshot},
     instance::{
         CoreInstance, CoreInstanceHost,
@@ -180,6 +182,7 @@ fn vpn_portal_info_to_proto(info: PortalInfoSnapshot) -> VpnPortalInfo {
             })
             .collect(),
         listener: info.listener,
+        wireguard_clients: Vec::new(),
     }
 }
 
@@ -196,13 +199,130 @@ where
         _: BaseController,
         request: GetVpnPortalInfoRequest,
     ) -> rpc_types::error::Result<GetVpnPortalInfoResponse> {
-        let info = self
-            .instance(request.instance.as_ref())?
-            .vpn_portal_info()
-            .await;
+        let instance = self.instance(request.instance.as_ref())?;
+        let info = instance.vpn_portal_info().await;
+        let mut proto = vpn_portal_info_to_proto(info);
+        #[cfg(feature = "vpn-portal")]
+        {
+            let mut running_by_name: std::collections::BTreeMap<String, WireGuardBridgeStatus> =
+                instance
+                    .wireguard_bridge_statuses()
+                    .into_iter()
+                    .map(|status| (status.name.clone(), status))
+                    .collect();
+            let configured_list = instance
+                .toml_config()
+                .map(|cfg| cfg.get_wireguard_client_configs())
+                .unwrap_or_default();
+            let mut wg_infos = Vec::new();
+            for cfg in configured_list {
+                let name = cfg.normalized_name().to_owned();
+                let running = running_by_name.remove(&name);
+                let info = wireguard_client_info_to_proto(running, Some(cfg));
+                if info.configured || info.running {
+                    wg_infos.push(info);
+                }
+            }
+            for (_, status) in running_by_name {
+                let info = wireguard_client_info_to_proto(Some(status), None);
+                if info.configured || info.running {
+                    wg_infos.push(info);
+                }
+            }
+            proto.wireguard_clients = wg_infos;
+        }
         Ok(GetVpnPortalInfoResponse {
-            vpn_portal_info: Some(vpn_portal_info_to_proto(info)),
+            vpn_portal_info: Some(proto),
         })
+    }
+}
+
+#[cfg(feature = "vpn-portal")]
+fn format_ipv4_cidr(cidr: &cidr::Ipv4Cidr) -> String {
+    format!("{}/{}", cidr.first_address(), cidr.network_length())
+}
+
+#[cfg(feature = "vpn-portal")]
+fn wireguard_client_info_to_proto(
+    running_status: Option<WireGuardBridgeStatus>,
+    configured: Option<WireGuardClientConfig>,
+) -> WireGuardClientInfo {
+    if let Some(status) = running_status {
+        let tunnel = status.tunnel;
+        return WireGuardClientInfo {
+            name: status.name,
+            configured: true,
+            running: true,
+            state: match tunnel.state {
+                WireGuardClientState::Disconnected => WireGuardClientStatePb::Disconnected as i32,
+                WireGuardClientState::Connecting => WireGuardClientStatePb::Connecting as i32,
+                WireGuardClientState::Connected => WireGuardClientStatePb::Connected as i32,
+                WireGuardClientState::Error => WireGuardClientStatePb::Error as i32,
+            },
+            endpoint: tunnel.endpoint,
+            resolved_endpoint: tunnel.resolved_endpoint.map(|addr| addr.to_string()),
+            local_address: tunnel.local_address.to_string(),
+            public_key: tunnel.public_key,
+            peer_public_key: tunnel.peer_public_key,
+            allowed_ips: tunnel.allowed_ips.iter().map(format_ipv4_cidr).collect(),
+            advertised_cidrs: status
+                .advertised_cidrs
+                .iter()
+                .map(format_ipv4_cidr)
+                .collect(),
+            local_tun_cidrs: status
+                .local_tun_cidrs
+                .iter()
+                .map(format_ipv4_cidr)
+                .collect(),
+            mtu: tunnel.mtu as u32,
+            persistent_keepalive: tunnel.persistent_keepalive.map(u32::from),
+            tx_bytes: tunnel.tx_bytes,
+            rx_bytes: tunnel.rx_bytes,
+            tx_packets: tunnel.tx_packets,
+            rx_packets: tunnel.rx_packets,
+            last_handshake_unix_secs: tunnel.last_handshake_unix_secs,
+            last_handshake_age_secs: tunnel.last_handshake_age_secs,
+            last_error: tunnel.last_error,
+        };
+    }
+
+    if let Some(config) = configured.filter(|cfg| cfg.is_enabled()) {
+        let validated = config.validate().ok();
+        let public_key = validated
+            .as_ref()
+            .map(|v| v.public_key_base64())
+            .unwrap_or_default();
+        return WireGuardClientInfo {
+            name: config.normalized_name().to_owned(),
+            configured: true,
+            running: false,
+            state: WireGuardClientStatePb::Disconnected as i32,
+            endpoint: config.endpoint.clone(),
+            resolved_endpoint: None,
+            local_address: config.address.to_string(),
+            public_key,
+            peer_public_key: config.peer_public_key.clone(),
+            allowed_ips: config.allowed_ips.iter().map(format_ipv4_cidr).collect(),
+            advertised_cidrs: Vec::new(),
+            local_tun_cidrs: Vec::new(),
+            mtu: config.effective_mtu() as u32,
+            persistent_keepalive: config.effective_persistent_keepalive().map(u32::from),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            last_handshake_unix_secs: None,
+            last_handshake_age_secs: None,
+            last_error: None,
+        };
+    }
+
+    WireGuardClientInfo {
+        configured: false,
+        running: false,
+        state: WireGuardClientStatePb::Disconnected as i32,
+        ..Default::default()
     }
 }
 
@@ -490,5 +610,61 @@ mod tests {
         assert_eq!(failed.endpoint, None);
         assert_eq!(failed.tunnel_ip, None);
         assert_eq!(failed.error.as_deref(), Some("activation failed"));
+    }
+
+    #[cfg(feature = "vpn-portal")]
+    #[test]
+    fn wireguard_client_info_to_proto_maps_running_and_unconfigured_states() {
+        let unconfigured = wireguard_client_info_to_proto(None, None);
+        assert!(!unconfigured.configured);
+        assert!(!unconfigured.running);
+        assert_eq!(
+            unconfigured.state,
+            WireGuardClientStatePb::Disconnected as i32
+        );
+
+        let status = WireGuardBridgeStatus {
+            name: "office".to_owned(),
+            tunnel: crate::gateway::wg_client::WireGuardClientStatus {
+                state: WireGuardClientState::Connected,
+                endpoint: "wg.example.com:51820".to_owned(),
+                resolved_endpoint: Some("198.51.100.10:51820".parse().unwrap()),
+                local_address: "10.8.0.2/24".parse().unwrap(),
+                public_key: "client-pub".to_owned(),
+                peer_public_key: "server-pub".to_owned(),
+                allowed_ips: vec![
+                    "10.8.0.1/32".parse().unwrap(),
+                    "192.168.50.0/24".parse().unwrap(),
+                ],
+                mtu: 1420,
+                persistent_keepalive: Some(25),
+                tx_bytes: 1024,
+                rx_bytes: 2048,
+                tx_packets: 10,
+                rx_packets: 20,
+                last_handshake_unix_secs: Some(1_700_000_000),
+                last_handshake_age_secs: Some(12),
+                last_error: None,
+            },
+            advertised_cidrs: vec![
+                "10.8.0.1/32".parse().unwrap(),
+                "192.168.50.0/24".parse().unwrap(),
+            ],
+            local_tun_cidrs: vec!["10.8.0.1/32".parse().unwrap()],
+        };
+
+        let proto = wireguard_client_info_to_proto(Some(status), None);
+        assert_eq!(proto.name, "office");
+        assert!(proto.configured);
+        assert!(proto.running);
+        assert_eq!(proto.state, WireGuardClientStatePb::Connected as i32);
+        assert_eq!(proto.endpoint, "wg.example.com:51820");
+        assert_eq!(
+            proto.resolved_endpoint.as_deref(),
+            Some("198.51.100.10:51820")
+        );
+        assert_eq!(proto.local_address, "10.8.0.2/24");
+        assert_eq!(proto.advertised_cidrs, ["10.8.0.1/32", "192.168.50.0/24"]);
+        assert_eq!(proto.local_tun_cidrs, ["10.8.0.1/32"]);
     }
 }

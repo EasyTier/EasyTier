@@ -719,13 +719,14 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
     let admin_config = create_need_p2p_admin_config(&network, "udp");
     admin_config.set_vpn_portal_config(VpnPortalConfig {
         enabled: None,
-        wireguard_listen: "0.0.0.0:22121".parse().unwrap(),
+        wireguard_listen: Some("0.0.0.0:22121".parse().unwrap()),
         wireguard_private_key: Some(BASE64_STANDARD.encode([42u8; 32])),
         clients: vec![VpnPortalClientConfig {
             name: "portal-client".to_owned(),
             virtual_ip: "10.154.0.10/24".parse().unwrap(),
             groups: Vec::new(),
         }],
+        external_clients: Vec::new(),
     });
     let mut admin_inst = Instance::new_with_process_runtime(admin_config, process_runtime.clone());
     admin_inst.run().await.unwrap();

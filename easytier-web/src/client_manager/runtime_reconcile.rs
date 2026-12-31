@@ -415,8 +415,9 @@ fn web_source_runtime_patch(
             if current_portal.enabled.unwrap_or(true) != desired_portal.enabled.unwrap_or(true)
                 || current_portal.wireguard_listen != desired_portal.wireguard_listen
                 || current_portal.wireguard_private_key != desired_portal.wireguard_private_key
+                || current_portal.external_clients != desired_portal.external_clients
             {
-                // The listener identity changed; the portal must be rebuilt.
+                // The listener identity or external WireGuard client list changed; rebuild.
                 return Ok(None);
             }
             if current_portal.clients != desired_portal.clients {
@@ -869,6 +870,7 @@ mod tests {
             wireguard_listen: listen.to_owned(),
             wireguard_private_key: Some("dGVzdC1rZXk=".to_owned()),
             clients,
+            external_clients: Vec::new(),
         });
         config
     }

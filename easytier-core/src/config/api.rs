@@ -84,7 +84,10 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
     if let Some(vpn_config) = config.get_vpn_portal_config() {
         result.vpn_portal_config = Some(manage::VpnPortalConfig {
             enabled: vpn_config.enabled,
-            wireguard_listen: vpn_config.wireguard_listen.to_string(),
+            wireguard_listen: vpn_config
+                .wireguard_listen
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
             wireguard_private_key: vpn_config.wireguard_private_key,
             clients: vpn_config
                 .clients
@@ -94,6 +97,11 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
                     virtual_ip: client.virtual_ip.to_string(),
                     groups: client.groups,
                 })
+                .collect(),
+            external_clients: vpn_config
+                .external_clients
+                .into_iter()
+                .map(crate::config::api_input::wireguard_client_to_manage)
                 .collect(),
         });
     }

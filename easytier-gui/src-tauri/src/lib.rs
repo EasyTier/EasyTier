@@ -15,13 +15,14 @@ use easytier::instance::factory::subscribe_native_instance_event;
 use easytier::instance::factory::{
     attach_mobile_tun_fd, get_mobile_tun_config as native_mobile_tun_config,
 };
-use easytier::proto::api::config::{ConfigPatchAction, VpnPortalClientPatch};
+use easytier::proto::api::config::{ConfigPatchAction, VpnPortalClientPatch, WireGuardClientPatch};
 use easytier::proto::api::instance::{
     GetVpnPortalInfoRequest, InstanceIdentifier, VpnPortalInfo, VpnPortalRpc,
     VpnPortalRpcClientFactory, instance_identifier,
 };
 use easytier::proto::api::manage::{
     CollectNetworkInfoResponse, ValidateConfigResponse, VpnPortalClientConfig,
+    WireGuardClientConfig,
 };
 use easytier::proto::rpc_types::controller::BaseController;
 use easytier::web_client::{self, WebClient};
@@ -225,6 +226,42 @@ async fn get_vpn_portal_info(instance_id: String) -> Result<Option<VpnPortalInfo
         .await
         .map_err(|e| e.to_string())?;
     Ok(response.vpn_portal_info)
+}
+
+#[tauri::command]
+async fn patch_wireguard_client(
+    app: AppHandle,
+    instance_id: String,
+    action: String,
+    name: Option<String>,
+    config: Option<WireGuardClientConfig>,
+) -> Result<(), String> {
+    let instance_id = instance_id
+        .parse::<uuid::Uuid>()
+        .map_err(|e| e.to_string())?;
+    let action = match action.as_str() {
+        "add" => ConfigPatchAction::Add,
+        "remove" => ConfigPatchAction::Remove,
+        "clear" => ConfigPatchAction::Clear,
+        other => return Err(format!("invalid wireguard client patch action: {other}")),
+    };
+    let client_manager = get_client_manager!()?;
+    client_manager
+        .patch_wireguard_client(
+            manager::GuiHost(app),
+            instance_id,
+            WireGuardClientPatch {
+                action: action as i32,
+                name: name.unwrap_or_default(),
+                config: if action == ConfigPatchAction::Add {
+                    config
+                } else {
+                    None
+                },
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1124,6 +1161,7 @@ pub fn run_gui() -> std::process::ExitCode {
             collect_network_info,
             get_vpn_portal_info,
             patch_vpn_portal_clients,
+            patch_wireguard_client,
             set_logging_level,
             set_tun_fd,
             get_mobile_tun_config,
