@@ -198,8 +198,10 @@ impl VirtualTcpListener for RuntimeTcpListener {
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
         let (stream, addr) = self.listener.accept().await?;
         protect_native_socket(&SockRef::from(&stream), self.need_protect).await?;
-        if self.purpose == TcpListenPurpose::ProxyNat {
-            prepare_proxy_tcp_socket(&stream)?;
+        match self.purpose {
+            TcpListenPurpose::ProxyNat => prepare_proxy_tcp_socket(&stream)?,
+            TcpListenPurpose::ManualConnect => prepare_manual_connect_tcp_socket(&stream),
+            _ => {}
         }
         Ok((RuntimeTcpSocket::new(stream), addr))
     }
@@ -335,26 +337,56 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
     }
 }
 
-pub(crate) fn prepare_proxy_tcp_socket(stream: &TcpStream) -> io::Result<()> {
-    const TCP_KEEPALIVE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
-    const TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+fn configure_tcp_keepalive(
+    stream: &TcpStream,
+    time: Duration,
+    interval: Duration,
+    retries: u32,
+) -> io::Result<()> {
+    let keepalive = TcpKeepalive::new().with_time(time).with_interval(interval);
+
     #[cfg(not(target_os = "windows"))]
+    let keepalive = keepalive.with_retries(retries);
+    #[cfg(target_os = "windows")]
+    let _ = retries;
+
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
+pub(crate) fn prepare_proxy_tcp_socket(stream: &TcpStream) -> io::Result<()> {
+    const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(5);
+    const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
     const TCP_KEEPALIVE_RETRIES: u32 = 2;
 
-    let keepalive = TcpKeepalive::new()
-        .with_time(TCP_KEEPALIVE_TIME)
-        .with_interval(TCP_KEEPALIVE_INTERVAL);
-
-    #[cfg(not(target_os = "windows"))]
-    let keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
-
-    let socket = SockRef::from(stream);
-    socket.set_tcp_keepalive(&keepalive)?;
-    if let Err(error) = socket.set_tcp_nodelay(true) {
+    configure_tcp_keepalive(
+        stream,
+        TCP_KEEPALIVE_TIME,
+        TCP_KEEPALIVE_INTERVAL,
+        TCP_KEEPALIVE_RETRIES,
+    )?;
+    if let Err(error) = SockRef::from(stream).set_tcp_nodelay(true) {
         tracing::warn!(?error, "set_nodelay failed, ignore it");
     }
 
     Ok(())
+}
+
+fn prepare_manual_connect_tcp_socket(stream: &TcpStream) {
+    const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+    const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+    const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+    if let Err(error) = configure_tcp_keepalive(
+        stream,
+        TCP_KEEPALIVE_TIME,
+        TCP_KEEPALIVE_INTERVAL,
+        TCP_KEEPALIVE_RETRIES,
+    ) {
+        tracing::warn!(
+            ?error,
+            "set_tcp_keepalive failed for manual connect tcp stream"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -412,5 +444,30 @@ mod tests {
             native_reuse_addr(&TcpBindOptions::default()),
             native_reuse_addr_default()
         );
+    }
+
+    #[tokio::test]
+    async fn manual_connect_listener_enables_tcp_keepalive() {
+        let listener = bind_tcp_listener(
+            TcpListenOptions::manual_connect("127.0.0.1:0".parse().unwrap()).with_bind(
+                TcpBindOptions::default()
+                    .with_local_addr(Some("127.0.0.1:0".parse().unwrap()))
+                    .with_need_protect(false),
+            ),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        let (accepted, _) = accepted.unwrap();
+
+        match accepted.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => {
+                assert!(SockRef::from(&stream).keepalive().unwrap());
+            }
+            #[cfg(any(unix, feature = "faketcp"))]
+            _ => panic!("expected tcp socket from manual connect listener"),
+        }
     }
 }

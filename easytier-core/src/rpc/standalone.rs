@@ -783,4 +783,108 @@ mod tests {
         .await
         .unwrap();
     }
+
+    async fn start_idle_timeout_test(
+        rx_timeout_override: Option<Option<Duration>>,
+    ) -> (
+        StandAloneServer<TestListener>,
+        Arc<CountingHook>,
+        crate::rpc::bidirect::BidirectRpcManager,
+        Box<dyn PeerCenterRpc<Controller = BaseController> + Send>,
+        mpsc::Sender<Box<dyn Tunnel>>,
+    ) {
+        let (sender, receiver) = mpsc::channel(1);
+        let hook = Arc::new(CountingHook::default());
+        let mut server = StandAloneServer::new(TestListener {
+            accepted: receiver,
+            accept_tracker: None,
+        });
+        if let Some(rx_timeout) = rx_timeout_override {
+            server.set_rx_timeout(rx_timeout);
+        }
+        server.set_hook(hook.clone());
+        server
+            .registry()
+            .register(PeerCenterRpcServer::new(TestRpcService), "test");
+        server.serve().await.unwrap();
+
+        let (client_tunnel, accepted_socket) = create_ring_socket_pair(RING_TUNNEL_CAP);
+        let client_tunnel = Box::new(RingTunnel::new(client_tunnel, None));
+        let accepted = Box::new(RingTunnel::new(
+            accepted_socket,
+            Some(TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                ..Default::default()
+            }),
+        ));
+        sender.send(accepted).await.unwrap();
+
+        let client = crate::rpc::bidirect::BidirectRpcManager::new();
+        client.run_with_tunnel(client_tunnel);
+        let rpc = client
+            .rpc_client()
+            .scoped_client::<PeerCenterRpcClientFactory<BaseController>>(1, 1, "test".to_string());
+        let response = timeout(
+            Duration::from_secs(1),
+            rpc.get_global_peer_map(
+                BaseController::default(),
+                GetGlobalPeerMapRequest::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.digest, Some(42));
+        (server, hook, client, rpc, sender)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_rx_timeout_disconnects_idle_client_after_60s() {
+        let (server, hook, client, _rpc, sender) = start_idle_timeout_test(None).await;
+        assert_eq!(server.inflight_server(), 1);
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        timeout(Duration::from_secs(1), async {
+            while server.inflight_server() != 0 || hook.disconnected.load(Ordering::Relaxed) != 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(1), client.wait())
+            .await
+            .unwrap();
+        assert!(!client.is_running());
+        drop(server);
+        drop(sender);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_rx_timeout_keeps_idle_client_connected_past_60s() {
+        let (server, hook, client, rpc, sender) = start_idle_timeout_test(Some(None)).await;
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(server.inflight_server(), 1);
+        assert_eq!(hook.disconnected.load(Ordering::Relaxed), 0);
+        assert!(client.is_running());
+
+        let response = timeout(
+            Duration::from_secs(1),
+            rpc.get_global_peer_map(
+                BaseController::default(),
+                GetGlobalPeerMapRequest::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.digest, Some(42));
+        drop(server);
+        drop(sender);
+    }
 }

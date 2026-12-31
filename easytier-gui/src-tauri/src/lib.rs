@@ -592,7 +592,6 @@ async fn init_rpc_connection(
             };
 
             let rpc_server = ApiRpcServer::from_tunnel(tunnel, instance_manager.clone())
-                .with_rx_timeout(None)
                 .serve()
                 .await
                 .map_err(|e| e.to_string())?;
