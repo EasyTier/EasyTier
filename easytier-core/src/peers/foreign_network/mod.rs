@@ -16,7 +16,7 @@ use easytier_proto::common::Flags;
 use guarden::defer;
 use tokio::sync::{
     Mutex, RwLock, RwLockReadGuard,
-    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    mpsc::{self, Receiver, Sender},
 };
 use tokio::task::JoinSet;
 
@@ -55,7 +55,7 @@ use super::{
         TrafficKind, TrafficMetricRecorder, data_packet_payload_len, is_relay_data_packet_type,
         traffic_kind,
     },
-    util::shrink_dashmap,
+    util::{PEER_RPC_PACKET_QUEUE_CAPACITY, shrink_dashmap, try_enqueue_peer_rpc_packet},
     whitelist::check_network_in_relay_whitelist,
 };
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
@@ -257,7 +257,7 @@ struct RpcTransport {
     my_peer_id: PeerId,
     peer_map: Weak<PeerMap>,
 
-    packet_recv: Mutex<UnboundedReceiver<ZCPacket>>,
+    packet_recv: Mutex<Receiver<ZCPacket>>,
 }
 
 #[async_trait::async_trait]
@@ -361,7 +361,7 @@ struct ForeignNetworkEntry {
     pm_packet_sender: Mutex<Option<PacketRecvChan>>,
 
     peer_rpc: Arc<PeerRpcManager>,
-    rpc_sender: UnboundedSender<ZCPacket>,
+    rpc_sender: Sender<ZCPacket>,
 
     packet_recv: Mutex<Option<PacketRecvChanReceiver>>,
 
@@ -469,7 +469,7 @@ impl ForeignNetworkEntry {
             peer_session_store.clone(),
         );
 
-        let (rpc_transport_sender, rpc_packet_recv) = mpsc::unbounded_channel();
+        let (rpc_transport_sender, rpc_packet_recv) = mpsc::channel(PEER_RPC_PACKET_QUEUE_CAPACITY);
         let peer_rpc = Arc::new(PeerRpcManager::new(RpcTransport {
             my_peer_id,
             peer_map: Arc::downgrade(&peer_map),
@@ -1430,7 +1430,8 @@ struct ForeignNetworkForwardCounters {
 pub(crate) struct ForeignNetworkPacketRouter {
     my_node_id: PeerId,
     packet_recv: PacketRecvChanReceiver,
-    rpc_sender: UnboundedSender<ZCPacket>,
+    rpc_sender: Sender<ZCPacket>,
+    rpc_queue_drops: CounterHandle,
     peer_map: Arc<PeerMap>,
     relay_peer_map: Arc<RelayPeerMap>,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -1447,7 +1448,7 @@ impl ForeignNetworkPacketRouter {
     pub fn new(
         my_node_id: PeerId,
         packet_recv: PacketRecvChanReceiver,
-        rpc_sender: UnboundedSender<ZCPacket>,
+        rpc_sender: Sender<ZCPacket>,
         peer_map: Arc<PeerMap>,
         relay_peer_map: Arc<RelayPeerMap>,
         traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -1460,6 +1461,8 @@ impl ForeignNetworkPacketRouter {
     ) -> Self {
         let label_set =
             LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone()));
+        let rpc_queue_drops =
+            stats_mgr.get_counter(MetricName::PeerRpcPacketQueueDrops, label_set.clone());
         let counters = ForeignNetworkForwardCounters {
             forward_data_bytes: stats_mgr
                 .get_counter(MetricName::TrafficBytesForwarded, label_set.clone()),
@@ -1479,6 +1482,7 @@ impl ForeignNetworkPacketRouter {
             my_node_id,
             packet_recv,
             rpc_sender,
+            rpc_queue_drops,
             peer_map,
             relay_peer_map,
             traffic_metrics,
@@ -1496,6 +1500,7 @@ impl ForeignNetworkPacketRouter {
             my_node_id,
             mut packet_recv,
             rpc_sender,
+            rpc_queue_drops,
             peer_map,
             relay_peer_map,
             traffic_metrics,
@@ -1576,7 +1581,12 @@ impl ForeignNetworkPacketRouter {
                     {
                         counters.rx_bytes.add(buf_len as u64);
                         counters.rx_packets.inc();
-                        rpc_sender.send(zc_packet).unwrap();
+                        try_enqueue_peer_rpc_packet(
+                            &rpc_sender,
+                            zc_packet,
+                            &rpc_queue_drops,
+                            "foreign_network_peer_rpc",
+                        );
                         continue;
                     }
                     tracing::trace!(
@@ -1722,9 +1732,11 @@ mod tests {
     use dashmap::DashMap;
     use easytier_proto::common::{Flags, PeerFeatureFlag};
 
+    use tokio::sync::mpsc;
+
     use super::{
         ForeignNetworkEntry, ForeignNetworkManager, ForeignNetworkManagerData,
-        abort_and_join_persistent_tasks, build_foreign_peer_context,
+        ForeignNetworkPacketRouter, abort_and_join_persistent_tasks, build_foreign_peer_context,
         desired_foreign_avoid_relay_data, sync_foreign_avoid_relay_data,
     };
 
@@ -1734,6 +1746,7 @@ mod tests {
         config::peers::PeerRuntimeSnapshot,
         config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore},
         foundation::stats::{LabelSet, LabelType, MetricName},
+        packet::{PacketType, ZCPacket},
         peers::{
             conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
             context::{
@@ -1742,6 +1755,7 @@ mod tests {
             },
             create_packet_recv_chan,
             error::Error,
+            util::PEER_RPC_PACKET_QUEUE_CAPACITY,
         },
         proto::common::StunInfo,
     };
@@ -1770,6 +1784,63 @@ mod tests {
             Arc::new(PeerSessionStore::new()),
             packet_sender,
         ))
+    }
+
+    #[tokio::test]
+    async fn foreign_network_rpc_queue_saturates_fifo_and_counts_drops() {
+        let network_name = "foreign-rpc-queue";
+        let entry = new_test_foreign_entry(network_name);
+        let stats = entry.peer_context.stats_manager();
+        let labels =
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
+        let (packet_sender, packet_recv) = create_packet_recv_chan();
+        let (rpc_sender, mut rpc_recv) = mpsc::channel(PEER_RPC_PACKET_QUEUE_CAPACITY);
+        let pm_sender = entry.pm_packet_sender.lock().await.take().unwrap();
+        let router = ForeignNetworkPacketRouter::new(
+            entry.my_peer_id,
+            packet_recv,
+            rpc_sender,
+            entry.peer_map.clone(),
+            entry.relay_peer_map.clone(),
+            entry.traffic_metrics.clone(),
+            entry.parent_context.clone(),
+            entry.relay_data,
+            pm_sender,
+            network_name.to_owned(),
+            None,
+            stats.clone(),
+        );
+        let task = tokio::spawn(router.run());
+
+        for index in 0..=PEER_RPC_PACKET_QUEUE_CAPACITY {
+            let payload = (index as u32).to_be_bytes();
+            let mut packet = ZCPacket::new_with_payload(&payload);
+            packet.fill_peer_manager_hdr(
+                entry.my_peer_id,
+                entry.my_peer_id,
+                PacketType::RpcReq as u8,
+            );
+            assert!(packet_sender.send(packet).await.is_ok());
+        }
+        drop(packet_sender);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            stats
+                .get_metric(MetricName::PeerRpcPacketQueueDrops, &labels)
+                .unwrap()
+                .value,
+            1
+        );
+        for index in 0..PEER_RPC_PACKET_QUEUE_CAPACITY {
+            let packet = rpc_recv.try_recv().unwrap();
+            let expected = (index as u32).to_be_bytes();
+            assert_eq!(packet.payload(), expected.as_slice());
+        }
+        assert!(rpc_recv.try_recv().is_err());
     }
 
     fn new_test_manager_data() -> ForeignNetworkManagerData {
