@@ -40,8 +40,9 @@ impl PeerConnFecIo {
         tunnel: Box<dyn Tunnel>,
         filter: impl TunnelFilter + 'static,
         fec: Arc<PeerConnFec>,
+        pacing_rate_bps: u64,
     ) -> Self {
-        let (stream, sink) = tunnel.split();
+        let (stream, sink) = tunnel.split_with_udp_pacing(pacing_rate_bps);
         let (sender, receiver) = MpscTunnelReceiver::channel(true);
         let filter = Arc::new(filter);
         let task = tokio::spawn(writer(receiver, sink, filter.clone(), fec.clone()));

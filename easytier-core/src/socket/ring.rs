@@ -154,6 +154,12 @@ pub struct RingSocketSender<T> {
 }
 
 impl<T> RingSocketSender<T> {
+    /// A producer blocked by a stricter budget than ring capacity must
+    /// still wake if the receiver closes before draining the ring.
+    pub(crate) fn register_write_waker(&self, cx: &Context<'_>) {
+        self.send.register_waker(cx.waker());
+    }
+
     pub fn try_send(&mut self, item: T) -> Result<(), RingSocketSendError<T>> {
         if self.send.is_closed() {
             return Err(RingSocketSendError::Closed(item));

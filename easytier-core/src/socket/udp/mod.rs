@@ -1,5 +1,6 @@
 mod layer;
 mod listener;
+mod pacer;
 mod packet;
 mod session;
 mod virtual_socket;
@@ -19,15 +20,15 @@ pub use packet::{
     new_v4_hole_punch_packet, new_v6_hole_punch_packet, parse_quic_initial_dcid,
     parse_udp_session_datagram,
 };
+pub(crate) use session::{
+    PacingBudget, UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,
+    UdpSessionTunnelParts,
+};
 pub use session::{
     UdpHolePunchObserver, UdpHolePunchObserverRegistry, UdpSession, UdpSessionConnectError,
     UdpSessionConnectRequest, UdpSessionConnector, UdpSessionKind, UdpSessionLayerControl,
     UdpSessionListenRequest, UdpSessionListener, UdpSessionProtocol, UdpSessionRecvMeta,
     UdpSessionSocket,
-};
-pub(crate) use session::{
-    UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,
-    UdpSessionTunnelParts,
 };
 pub use virtual_socket::{
     MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, NoopUdpSessionStunResponder,

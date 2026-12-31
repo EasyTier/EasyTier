@@ -80,7 +80,7 @@ fn active_io(tunnel: Box<dyn Tunnel>) -> (PeerConnFecIo, Arc<PeerConnFec>) {
         None,
     ));
     fec.set_remote_features(&[FEATURE.to_owned()]);
-    (PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone()), fec)
+    (PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone(), 0), fec)
 }
 
 fn source(id: u8, len: usize) -> ZCPacket {
@@ -128,6 +128,52 @@ impl TunnelFilter for DropSources {
     }
 
     fn filter_output(&self) {}
+}
+
+#[tokio::test]
+async fn udp_pacing_limits_total_wire_bytes_with_and_without_fec() {
+    for enabled in [false, true] {
+        let (left, right) = udp_pair().await;
+        let fec = Arc::new(PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: enabled,
+                ..Default::default()
+            },
+            None,
+        ));
+        fec.set_remote_features(&[FEATURE.to_owned()]);
+        let io = PeerConnFecIo::new(left, EmptyFilter, fec, 800_000);
+        let (mut stream, _sink) = right.split();
+        let started = Instant::now();
+        for id in 0..10 {
+            io.get_sink().send(source(id, 1000)).await.unwrap();
+        }
+        let mut bytes = 0;
+        let mut sources = 0;
+        let mut repairs = 0;
+        while sources < 10 {
+            let packet = next(&mut stream).await;
+            bytes += packet.tunnel_payload().len();
+            if enabled && wire::parse_repair(&packet, MAX_SYMBOL_SIZE).is_some() {
+                repairs += 1;
+                continue;
+            }
+            let expected = source(sources, 1000);
+            let payload = if enabled {
+                wire::parse_source(&packet, MAX_SYMBOL_SIZE).unwrap().1
+            } else {
+                packet.tunnel_payload()
+            };
+            assert_eq!(payload, expected.tunnel_payload());
+            sources += 1;
+        }
+        assert_eq!(repairs > 0, enabled);
+        // 100 kB/s plus one initial 3000-byte burst. Count the raw wire
+        // frames, not just the original application payload.
+        let elapsed = started.elapsed();
+        assert!(bytes <= 3000 + elapsed.as_micros() as usize / 10);
+        eprintln!("FEC={enabled} bytes={bytes} repairs={repairs} elapsed={elapsed:?}");
+    }
 }
 
 #[tokio::test]
@@ -203,8 +249,8 @@ async fn udp_fec_metrics_accumulate_across_connections() {
             fec.set_remote_features(&[FEATURE.to_owned()]);
             fec
         });
-        let left_io = PeerConnFecIo::new(left, EmptyFilter, left_fec.clone());
-        let mut right_io = PeerConnFecIo::new(right, EmptyFilter, right_fec.clone());
+        let left_io = PeerConnFecIo::new(left, EmptyFilter, left_fec.clone(), 0);
+        let mut right_io = PeerConnFecIo::new(right, EmptyFilter, right_fec.clone(), 0);
         let mut stream = right_io.get_stream();
 
         left_io.get_sink().send(original.clone()).await.unwrap();
@@ -263,7 +309,7 @@ async fn udp_framed_data_can_overtake_plain_handshake_without_changing_the_parse
         let (_left_stream, mut sink) = left.split();
         let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
         assert!(fec.state.lock().rx.is_none());
-        let mut io = PeerConnFecIo::new(right, EmptyFilter, fec.clone());
+        let mut io = PeerConnFecIo::new(right, EmptyFilter, fec.clone(), 0);
         let mut stream = io.get_stream();
         let original = source(42, 80);
         let mut handshake = marker();
@@ -575,6 +621,7 @@ async fn disabled_writer_interrupts_a_blocked_flush_when_reader_closes() {
         }),
         EmptyFilter,
         fec.clone(),
+        0,
     );
     let sender = io.get_sink();
     sender.send(source(1, 32)).await.unwrap();

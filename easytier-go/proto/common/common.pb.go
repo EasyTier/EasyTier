@@ -268,6 +268,8 @@ type Flags struct {
 	EnableUdpFec     bool `protobuf:"varint,45,opt,name=enable_udp_fec,json=enableUdpFec,proto3" json:"enable_udp_fec,omitempty"`
 	EnableUdpFecKcp  bool `protobuf:"varint,46,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3" json:"enable_udp_fec_kcp,omitempty"`
 	EnableUdpFecQuic bool `protobuf:"varint,47,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3" json:"enable_udp_fec_quic,omitempty"`
+	// Fixed-rate pacing for each UDP tunnel in bits per second; 0 disables pacing.
+	UdpPacingRateBps uint64 `protobuf:"varint,48,opt,name=udp_pacing_rate_bps,json=udpPacingRateBps,proto3" json:"udp_pacing_rate_bps,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -624,6 +626,13 @@ func (x *Flags) GetEnableUdpFecQuic() bool {
 		return x.EnableUdpFecQuic
 	}
 	return false
+}
+
+func (x *Flags) GetUdpPacingRateBps() uint64 {
+	if x != nil {
+		return x.UdpPacingRateBps
+	}
+	return 0
 }
 
 type RpcDescriptor struct {
@@ -2264,7 +2273,7 @@ var File_common_proto protoreflect.FileDescriptor
 
 const file_common_proto_rawDesc = "" +
 	"\n" +
-	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\xb0\x15\n" +
+	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\xe8\x15\n" +
 	"\x05Flags\x124\n" +
 	"\x10default_protocol\x18\x01 \x01(\tB\t\x8a\xb5\x18\x05\n" +
 	"\x03tcpR\x0fdefaultProtocol\x12#\n" +
@@ -2372,7 +2381,9 @@ const file_common_proto_rawDesc = "" +
 	"\x12enable_udp_fec_kcp\x18. \x01(\bB\v\x8a\xb5\x18\a\n" +
 	"\x05falseR\x0fenableUdpFecKcp\x12:\n" +
 	"\x13enable_udp_fec_quic\x18/ \x01(\bB\v\x8a\xb5\x18\a\n" +
-	"\x05falseR\x10enableUdpFecQuicB\x0e\n" +
+	"\x05falseR\x10enableUdpFecQuic\x126\n" +
+	"\x13udp_pacing_rate_bps\x180 \x01(\x04B\a\x8a\xb5\x18\x03\n" +
+	"\x010R\x10udpPacingRateBpsB\x0e\n" +
 	"\f_socket_mark\"\x95\x01\n" +
 	"\rRpcDescriptor\x12\x1f\n" +
 	"\vdomain_name\x18\x01 \x01(\tR\n" +

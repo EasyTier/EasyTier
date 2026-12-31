@@ -2044,6 +2044,8 @@ enabled = true
             "--enable-udp-fec",
             "--enable-udp-fec-kcp",
             "--enable-udp-fec-quic",
+            "--udp-pacing-rate-bps",
+            "123456789",
         ])
         .unwrap();
         assert_eq!(patch.enable_encryption, Some(true));
@@ -2058,7 +2060,12 @@ enabled = true
         assert_eq!(patch.enable_udp_fec, Some(true));
         assert_eq!(patch.enable_udp_fec_kcp, Some(true));
         assert_eq!(patch.enable_udp_fec_quic, Some(true));
+        assert_eq!(patch.udp_pacing_rate_bps, Some(123456789));
         assert_eq!(patch.enable_ipv6, None);
+
+        let patch = parse_flags(&["easytier", "--udp-pacing-rate-bps", "0"]).unwrap();
+        assert_eq!(patch.udp_pacing_rate_bps, Some(0));
+        assert!(parse_flags(&["easytier", "--udp-pacing-rate-bps", "-1"]).is_err());
 
         let patch = parse_flags(&[
             "easytier",

@@ -1,13 +1,17 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
 };
 
 use async_trait::async_trait;
 use bytes::BytesMut;
 use dashmap::DashMap;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, task::AtomicWaker};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot, watch},
@@ -22,6 +26,7 @@ use crate::{
 
 use super::{
     MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_QUEUE_CAPACITY,
+    pacer::UdpPacer,
     packet::{new_data_packet, udp_session_payload_len},
     virtual_socket::{
         PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket,
@@ -415,11 +420,58 @@ pub struct UdpSession {
 }
 
 pub(crate) enum UdpSessionOutbound {
+    StartPacing(Arc<PacingBudget>),
     Datagram {
         payload: BytesMut,
         completion: oneshot::Sender<io::Result<usize>>,
     },
     TunnelPacket(ZCPacket),
+}
+
+/// One sink and one socket writer. The next packet's size is unknown at
+/// poll_ready, so the 10 ms high-water mark can overshoot by one datagram.
+pub(crate) struct PacingBudget {
+    rate_bps: u64,
+    limit: usize,
+    queued: AtomicUsize,
+    ready: AtomicWaker,
+}
+
+impl PacingBudget {
+    pub(crate) fn new(rate_bps: u64) -> Self {
+        Self {
+            rate_bps,
+            limit: usize::try_from(rate_bps.div_ceil(800)).unwrap_or(usize::MAX),
+            queued: AtomicUsize::new(0),
+            ready: AtomicWaker::new(),
+        }
+    }
+
+    pub(crate) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.queued.load(Ordering::Acquire) >= self.limit {
+            self.ready.register(cx.waker());
+            if self.queued.load(Ordering::Acquire) >= self.limit {
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(())
+    }
+
+    pub(crate) fn enqueue(&self, bytes: usize) {
+        self.queued.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn sent(&self, bytes: usize) {
+        let prev = self.queued.fetch_sub(bytes, Ordering::Release);
+        if prev >= self.limit && prev - bytes < self.limit {
+            self.ready.wake();
+        }
+    }
+}
+
+struct PacedWriter {
+    pacer: UdpPacer,
+    budget: Arc<PacingBudget>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,12 +489,15 @@ impl UdpSessionCodec {
         Ok(())
     }
 
-    fn validate_datagram_size(&self, payload_len: usize) -> io::Result<()> {
-        let header_len = match self {
+    pub(crate) fn header_len(&self) -> usize {
+        match self {
             Self::EasyTierData { .. } => crate::packet::UDP_TUNNEL_HEADER_SIZE,
             Self::Identity => 0,
-        };
-        let datagram_len = payload_len.checked_add(header_len).ok_or_else(|| {
+        }
+    }
+
+    fn validate_datagram_size(&self, payload_len: usize) -> io::Result<()> {
+        let datagram_len = payload_len.checked_add(self.header_len()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "udp session datagram size overflow",
@@ -853,6 +908,7 @@ async fn forward_udp_session_to_socket<S>(
 ) where
     S: VirtualUdpSocket,
 {
+    let mut pacing = None;
     loop {
         let Some(outbound) = outgoing.next().await else {
             break;
@@ -866,6 +922,13 @@ async fn forward_udp_session_to_socket<S>(
             }
         };
         let (datagram, completion) = match outbound {
+            UdpSessionOutbound::StartPacing(budget) => {
+                pacing = Some(PacedWriter {
+                    pacer: UdpPacer::new(budget.rate_bps),
+                    budget,
+                });
+                continue;
+            }
             UdpSessionOutbound::Datagram {
                 payload,
                 completion,
@@ -899,9 +962,19 @@ async fn forward_udp_session_to_socket<S>(
                 (datagram, None)
             }
         };
+        let paced = if let Some(writer) = &mut pacing {
+            let cost = writer.pacer.wait(datagram.len()).await;
+            Some((writer, cost))
+        } else {
+            None
+        };
         match send_to_with_pinned_source(socket.as_ref(), &datagram, peer_addr, local_src_ip).await
         {
             Ok(_) => {
+                if let Some((writer, cost)) = paced {
+                    writer.pacer.sent(datagram.len(), cost);
+                    writer.budget.sent(datagram.len());
+                }
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));
                 }

@@ -635,6 +635,7 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+        super::validate_udp_pacing_rate(config.flags.udp_pacing_rate_bps.unwrap_or_default())?;
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
@@ -1540,6 +1541,7 @@ socket_mark = 66
 enableEncryption = false
 mtu = "1420"
 foreignRelayBpsLimit = "18446744073709551615"
+udpPacingRateBps = "123456789"
 dataCompressAlgo = "Zstd"
 socketMark = "0"
 "#,
@@ -1549,6 +1551,7 @@ socketMark = "0"
         assert!(!flags.enable_encryption);
         assert_eq!(flags.mtu, 1420);
         assert_eq!(flags.foreign_relay_bps_limit, u64::MAX);
+        assert_eq!(flags.udp_pacing_rate_bps, 123456789);
         assert_eq!(flags.data_compress_algo, CompressionAlgoPb::Zstd as i32);
         assert_eq!(flags.socket_mark, Some(0));
         for fields in [
@@ -1595,6 +1598,7 @@ socketMark = "0"
         flags.mtu = 0;
         flags.foreign_relay_bps_limit = u64::MAX - 1;
         flags.instance_recv_bps_limit = u64::MAX - 2;
+        flags.udp_pacing_rate_bps = 123456789;
         flags.data_compress_algo = CompressionAlgoPb::Zstd.into();
         flags.socket_mark = Some(0);
         cfg.set_flags(flags);
@@ -1612,6 +1616,7 @@ socketMark = "0"
         assert!(dumped.contains("mtu = 0"));
         assert!(dumped.contains("foreign_relay_bps_limit = \"18446744073709551614\""));
         assert!(dumped.contains("instance_recv_bps_limit = \"18446744073709551613\""));
+        assert!(dumped.contains("udp_pacing_rate_bps = \"123456789\""));
         assert!(dumped.contains("data_compress_algo = \"Zstd\""));
         assert!(dumped.contains("socket_mark = 0"));
 
@@ -1629,6 +1634,7 @@ socketMark = "0"
         assert_eq!(reloaded_flags.mtu, 0);
         assert_eq!(reloaded_flags.foreign_relay_bps_limit, u64::MAX - 1);
         assert_eq!(reloaded_flags.instance_recv_bps_limit, u64::MAX - 2);
+        assert_eq!(reloaded_flags.udp_pacing_rate_bps, 123456789);
         assert_eq!(
             reloaded_flags.data_compress_algo,
             i32::from(CompressionAlgoPb::Zstd)
