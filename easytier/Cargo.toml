@@ -182,6 +182,10 @@ boringtun = { version = "0.7.1", optional = true }
 hkdf = { version = "0.12.4", optional = true }
 sha2 = { workspace = true, optional = true }
 
+# for remote update
+tempfile = { workspace = true, optional = true }
+zip = { version = "8.6.0", default-features = false, features = ["deflate"], optional = true }
+
 # for cli
 tabled = { version = "0.22", optional = true }
 humansize = { version = "2.1.3", optional = true }
@@ -255,6 +259,7 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -458,6 +463,9 @@ extended-services = [
 ]
 management = [
     "dep:atomic-write-file",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:zip",
     "web-client",
     "logging",
     "easytier-core/management",

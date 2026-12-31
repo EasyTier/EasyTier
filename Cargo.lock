@@ -2846,6 +2846,7 @@ dependencies = [
  "xmltree",
  "zbus",
  "zerocopy 0.7.35",
+ "zip",
 ]
 
 [[package]]

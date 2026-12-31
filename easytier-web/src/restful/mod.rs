@@ -1,6 +1,7 @@
 mod auth;
 pub(crate) mod captcha;
 mod central_network;
+mod core_update;
 mod network;
 pub(crate) mod oidc;
 mod rpc;
@@ -382,6 +383,7 @@ impl RestfulServer {
             .merge(central_routes)
             .merge(NetworkApi::build_route())
             .merge(rpc::router())
+            .merge(core_update::router())
             .route_layer(login_required!(Backend))
             .merge(auth::router().layer(Extension(self.feature_flags.clone())))
             .merge(oidc::router())

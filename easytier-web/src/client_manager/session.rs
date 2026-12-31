@@ -15,7 +15,10 @@ use easytier::proto::{
     },
     rpc::bidirect::BidirectRpcManager,
     rpc_types::{self, controller::BaseController},
-    web::{HeartbeatRequest, HeartbeatResponse, WebServerService, WebServerServiceServer},
+    web::{
+        GetUpdateChunkRequest, GetUpdateChunkResponse, HeartbeatRequest, HeartbeatResponse,
+        WebServerService, WebServerServiceServer,
+    },
 };
 use easytier_core::tunnel::Tunnel;
 use tokio::sync::{Notify, RwLock, broadcast};
@@ -960,6 +963,29 @@ impl WebServerService for SessionRpcService {
         Ok(easytier::proto::web::GetFeatureResponse {
             support_encryption: easytier_core::tunnel::web_security::web_secure_tunnel_supported(),
         })
+    }
+
+    async fn get_update_chunk(
+        &self,
+        _: BaseController,
+        req: GetUpdateChunkRequest,
+    ) -> rpc_types::error::Result<GetUpdateChunkResponse> {
+        let (storage, device) = {
+            let data = self.data.read().await;
+            let device = data
+                .storage_token
+                .as_ref()
+                .filter(|_| data.auth_state.is_authorized())
+                .map(|token| (token.user_id, token.machine_id));
+            (data.storage.upgrade(), device)
+        };
+        let device = device.ok_or_else(|| anyhow::anyhow!("session is not authorized"))?;
+        let storage = storage.ok_or(rpc_types::error::Error::Shutdown)?;
+        let data =
+            storage
+                .core_updates
+                .read_chunk(device, &req.update_id, req.offset, req.length)?;
+        Ok(GetUpdateChunkResponse { data })
     }
 }
 

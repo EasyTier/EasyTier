@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+#[cfg(feature = "management")]
+use easytier_core::management::UpdateControl;
 use easytier_core::{
     config::toml::ConfigLoader as _,
     connectivity::{manual::ManualTunnelConnector, protocol::raw::TunnelDialer},
@@ -50,10 +52,34 @@ impl WebClient {
         S: ToString,
         H: ToString,
     {
-        let config = WebClientConfig {
-            token: token.to_string(),
+        Self::start(
+            connector,
+            token.to_string(),
             machine_id,
-            hostname: hostname.to_string(),
+            hostname.to_string(),
+            secure_mode,
+            manager,
+            hooks,
+            #[cfg(feature = "management")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start<T: TunnelDialer + 'static>(
+        connector: T,
+        token: String,
+        machine_id: uuid::Uuid,
+        hostname: String,
+        secure_mode: bool,
+        manager: Arc<NativeInstanceManager>,
+        hooks: Option<Arc<dyn WebClientHooks>>,
+        #[cfg(feature = "management")] update: Option<Arc<dyn UpdateControl>>,
+    ) -> Self {
+        let config = WebClientConfig {
+            token,
+            machine_id,
+            hostname,
             device_os: web_client_device_os_info(),
             easytier_version: EASYTIER_VERSION.to_owned(),
             secure_mode,
@@ -66,6 +92,7 @@ impl WebClient {
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
             Arc::new(NativeConfigFileStorage),
             Arc::new(NativeLoggerControl),
+            update,
         );
         #[cfg(not(feature = "management"))]
         let inner = easytier_core::management::WebClient::new(
@@ -132,6 +159,50 @@ pub async fn run_web_client(
     manager: Arc<NativeInstanceManager>,
     hooks: Option<Arc<dyn WebClientHooks>>,
 ) -> Result<WebClient> {
+    start_web_client(
+        config_server_url,
+        machine_id_options,
+        hostname,
+        secure_mode,
+        manager,
+        hooks,
+        #[cfg(feature = "management")]
+        None,
+    )
+    .await
+}
+
+/// Like [`run_web_client`], for a program that can replace itself.
+#[cfg(feature = "management")]
+pub(crate) async fn run_updatable_web_client(
+    config_server_url: &str,
+    machine_id_options: MachineIdOptions,
+    hostname: Option<String>,
+    secure_mode: bool,
+    manager: Arc<NativeInstanceManager>,
+    update: Arc<dyn UpdateControl>,
+) -> Result<WebClient> {
+    start_web_client(
+        config_server_url,
+        machine_id_options,
+        hostname,
+        secure_mode,
+        manager,
+        None,
+        Some(update),
+    )
+    .await
+}
+
+async fn start_web_client(
+    config_server_url: &str,
+    machine_id_options: MachineIdOptions,
+    hostname: Option<String>,
+    secure_mode: bool,
+    manager: Arc<NativeInstanceManager>,
+    hooks: Option<Arc<dyn WebClientHooks>>,
+    #[cfg(feature = "management")] update: Option<Arc<dyn UpdateControl>>,
+) -> Result<WebClient> {
     let machine_id = resolve_machine_id(&machine_id_options)
         .with_context(|| "failed to resolve machine id for web client")?;
     let endpoint = parse_config_server_endpoint(config_server_url)?;
@@ -147,17 +218,19 @@ pub async fn run_web_client(
     let connector =
         runtime_one_shot_manual_connector(global_ctx, &config, manager.process_runtime())?;
 
-    Ok(WebClient::new(
+    Ok(WebClient::start(
         ConfigServerConnector {
             url: endpoint.connect_url().clone(),
             connector,
         },
-        endpoint.token(),
+        endpoint.token().to_owned(),
         machine_id,
         hostname,
         secure_mode,
         manager,
         hooks,
+        #[cfg(feature = "management")]
+        update,
     ))
 }
 

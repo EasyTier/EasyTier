@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package api.update;
+
+enum PackageSource {
+  // The core downloads the package from the official GitHub release itself.
+  RELEASE = 0;
+  // The core pulls the package from the config server over the existing session.
+  CONFIG_SERVER = 1;
+}
+
+enum UpdateState {
+  IDLE = 0;
+  DOWNLOADING = 1;
+  INSTALLING = 2;
+  // The new files are in place and the process is about to be replaced.
+  RESTARTING = 3;
+  FAILED = 4;
+}
+
+message StartUpdateRequest {
+  // Chosen by the config server. Repeating a request with the same id is safe.
+  string update_id = 1;
+  // Release version as "major.minor.patch". The core only accepts newer ones.
+  string version = 2;
+  PackageSource source = 3;
+  uint64 package_size = 4;
+  // Lowercase hexadecimal SHA-256 digest of the release zip.
+  string package_sha256 = 5;
+}
+
+message StartUpdateResponse {}
+
+message GetUpdateStatusRequest {}
+
+// Describes the update last started by this process. A restart resets it.
+message GetUpdateStatusResponse {
+  string update_id = 1;
+  string version = 2;
+  UpdateState state = 3;
+  uint64 received_bytes = 4;
+  uint64 total_bytes = 5;
+  // Set when the state is FAILED.
+  string error = 6;
+}
+
+// Served only to the config server a core connects to. It must not be exposed on
+// the local RPC portal, which does not authenticate its callers.
+service UpdateRpc {
+  rpc StartUpdate(StartUpdateRequest) returns (StartUpdateResponse);
+  rpc GetUpdateStatus(GetUpdateStatusRequest) returns (GetUpdateStatusResponse);
+}

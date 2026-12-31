@@ -29,6 +29,7 @@ mod central_network;
 mod client_manager;
 #[cfg(test)]
 mod config_server_listener_tests;
+mod core_update;
 mod db;
 mod migrator;
 mod restful;

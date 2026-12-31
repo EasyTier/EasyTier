@@ -17,6 +17,8 @@ pub mod core;
 #[cfg(feature = "upnp")]
 pub(crate) mod igd_next;
 pub mod proto;
+#[cfg(feature = "management")]
+pub mod remote_update;
 #[cfg(feature = "management-rpc")]
 pub mod rpc_service;
 #[cfg(feature = "management")]

@@ -88,6 +88,15 @@ export interface DeviceNetwork {
     network_name: string;
 }
 
+/// What updates a device accepts through the console.
+export interface RemoteUpdateSupport {
+    artifact: string;
+    allow_download: boolean;
+    allow_delivery: boolean;
+    /// Why the device cannot be updated, or 'NONE'.
+    blocker: string;
+}
+
 export interface DeviceInfo {
     hostname: string;
     alias?: string;
@@ -101,10 +110,13 @@ export interface DeviceInfo {
     networks?: Array<DeviceNetwork>;
     online?: boolean;
     last_seen?: string;
+    /// Unset if the device does not implement remote updates.
+    remote_update?: RemoteUpdateSupport;
 }
 
 export function buildDeviceInfo(device: any): DeviceInfo {
     const runningInstances = device.info?.running_network_instances ?? [];
+    const remoteUpdate = device.info?.remote_update;
     let dev_info: DeviceInfo = {
         hostname: device.info?.hostname,
         alias: device.alias || undefined,
@@ -118,6 +130,13 @@ export function buildDeviceInfo(device: any): DeviceInfo {
         networks: device.networks ?? [],
         online: device.online ?? false,
         last_seen: device.last_seen,
+        // Default values are left out of the response.
+        remote_update: remoteUpdate ? {
+            artifact: remoteUpdate.artifact ?? '',
+            allow_download: remoteUpdate.allow_download ?? false,
+            allow_delivery: remoteUpdate.allow_delivery ?? false,
+            blocker: remoteUpdate.blocker ?? 'NONE',
+        } : undefined,
     };
 
     return dev_info;

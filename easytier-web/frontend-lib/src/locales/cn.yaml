@@ -448,6 +448,46 @@ web:
     instances: "个实例"
     view_table: "表格视图"
     view_card: "卡片视图"
+  update:
+    title: "更新 EasyTier"
+    current_version: "当前版本"
+    latest_version: "最新版本"
+    release_notes: "更新日志"
+    release_failed: "查询最新版本失败：{error}"
+    up_to_date: "该设备已是最新版本。"
+    start: "更新"
+    close: "关闭"
+    restart_hint: "更新后设备上的 EasyTier 会重启，其网络将中断几秒钟。"
+    background_hint: "可以关闭此窗口，更新会在后台继续。"
+    succeeded: "已更新到 v{version}，设备已重新上线。"
+    failed: "更新到 v{version} 失败：{error}"
+    mode:
+      title: "设备获取更新的方式"
+      download: "设备自行下载"
+      download_hint: "设备需要能够访问 GitHub。"
+      deliver: "由控制台下发"
+      deliver_hint: "由控制台下载更新并发送给设备，适用于无法访问 GitHub 的设备。"
+      deliver_disabled: "该设备未允许此方式。如需允许，请使用 --remote-update full 启动 easytier-core。"
+    stage:
+      download:
+        preparing: "正在查询 v{version}……"
+        downloading: "设备正在下载 v{version}……"
+        installing: "设备正在安装 v{version}……"
+        restarting: "设备正在重启……"
+      deliver:
+        preparing: "控制台正在下载 v{version}……"
+        downloading: "正在向设备发送 v{version}……"
+        installing: "设备正在安装 v{version}……"
+        restarting: "设备正在重启……"
+    blocker:
+      NOT_SUPPORTED: "该设备上的 EasyTier 不支持从控制台更新，请先手动更新到支持此功能的版本。"
+      DISABLED: "该设备未开启远程更新。如需开启，请使用 --remote-update download 启动 easytier-core；如需同时接受由控制台下发的更新，请使用 --remote-update full。"
+      IN_CONTAINER: "该设备上的 EasyTier 运行在容器中，请改为更新容器镜像。"
+      NO_RELEASE: "没有适用于该设备平台的发布包。"
+      INSTALL_DIR_NOT_WRITABLE: "easytier-core 无法写入其安装目录。"
+      FILE_CAPABILITIES: "该设备上的 easytier-core 使用了文件权能（setcap），更新会使其丢失。"
+      SERVICE_NO_RESTART: "该设备上的 Windows 服务未设置为失败后重启，更新后服务将保持停止状态。"
+      CONFIG_FROM_STDIN: "该设备上的 easytier-core 从标准输入读取配置，无法自行重启。"
   login:
     title: 登录
     username: 用户名

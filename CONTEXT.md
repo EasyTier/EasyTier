@@ -154,3 +154,16 @@ publication workers are disabled in Console mode.
 Device deletion uses the upstream disconnect semantics: an already in-flight
 validation may register the device again. A persisted ban rejects subsequent
 validations. Deletion does not introduce device generations or session fences.
+
+## Remote core update
+
+A core replaces its own program; the config server only asks for it and may
+supply the package. The device owner grants that with `--remote-update`, which is
+not part of the configuration that a config server can change. `UpdateControl`
+is the seam between the portable config-server client and the native updater.
+`UpdateRpc` exists only on config-server sessions, not on the local RPC portal.
+
+The config server is not authenticated and releases are not signed. A delivered
+package is therefore checked for integrity but not for authenticity, and `full`
+trusts the config server with running any program. See
+[docs/remote-core-update.md](docs/remote-core-update.md).
