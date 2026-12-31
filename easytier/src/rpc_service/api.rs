@@ -255,7 +255,6 @@ mod tests {
             },
             Arc::new(native_instance_manager()),
         )
-        .with_rx_timeout(None)
         .serve()
         .await
         .unwrap();
@@ -289,10 +288,13 @@ mod tests {
     async fn check_logger_rpc(client_tunnel: Box<dyn Tunnel>) {
         let client = BidirectRpcManager::new().set_rx_timeout(Some(Duration::from_secs(1)));
         client.run_with_tunnel(client_tunnel);
+        call_logger_rpc(&client).await;
+    }
+
+    async fn call_logger_rpc(client: &BidirectRpcManager) {
         let logger = client
             .rpc_client()
             .scoped_client::<LoggerRpcClientFactory<BaseController>>(1, 1, String::new());
-
         tokio::time::timeout(
             Duration::from_secs(1),
             logger.get_logger_config(BaseController::default(), GetLoggerConfigRequest::default()),
@@ -300,5 +302,34 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_rx_timeout_still_disconnects_idle_management_client() {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let (accepted, receiver) = mpsc::channel(1);
+        accepted.send(server_tunnel).await.unwrap();
+        let server = ApiRpcServer::from_tunnel(
+            TestListener {
+                url: "ring://management-timeout-test".parse().unwrap(),
+                accepted: receiver,
+            },
+            Arc::new(native_instance_manager()),
+        )
+        .with_rx_timeout(Some(Duration::from_millis(100)))
+        .serve()
+        .await
+        .unwrap();
+
+        let client = BidirectRpcManager::new();
+        client.run_with_tunnel(client_tunnel);
+        call_logger_rpc(&client).await;
+
+        tokio::time::timeout(Duration::from_secs(2), client.wait())
+            .await
+            .unwrap();
+        assert!(!client.is_running());
+        drop(server);
+        drop(accepted);
     }
 }
