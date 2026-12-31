@@ -7,13 +7,11 @@ use std::{
 
 use tempfile::NamedTempFile;
 
+mod common;
+
 fn check_config_command() -> Command {
-    // Nextest remaps this path when running tests from an extracted archive.
-    let binary = std::env::var_os("NEXTEST_BIN_EXE_easytier_core")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_easytier-core").into());
-    let mut command = Command::new(binary);
+    let mut command = common::core_command();
     command
-        .env_clear()
         .arg("--check-config")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -457,6 +457,7 @@ extended-services = [
     "proxy-cidr-monitor",
 ]
 management = [
+    "dep:rustls",
     "dep:atomic-write-file",
     "web-client",
     "logging",
