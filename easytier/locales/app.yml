@@ -204,6 +204,9 @@ core_clap:
   disable_udp_hole_punching:
     en: "disable udp hole punching"
     zh-CN: "禁用UDP打洞功能"
+  udp_reuse_addr:
+    en: "Linux only. Enable SO_REUSEADDR for IPv4 udp:// listeners with an explicit nonzero port. Append ?reuse_addr=true or ?reuse_addr=false to override this setting for one listener. Other local sockets may receive traffic intended for EasyTier."
+    zh-CN: "仅 Linux。为显式指定非零端口的 IPv4 udp:// 监听器开启 SO_REUSEADDR。可在单个监听地址后添加 ?reuse_addr=true 或 ?reuse_addr=false 覆盖此设置。开启后其他本地套接字可能收到发往 EasyTier 的数据包。"
   disable_sym_hole_punching:
     en: "if true, disable udp nat hole punching for symmetric nat (NAT4), which is based on birthday attack and may be blocked by ISP."
     zh-CN: "如果为true，则禁用基于生日攻击的对称NAT (NAT4) UDP 打洞功能，该打洞方式可能会被运营商封锁"

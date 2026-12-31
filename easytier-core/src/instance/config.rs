@@ -44,6 +44,7 @@ pub struct CoreInstanceHostConfig {
     pub host_routing: HostRoutingPolicy,
     pub force_exit_node: bool,
     pub allow_interface_bind: bool,
+    pub udp_reuse_addr_supported: bool,
     pub smoltcp_available: bool,
     pub requires_smoltcp: bool,
     pub icmp_failure_is_fatal: bool,
@@ -70,6 +71,7 @@ impl Default for CoreInstanceHostConfig {
             host_routing: HostRoutingPolicy::default(),
             force_exit_node: false,
             allow_interface_bind: true,
+            udp_reuse_addr_supported: false,
             smoltcp_available: false,
             requires_smoltcp: false,
             icmp_failure_is_fatal: false,
@@ -293,15 +295,18 @@ impl CoreInstanceConfig {
 
         let tcp_bind = TcpBindOptions::default().with_context(socket_context.clone());
         let udp_bind = UdpBindOptions::direct_connect().with_context(socket_context.clone());
-        let listeners = Some(ListenerRuntimeConfig::new(
-            config
+        let listeners = Some(ListenerRuntimeConfig {
+            urls: config
                 .get_listener_uris()
                 .into_iter()
                 .filter(|url| host.accepts_runtime_url(url))
                 .collect(),
-            flags.enable_ipv6,
-            socket_context.clone(),
-        ));
+            enable_ipv6: flags.enable_ipv6,
+            socket_context: socket_context.clone(),
+            udp_reuse_addr: host
+                .udp_reuse_addr_supported
+                .then_some(flags.udp_reuse_addr),
+        });
         let socks5_bind = (!host.ignore_unsupported_config || host.gateway_enabled)
             .then(|| config.get_socks5_portal())
             .flatten()

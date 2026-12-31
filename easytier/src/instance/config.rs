@@ -26,6 +26,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
             local_exit_node_fallback: cfg!(target_env = "ohos"),
         },
         force_exit_node: cfg!(target_env = "ohos"),
+        udp_reuse_addr_supported: cfg!(target_os = "linux"),
         allow_interface_bind: !cfg!(any(
             target_os = "android",
             target_os = "ios",
