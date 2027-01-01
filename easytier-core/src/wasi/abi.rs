@@ -54,6 +54,9 @@ pub const DATA_PLANE_UDP_CAPABILITY: u64 = 1 << 2;
 pub const DATA_PLANE_DEADLINE_READ: u32 = 1 << 0;
 /// Update the write deadline in `easytier_data_plane_resource_deadline_set`.
 pub const DATA_PLANE_DEADLINE_WRITE: u32 = 1 << 1;
+/// Version of the JSON payload returned by `take_environment_update`.
+pub const CORE_INSTANCE_UPDATE_CONFIG_VERSION: u32 = 1;
+
 /// Version of the host tunnel metadata and export contract.
 pub const HOST_TUNNEL_ABI_VERSION: u32 = 1;
 
@@ -77,6 +80,7 @@ pub const GUEST_EXPORTS: &[&str] = &[
     // Guest-memory buffers.
     "easytier_buffer_alloc",
     "easytier_buffer_free",
+    "easytier_validate_environment_update",
     // Instance lifecycle and external runtime driving.
     "easytier_instance_create",
     "easytier_instance_start",

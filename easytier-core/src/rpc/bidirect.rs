@@ -13,10 +13,12 @@ use crate::{
     },
     packet::PacketType,
     proto::rpc_types::error::Error,
-    tunnel::{Tunnel, ring::create_ring_tunnel_pair},
+    tunnel::Tunnel,
 };
 
-use super::{client::Client, server::Server, service_registry::ServiceRegistry};
+use super::{
+    client::Client, create_rpc_tunnel_pair, server::Server, service_registry::ServiceRegistry,
+};
 
 pub struct BidirectRpcManager {
     rpc_client: Client,
@@ -94,7 +96,7 @@ impl BidirectRpcManager {
     }
 
     pub fn run_and_create_tunnel(&self) -> Box<dyn Tunnel> {
-        let (ret, inner) = create_ring_tunnel_pair();
+        let (ret, inner) = create_rpc_tunnel_pair();
         let info = inner.info();
         self.run(inner, info, true);
         ret

@@ -1897,6 +1897,8 @@ type PeerFeatureFlag struct {
 	NeedP2P                bool                   `protobuf:"varint,9,opt,name=need_p2p,json=needP2p,proto3" json:"need_p2p,omitempty"`
 	DisableP2P             bool                   `protobuf:"varint,10,opt,name=disable_p2p,json=disableP2p,proto3" json:"disable_p2p,omitempty"`
 	Ipv6PublicAddrProvider bool                   `protobuf:"varint,11,opt,name=ipv6_public_addr_provider,json=ipv6PublicAddrProvider,proto3" json:"ipv6_public_addr_provider,omitempty"`
+	OverlayOwnerPeerId     *uint32                `protobuf:"varint,14,opt,name=overlay_owner_peer_id,json=overlayOwnerPeerId,proto3,oneof" json:"overlay_owner_peer_id,omitempty"`
+	DisableRelayData       bool                   `protobuf:"varint,13,opt,name=disable_relay_data,json=disableRelayData,proto3" json:"disable_relay_data,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -2008,11 +2010,28 @@ func (x *PeerFeatureFlag) GetIpv6PublicAddrProvider() bool {
 	return false
 }
 
+func (x *PeerFeatureFlag) GetOverlayOwnerPeerId() uint32 {
+	if x != nil && x.OverlayOwnerPeerId != nil {
+		return *x.OverlayOwnerPeerId
+	}
+	return 0
+}
+
+func (x *PeerFeatureFlag) GetDisableRelayData() bool {
+	if x != nil {
+		return x.DisableRelayData
+	}
+	return false
+}
+
 type PortForwardConfigPb struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BindAddr      *SocketAddr            `protobuf:"bytes,1,opt,name=bind_addr,json=bindAddr,proto3" json:"bind_addr,omitempty"`
 	DstAddr       *SocketAddr            `protobuf:"bytes,2,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
 	SocketType    SocketType             `protobuf:"varint,3,opt,name=socket_type,json=socketType,proto3,enum=common.SocketType" json:"socket_type,omitempty"`
+	Comment       *string                `protobuf:"bytes,4,opt,name=comment,proto3,oneof" json:"comment,omitempty"`
+	BindScopeId   uint32                 `protobuf:"varint,5,opt,name=bind_scope_id,json=bindScopeId,proto3" json:"bind_scope_id,omitempty"`
+	DstScopeId    uint32                 `protobuf:"varint,6,opt,name=dst_scope_id,json=dstScopeId,proto3" json:"dst_scope_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2066,6 +2085,27 @@ func (x *PortForwardConfigPb) GetSocketType() SocketType {
 		return x.SocketType
 	}
 	return SocketType_TCP
+}
+
+func (x *PortForwardConfigPb) GetComment() string {
+	if x != nil && x.Comment != nil {
+		return *x.Comment
+	}
+	return ""
+}
+
+func (x *PortForwardConfigPb) GetBindScopeId() uint32 {
+	if x != nil {
+		return x.BindScopeId
+	}
+	return 0
+}
+
+func (x *PortForwardConfigPb) GetDstScopeId() uint32 {
+	if x != nil {
+		return x.DstScopeId
+	}
+	return 0
 }
 
 type ProxyDstInfo struct {
@@ -2435,7 +2475,7 @@ const file_common_proto_rawDesc = "" +
 	"\x10last_update_time\x18\x03 \x01(\x03R\x0elastUpdateTime\x12\x1b\n" +
 	"\tpublic_ip\x18\x04 \x03(\tR\bpublicIp\x12\x19\n" +
 	"\bmin_port\x18\x05 \x01(\rR\aminPort\x12\x19\n" +
-	"\bmax_port\x18\x06 \x01(\rR\amaxPort\"\xc1\x03\n" +
+	"\bmax_port\x18\x06 \x01(\rR\amaxPort\"\xc1\x04\n" +
 	"\x0fPeerFeatureFlag\x12(\n" +
 	"\x10is_public_server\x18\x01 \x01(\bR\x0eisPublicServer\x12(\n" +
 	"\x10avoid_relay_data\x18\x02 \x01(\bR\x0eavoidRelayData\x12\x1b\n" +
@@ -2451,12 +2491,21 @@ const file_common_proto_rawDesc = "" +
 	"\vdisable_p2p\x18\n" +
 	" \x01(\bR\n" +
 	"disableP2p\x129\n" +
-	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\"\xaa\x01\n" +
+	"\x19ipv6_public_addr_provider\x18\v \x01(\bR\x16ipv6PublicAddrProvider\x126\n" +
+	"\x15overlay_owner_peer_id\x18\x0e \x01(\rH\x00R\x12overlayOwnerPeerId\x88\x01\x01\x12,\n" +
+	"\x12disable_relay_data\x18\r \x01(\bR\x10disableRelayDataB\x18\n" +
+	"\x16_overlay_owner_peer_id\"\x9b\x02\n" +
 	"\x13PortForwardConfigPb\x12/\n" +
 	"\tbind_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\bbindAddr\x12-\n" +
 	"\bdst_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\adstAddr\x123\n" +
 	"\vsocket_type\x18\x03 \x01(\x0e2\x12.common.SocketTypeR\n" +
-	"socketType\"=\n" +
+	"socketType\x12\x1d\n" +
+	"\acomment\x18\x04 \x01(\tH\x00R\acomment\x88\x01\x01\x12\"\n" +
+	"\rbind_scope_id\x18\x05 \x01(\rR\vbindScopeId\x12 \n" +
+	"\fdst_scope_id\x18\x06 \x01(\rR\n" +
+	"dstScopeIdB\n" +
+	"\n" +
+	"\b_comment\"=\n" +
 	"\fProxyDstInfo\x12-\n" +
 	"\bdst_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\adstAddr\"\xb7\x01\n" +
 	"\x10SecureModeConfig\x12\x18\n" +
@@ -2588,6 +2637,8 @@ func file_common_proto_init() {
 		(*SocketAddr_Ipv4)(nil),
 		(*SocketAddr_Ipv6)(nil),
 	}
+	file_common_proto_msgTypes[20].OneofWrappers = []any{}
+	file_common_proto_msgTypes[21].OneofWrappers = []any{}
 	file_common_proto_msgTypes[23].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

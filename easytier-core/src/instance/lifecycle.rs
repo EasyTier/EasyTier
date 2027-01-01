@@ -150,6 +150,13 @@ where
             udp_hole_punch.start().await?;
         }
         self.peer_center.init().await;
+        #[cfg(feature = "derp")]
+        if let Some(change) = self
+            .prepare_derp(&self.runtime_config.snapshot().peer)
+            .await?
+        {
+            change.commit();
+        }
         #[cfg(feature = "proxy-cidr-monitor")]
         self.proxy_cidr_monitor
             .start(&self.peer_manager, self.runtime_config.clone())
@@ -171,6 +178,10 @@ where
     }
 
     async fn stop_components(&self) {
+        #[cfg(feature = "derp")]
+        if let Some(runtime) = &self.derp {
+            runtime.stop().await;
+        }
         if !self.peer_manager.withdraw_routes_before_stop().await {
             tracing::warn!(
                 instance = %self.instance_name,

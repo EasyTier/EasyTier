@@ -34,6 +34,25 @@ pub enum NextHopPolicy {
     LeastCost,
 }
 
+pub struct RoutePeerIdentity {
+    pub peer_id: PeerId,
+    pub noise_static_pubkey: Option<[u8; 32]>,
+    pub is_credential_peer: bool,
+}
+
+impl From<&RoutePeerInfo> for RoutePeerIdentity {
+    fn from(info: &RoutePeerInfo) -> Self {
+        Self {
+            peer_id: info.peer_id,
+            noise_static_pubkey: info.noise_static_pubkey.as_slice().try_into().ok(),
+            is_credential_peer: info
+                .feature_flag
+                .as_ref()
+                .is_some_and(|flags| flags.is_credential_peer),
+        }
+    }
+}
+
 pub type ForeignNetworkRouteInfoMap =
     DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>;
 
@@ -166,6 +185,8 @@ pub trait Route {
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
 
+    async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
+
     async fn get_peer_info_last_update_time(&self) -> Instant;
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
@@ -225,6 +246,10 @@ impl Route for DisabledRoute {
     }
 
     async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+        panic!("mock route")
+    }
+
+    async fn get_peer_identity(&self, _peer_id: PeerId) -> Option<RoutePeerIdentity> {
         panic!("mock route")
     }
 

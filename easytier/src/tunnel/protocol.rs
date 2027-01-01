@@ -6,7 +6,7 @@ use easytier_core::{
         protocol::{
             ClientProtocolUpgrader, CoreClientProtocolConfig, CoreClientProtocolUpgrader,
             CoreServerProtocolConfig, CoreServerProtocolUpgrader, ServerProtocolAdmission,
-            ServerProtocolUpgrade, ServerProtocolUpgrader,
+            ServerProtocolUpgrade, ServerProtocolUpgrader, UdpInterfaceSelection,
         },
         transport::ConnectedTransport,
     },
@@ -75,6 +75,14 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for RuntimeClientProtocolUpgrader 
             .iter()
             .find(|adapter| adapter.supports_scheme(scheme))
             .and_then(|adapter| adapter.connect_timeout(scheme))
+    }
+
+    fn udp_interface_selection(&self, scheme: &str) -> UdpInterfaceSelection {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.supports_scheme(scheme))
+            .map(|adapter| adapter.udp_interface_selection(scheme))
+            .unwrap_or_default()
     }
 
     async fn upgrade_client(
@@ -191,6 +199,21 @@ mod tests {
         assert_eq!(
             upgrader.supports_scheme("faketcp"),
             cfg!(feature = "faketcp")
+        );
+
+        for scheme in ["udp", "wg"] {
+            assert_eq!(
+                upgrader.udp_interface_selection(scheme),
+                UdpInterfaceSelection::Session
+            );
+        }
+        assert_eq!(
+            upgrader.udp_interface_selection("quic"),
+            if cfg!(feature = "quic") {
+                UdpInterfaceSelection::Tunnel
+            } else {
+                UdpInterfaceSelection::Session
+            }
         );
 
         let server_external = runtime_server_protocol_adapter(&global_ctx);

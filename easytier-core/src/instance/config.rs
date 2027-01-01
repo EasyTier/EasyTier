@@ -182,6 +182,7 @@ impl CoreInstanceConfig {
         config: &TomlConfig,
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
+        crate::config::validate_derp_config(config)?;
         let flags = host.runtime_flags(config.get_flags());
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
@@ -332,7 +333,11 @@ impl CoreInstanceConfig {
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
-                    config.get_port_forwards()
+                    config
+                        .get_port_forwards()
+                        .into_iter()
+                        .map(|forward| forward.rule)
+                        .collect()
                 },
             },
             manual_routes: config
@@ -393,7 +398,11 @@ impl CoreInstanceConfig {
                         .collect(),
                 }),
             connectivity: CoreConnectivityConfig {
-                initial_peers: peers.into_iter().map(|peer| peer.uri).collect(),
+                initial_peers: peers
+                    .into_iter()
+                    .map(|peer| peer.uri)
+                    .filter(|url| url.scheme() != "derp")
+                    .collect(),
                 listeners,
                 runtime,
                 startup_plan: super::CoreInstanceStartupPlan {

@@ -19,10 +19,11 @@ use crate::{
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
+        dial::{ClientDial, IpTransport},
         protocol::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
-        transport::{self, ConnectedTransport, UdpSessionMode},
+        transport::{ConnectedTransport, UdpSessionMode},
     },
     foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
@@ -424,15 +425,19 @@ where
     ) -> anyhow::Result<()> {
         let mut available_listeners = ip_list
             .listeners
-            .clone()
-            .into_iter()
-            .map(Into::<Url>::into)
+            .iter()
+            .filter_map(|listener| Url::try_from(listener).ok())
             .filter(|listener| listener.scheme() != "ring")
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
             .filter(|listener| {
                 self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
+            })
+            // Do not spend retries on a transport this host cannot dial.
+            .filter(|listener| match DirectTransport::from_url(listener) {
+                Ok(DirectTransport::Tcp(purpose)) => self.host.supports_tcp_purpose(purpose),
+                _ => true,
             })
             .collect::<Vec<_>>();
 
@@ -736,29 +741,13 @@ where
             Vec::new()
         };
         crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
-            let connected = match transport {
-                DirectTransport::Tcp(purpose) => ConnectedTransport::Tcp(
-                    transport::connect_tcp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.tcp_bind.clone(),
-                        purpose,
-                    )
-                    .await?,
-                ),
-                DirectTransport::Udp(mode) => ConnectedTransport::Udp(
-                    transport::connect_udp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.udp_bind.clone(),
-                        mode,
-                    )
-                    .await?,
-                ),
+            let transport = match transport {
+                DirectTransport::Tcp(purpose) => IpTransport::Tcp(purpose, &self.options.tcp_bind),
+                DirectTransport::Udp(mode) => IpTransport::Udp(mode, &self.options.udp_bind),
             };
-            let tunnel = self.protocol.upgrade_client(connected, url).await?;
+            let tunnel = ClientDial::new(self.host.clone(), self.protocol.as_ref())
+                .connect(transport, remote_addr, bind_addrs, url)
+                .await?;
             self.admit(tunnel, dst_peer_id).await
         })
         .await?

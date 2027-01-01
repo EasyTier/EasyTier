@@ -130,7 +130,7 @@ impl ConfigServerEndpoint {
         }
 
         let mut connect_url = endpoint;
-        if !matches!(connect_url.scheme(), "ws" | "wss") {
+        if !matches!(connect_url.scheme(), "ws" | "wss" | "http" | "https") {
             connect_url.set_path("");
         }
         Ok(Self { connect_url, token })
@@ -316,18 +316,25 @@ async fn web_client_routine(
     connected: Arc<AtomicBool>,
     connector: Box<dyn TunnelDialer>,
 ) {
+    // Both tunnel metadata and discovery errors can contain the config-server token.
+    let url = connector.remote_url();
+    let server = format!(
+        "{}://{}",
+        url.scheme(),
+        &url[url::Position::BeforeHost..url::Position::AfterPort]
+    );
     loop {
         let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await {
             Ok(connection) => connection,
-            Err(error) => {
-                tracing::warn!(%error, "failed to connect to config server; retrying");
+            Err(_) => {
+                tracing::warn!(%server, "failed to connect to config server; retrying");
                 time::sleep(RETRY_INTERVAL).await;
                 continue;
             }
         };
 
         connected.store(true, Ordering::Release);
-        tracing::info!(?connection, "connected to config server");
+        tracing::info!(%server, "connected to config server");
         let mut session = WebClientSession::new(connection, controller.clone());
         let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
             Ok(Ok(feature)) => feature.support_encryption,
@@ -346,9 +353,9 @@ async fn web_client_routine(
             let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await
             {
                 Ok(connection) => connection,
-                Err(error) => {
+                Err(_) => {
                     connected.store(false, Ordering::Release);
-                    tracing::warn!(%error, "failed to reconnect secure config-server tunnel");
+                    tracing::warn!(%server, "failed to reconnect secure config-server tunnel");
                     time::sleep(RETRY_INTERVAL).await;
                     continue;
                 }
@@ -437,6 +444,7 @@ fn build_heartbeat_request(
         support_heartbeat_policy: true,
         support_manual_routes_patch: true,
         support_dns_config_patch: Some(true),
+        support_port_forward_comments: true,
     }
 }
 
@@ -674,11 +682,21 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_normalizes_non_websocket_paths() {
+    fn endpoint_strips_udp_path() {
         let endpoint =
             ConfigServerEndpoint::parse("udp://example.com/team%2Ftoken", |_| true).unwrap();
         assert_eq!(endpoint.token(), "team/token");
         assert_eq!(endpoint.connect_url().as_str(), "udp://example.com");
+    }
+
+    #[test]
+    fn endpoint_preserves_http_short_link_path_and_query() {
+        for scheme in ["http", "https"] {
+            let input = format!("{scheme}://example.com/join/team%2Ftoken?region=west");
+            let endpoint = ConfigServerEndpoint::parse(&input, |_| true).unwrap();
+            assert_eq!(endpoint.token(), "team/token");
+            assert_eq!(endpoint.connect_url().as_str(), input);
+        }
     }
 
     #[test]
@@ -751,6 +769,7 @@ mod tests {
         );
         assert!(request.support_heartbeat_policy);
         assert!(request.support_manual_routes_patch);
+        assert!(request.support_port_forward_comments);
         assert!(!HeartbeatRequest::default().support_manual_routes_patch);
         assert_eq!(request.support_dns_config_patch, Some(true));
         assert!(

@@ -145,11 +145,13 @@ Once your network is set up successfully, you can easily configure it to start a
 
 EasyTier is fundamentally decentralized, with no distinction between server and client. As long as one device can communicate with any node in the virtual network, it can join the virtual network. Here's how to set up a decentralized network:
 
+If you host nodes for yourself or your team, enable private mode (`--private-mode`) to prevent unauthorized networks from using them as relays. In a TOML config, set `private_mode = true` under `[flags]`. Before running the commands below, set the `NETWORK_SECRET` environment variable to the same strong random secret on each device.
+
 1. Start First Node (Node A):
 
 ```bash
 # Start the first node
-sudo easytier-core -i 10.144.144.1
+sudo easytier-core -i 10.144.144.1 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}"
 ```
 
 After startup, this node will listen on the following ports by default:
@@ -163,7 +165,7 @@ After startup, this node will listen on the following ports by default:
 
 ```bash
 # Connect to the first node using its public IP
-sudo easytier-core -i 10.144.144.2 -p udp://FIRST_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.2 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://FIRST_NODE_PUBLIC_IP:11010
 ```
 
 3. Verify Connection:
@@ -186,7 +188,7 @@ For more nodes to join the network, they can connect to any existing node in the
 
 ```bash
 # Connect to any existing node using its public IP
-sudo easytier-core -i 10.144.144.3 -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.3 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
 ```
 
 ### 🔍 Advanced Features
@@ -285,11 +287,11 @@ easytier-cli vpn-portal
 
 You can run your own public shared node to help other nodes discover each other. A public shared node is just a regular EasyTier network (with same network name and secret) that other networks can connect to.
 
-To run a public shared node:
+If you intend to offer a public relay to other networks, leave private mode off (the default). Set the `NETWORK_SECRET` environment variable to your own strong random secret before starting the node.
 
 ```bash
 # No need to specify IPv4 address for public shared nodes
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
+sudo easytier-core --network-name mysharednode --network-secret "${NETWORK_SECRET:?}"
 ```
 
 ## Related Projects

@@ -12,7 +12,9 @@ import (
 
 	"github.com/easytier/easytier/easytier-go/internal/contextutil"
 	"github.com/easytier/easytier/easytier-go/internal/coreabi"
+	"github.com/easytier/easytier/easytier-go/internal/hostabi"
 	"github.com/easytier/easytier/easytier-go/internal/reactor"
+	"github.com/easytier/easytier/easytier-go/platform"
 )
 
 type commandKind uint8
@@ -30,6 +32,7 @@ type command struct {
 }
 
 type guestCore interface {
+	ValidateEnvironmentUpdate(context.Context, []byte) error
 	Start(context.Context) error
 	Stop(context.Context) error
 	Drive(context.Context) (coreabi.State, error)
@@ -105,6 +108,7 @@ type Instance struct {
 	stopped           chan struct{}
 	stoppedOnce       sync.Once
 	state             atomic.Int32
+	guestHandle       uint64
 
 	errMu       sync.Mutex
 	terminalErr error
@@ -125,6 +129,54 @@ func (instance *Instance) Start(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// UpdateEnvironment stores a new versioned host environment snapshot for this
+// instance and wakes its drive loop so the guest can pull it.
+func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platform.EnvironmentSnapshot) error {
+	if instance == nil || instance.host == nil || instance.host.adapter == nil {
+		return fmt.Errorf("update EasyTier instance environment on nil instance")
+	}
+	if ctx == nil {
+		return fmt.Errorf("update EasyTier instance environment with nil context")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	payload, err := encodeEnvironmentUpdate(snapshot)
+	if err != nil {
+		return err
+	}
+	if err := hostabi.CheckEnvironmentPayloadSize(payload); err != nil {
+		return err
+	}
+	host := instance.host
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	host.guestMu.Lock()
+	defer host.guestMu.Unlock()
+	if _, active := host.instances[instance]; !active || host.closed || instance.closing.Load() {
+		return net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := instance.core.ValidateEnvironmentUpdate(ctx, payload); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := host.adapter.StoreEnvironment(instance.guestHandle, payload); err != nil {
+		return err
+	}
+	select {
+	case instance.completions <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 func (instance *Instance) Stop(ctx context.Context) error {

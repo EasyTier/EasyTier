@@ -450,6 +450,7 @@ mod tests {
                 ..Default::default()
             }],
             port_forwards: vec![crate::proto::api::manage::PortForwardConfig {
+                comment: None,
                 proto: "tcp".to_owned(),
                 bind_ip: "127.0.0.1".to_owned(),
                 bind_port: 18080,

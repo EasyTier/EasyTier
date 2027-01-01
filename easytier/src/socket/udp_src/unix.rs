@@ -70,32 +70,44 @@ pub(crate) async fn recv_from_with_dst_ip(
 
 pub(crate) async fn recv_datagram_with_dst_ip(
     socket: &UdpSocket,
+    buffer: &parking_lot::Mutex<BytesMut>,
     capacity: usize,
 ) -> io::Result<(BytesMut, SocketAddr, Option<IpAddr>)> {
-    let mut payload = BytesMut::with_capacity(capacity);
-    let (len, remote_addr, dst_ip) = socket
+    use easytier_core::{socket::udp::MAX_UDP_SESSION_DATAGRAM_SIZE, tunnel::framed::reserve_buf};
+
+    socket
         .async_io(tokio::io::Interest::READABLE, || {
             loop {
+                // Only borrow the unused tail around the nonblocking syscall.
+                // Previously returned packets own disjoint prefixes.
+                let mut payload = buffer.lock();
+                reserve_buf(
+                    &mut payload,
+                    capacity,
+                    capacity.max(MAX_UDP_SESSION_DATAGRAM_SIZE * 2),
+                );
+                // The syscall must see the protocol limit even if more space
+                // remains in the allocation, so MSG_TRUNC still rejects oversize frames.
+                let spare = &mut payload.spare_capacity_mut()[..capacity];
                 let ret = unsafe {
-                    recv_from_with_dst_ip_raw(socket, payload.as_mut_ptr(), payload.capacity())
+                    recv_from_with_dst_ip_raw(socket, spare.as_mut_ptr().cast(), spare.len())
                 };
                 match ret {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Ok((_len, _remote_addr, _dst_ip, true)) => {
+                        drop(payload);
                         tracing::debug!(capacity, "dropping oversized udp session datagram");
                     }
                     Ok((len, remote_addr, dst_ip, false)) => {
-                        break Ok((len, remote_addr, dst_ip));
+                        // recvmsg initialized exactly len bytes in the empty tail.
+                        unsafe { payload.set_len(len) };
+                        break Ok((payload.split(), remote_addr, dst_ip));
                     }
                     Err(err) => break Err(err),
                 }
             }
         })
-        .await?;
-    unsafe {
-        payload.set_len(len);
-    }
-    Ok((payload, remote_addr, dst_ip))
+        .await
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -347,7 +359,12 @@ fn send_to_with_src_ip_raw(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 fn send_to_with_src_ipv4(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,
@@ -360,6 +377,14 @@ fn send_to_with_src_ipv4(
 
     #[repr(align(8))]
     struct ControlBuffer([u8; 128]);
+
+    // On older XNU, IP_PKTINFO resets an explicit IPv4 bind to INADDR_ANY after sendmsg.
+    #[cfg(target_vendor = "apple")]
+    if let SocketAddr::V4(local_addr) = socket.local_addr()?
+        && !local_addr.ip().is_unspecified()
+    {
+        return socket2::SockRef::from(socket).send_to(buf, &SocketAddr::V4(dst_addr).into());
+    }
 
     let pktinfo = libc::in_pktinfo {
         ipi_ifindex: 0,
@@ -413,13 +438,7 @@ fn send_to_with_src_ipv4(
     }
 }
 
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "macos",
-    target_os = "ios"
-))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 fn send_to_with_src_ipv4(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,
@@ -608,4 +627,33 @@ pub(crate) fn send_to_with_src_ipv6(
         io::ErrorKind::Unsupported,
         "sending UDP with a selected IPv6 source is not supported on this platform",
     ))
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[tokio::test]
+async fn ipv4_source_selection_preserves_explicit_bind() {
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bound = sender.local_addr().unwrap();
+
+    send_to_with_src_ip(
+        &sender,
+        bound.ip(),
+        receiver.local_addr().unwrap(),
+        b"reply",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sender.local_addr().unwrap(), bound);
+    let mut buf = [0; 16];
+    let (len, source) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        receiver.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(source, bound);
+    assert_eq!(&buf[..len], b"reply");
 }

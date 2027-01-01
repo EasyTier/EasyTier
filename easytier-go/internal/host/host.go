@@ -388,6 +388,15 @@ func (instance *Instance) ID() string {
 	return instance.id
 }
 
+// UpdateEnvironment stores a new versioned host environment snapshot for this
+// instance and wakes the guest drive loop.
+func (instance *Instance) UpdateEnvironment(ctx context.Context, snapshot platform.EnvironmentSnapshot) error {
+	if instance == nil || instance.engine == nil {
+		return fmt.Errorf("update environment on nil EasyTier instance")
+	}
+	return instance.engine.UpdateEnvironment(ctx, snapshot)
+}
+
 func (instance *Instance) Close(ctx context.Context) error {
 	if instance == nil || instance.engine == nil {
 		return nil

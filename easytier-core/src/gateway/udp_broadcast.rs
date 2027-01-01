@@ -89,6 +89,18 @@ impl BroadcastRelayConfig {
         &self.physical_interfaces
     }
 
+    /// Header-only check for captures that also see unrelated traffic.
+    pub fn is_broadcast_from(&self, source: Ipv4Addr, packet: &[u8]) -> bool {
+        if packet.len() < IPV4_HEADER_LEN {
+            return false;
+        }
+
+        let ipv4_packet = Ipv4Packet::new_unchecked(packet);
+        ipv4_packet.version() == 4
+            && ipv4_packet.src_addr() == source
+            && self.normalize_destination(ipv4_packet.dst_addr()).is_some()
+    }
+
     fn is_physical_source(&self, addr: Ipv4Addr) -> bool {
         self.physical_interfaces
             .iter()
@@ -456,6 +468,30 @@ mod tests {
         assert_eq!(ipv4_packet.dst_addr(), multicast);
         assert_eq!(&ipv4_packet.payload()[8..], b"multicast");
         assert_valid_checksums(&normalized.packet);
+    }
+
+    #[test]
+    fn recognizes_broadcasts_from_one_source() {
+        let source = Ipv4Addr::new(192, 168, 1, 7);
+        let config = config();
+        let is_broadcast = |src, dst| {
+            config.is_broadcast_from(
+                source,
+                &build_udp_packet(src, Ipv4Addr::from(dst), b"probe"),
+            )
+        };
+
+        assert!(is_broadcast(source, [255, 255, 255, 255]));
+        assert!(is_broadcast(source, [192, 168, 1, 255]));
+        assert!(is_broadcast(source, [239, 255, 255, 250]));
+
+        assert!(!is_broadcast(source, [192, 168, 1, 8]));
+        assert!(!is_broadcast(source, [192, 168, 2, 255]));
+        assert!(!is_broadcast(
+            Ipv4Addr::new(192, 168, 1, 8),
+            [255, 255, 255, 255]
+        ));
+        assert!(!config.is_broadcast_from(source, &[]));
     }
 
     #[test]

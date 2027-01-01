@@ -169,7 +169,8 @@ async fn upsert_network_config(
     web_only_update: bool,
 ) -> Result<bool, DbErr> {
     let now = chrono::Local::now().fixed_offset();
-    let mut query = r#"
+    let result = sqlx::query(
+        r#"
         INSERT INTO user_running_network_configs (
             user_id, device_id, network_instance_id, network_config,
             source, disabled, create_time, update_time
@@ -179,23 +180,21 @@ async fn upsert_network_config(
             source = excluded.source,
             disabled = excluded.disabled,
             update_time = excluded.update_time
-    "#
-    .to_string();
-    if web_only_update {
-        query.push_str(" WHERE user_running_network_configs.source = 'web'");
-    }
-    let result = sqlx::query(&query)
-        .bind(user_id)
-        .bind(device_id.to_string())
-        .bind(instance_id.to_string())
-        .bind(network_config)
-        .bind(source.as_str())
-        .bind(false)
-        .bind(now)
-        .bind(now)
-        .execute(&mut **transaction)
-        .await
-        .map_err(sqlx_db_error)?;
+        WHERE NOT ? OR user_running_network_configs.source = 'web'
+    "#,
+    )
+    .bind(user_id)
+    .bind(device_id.to_string())
+    .bind(instance_id.to_string())
+    .bind(network_config)
+    .bind(source.as_str())
+    .bind(false)
+    .bind(now)
+    .bind(now)
+    .bind(web_only_update)
+    .execute(&mut **transaction)
+    .await
+    .map_err(sqlx_db_error)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -387,7 +386,7 @@ impl Db {
 
         mcr::Entity::insert(insert_m)
             .on_conflict(on_conflict)
-            .do_nothing()
+            .try_insert()
             .exec(self.orm_db())
             .await?;
         Ok(())
@@ -744,18 +743,15 @@ impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for
     ) -> Result<Vec<user_running_network_configs::Model>, DbErr> {
         use entity::user_running_network_configs as urnc;
 
-        let configs = urnc::Entity::find().filter(urnc::Column::UserId.eq(user_id));
+        let configs = urnc::Entity::find()
+            .filter(urnc::Column::UserId.eq(user_id))
+            .filter(urnc::Column::DeviceId.eq(device_id.to_string()));
         let configs = if matches!(
             props,
             ListNetworkProps::EnabledOnly | ListNetworkProps::DisabledOnly
         ) {
             configs
                 .filter(urnc::Column::Disabled.eq(matches!(props, ListNetworkProps::DisabledOnly)))
-        } else {
-            configs
-        };
-        let configs = if !device_id.is_nil() {
-            configs.filter(urnc::Column::DeviceId.eq(device_id.to_string()))
         } else {
             configs
         };
@@ -968,6 +964,22 @@ mod tests {
             .unwrap();
         assert_eq!(device1_configs.len(), 1);
         assert_eq!(device2_configs.len(), 1);
+
+        db.update_network_config_state((user_id, device2), inst_id, true)
+            .await
+            .unwrap();
+        for props in [
+            ListNetworkProps::All,
+            ListNetworkProps::EnabledOnly,
+            ListNetworkProps::DisabledOnly,
+        ] {
+            assert!(
+                db.list_network_configs((user_id, uuid::Uuid::nil()), props)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[tokio::test]

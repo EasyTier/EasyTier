@@ -567,14 +567,20 @@ impl SessionRpcService {
         }
     }
 
+    fn same_reconcile_capabilities(a: &HeartbeatRequest, b: &HeartbeatRequest) -> bool {
+        (a.support_dns_config_patch == Some(true)) == (b.support_dns_config_patch == Some(true))
+            && a.support_port_forward_comments == b.support_port_forward_comments
+    }
+
     fn store_latest_heartbeat_req(
         data: &mut SessionData,
         req: HeartbeatRequest,
     ) -> HeartbeatRequest {
-        if data.req.as_ref().is_some_and(|previous| {
-            (previous.support_dns_config_patch == Some(true))
-                != (req.support_dns_config_patch == Some(true))
-        }) {
+        if data
+            .req
+            .as_ref()
+            .is_some_and(|previous| !Self::same_reconcile_capabilities(previous, &req))
+        {
             let mut runtime = data.managed_runtime();
             runtime.applied_config_revision = None;
             runtime.applied_config_revision_known = true;
@@ -613,8 +619,7 @@ impl SessionRpcService {
             Self::storage_token_matches_heartbeat(storage_token, req)
                 && data.req.as_ref().is_some_and(|current_req| {
                     Self::storage_token_matches_heartbeat(storage_token, current_req)
-                        && (current_req.support_dns_config_patch == Some(true))
-                            == (req.support_dns_config_patch == Some(true))
+                        && Self::same_reconcile_capabilities(current_req, req)
                 })
                 && data.auth_state.is_authorized()
                 && data.storage.upgrade().is_some_and(|storage| {
@@ -814,6 +819,12 @@ impl SessionRpcService {
         &self,
         req: HeartbeatRequest,
     ) -> rpc_types::error::Result<HeartbeatResponse> {
+        let machine_id = req
+            .machine_id
+            .map(uuid::Uuid::from)
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| anyhow::anyhow!("Invalid machine id"))?;
+
         let (storage, feature_flags, webhook_config) = {
             let data = self.data.read().await;
             let Ok(storage) = Storage::try_from(data.storage.clone()) else {
@@ -826,11 +837,6 @@ impl SessionRpcService {
                 data.webhook_config.clone(),
             )
         };
-
-        let machine_id: uuid::Uuid = req.machine_id.map(Into::into).ok_or(anyhow::anyhow!(
-            "Machine id is not set correctly, expect uuid but got: {:?}",
-            req.machine_id
-        ))?;
 
         if webhook_config.is_enabled() {
             return self
@@ -2002,6 +2008,71 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_machine_id_does_not_trigger_config_sync() {
+        use easytier::common::config::{ConfigSource, NetworkConfig};
+        use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
+
+        let storage = Storage::new(crate::db::Db::memory_db().await);
+        let db = storage.db();
+        let user_id = db.auto_create_user("token").await.unwrap().id;
+        let device_id = uuid::Uuid::new_v4();
+        db.insert_or_update_user_network_config(
+            (user_id, device_id),
+            uuid::Uuid::new_v4(),
+            NetworkConfig::default(),
+            ConfigSource::User,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.list_network_configs((user_id, device_id), ListNetworkProps::EnabledOnly)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let data = SessionData::new(
+            storage.weak_ref(),
+            url::Url::parse("http://127.0.0.1").unwrap(),
+            None,
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let mut waiter = data.heartbeat_waiter();
+        let service = SessionRpcService {
+            data: Arc::new(RwLock::new(data)),
+            heartbeat_policy: HeartbeatPolicy::default(),
+        };
+        let machine_id = uuid::Uuid::nil();
+        service
+            .handle_heartbeat(heartbeat_request("token", machine_id))
+            .await
+            .expect_err("invalid machine id must fail before session binding");
+
+        let data = service.data.read().await;
+        assert!(data.session_identity.is_none());
+        assert!(data.storage_token.is_none());
+        assert!(data.req.is_none());
+        assert!(matches!(
+            waiter.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        drop(data);
+
+        let devices: Vec<String> = sqlx::query_scalar(
+            "SELECT device_id FROM user_running_network_configs WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_all(&db.inner())
+        .await
+        .unwrap();
+        assert_eq!(devices, [device_id.to_string()]);
     }
 
     #[tokio::test]

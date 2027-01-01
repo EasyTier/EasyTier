@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use prost::{Message as _, length_delimiter_len};
 
 use crate::{
@@ -56,7 +58,8 @@ pub async fn decompress_packet(
 
 pub(crate) struct PacketMerger {
     first_piece: Option<RpcPacket>,
-    pieces: Vec<RpcPacket>,
+    // Keyed by index, so that a single piece of a large message stays small.
+    pieces: BTreeMap<u32, RpcPacket>,
     last_updated: std::time::Instant,
 }
 
@@ -70,28 +73,23 @@ impl PacketMerger {
     pub fn new() -> Self {
         Self {
             first_piece: None,
-            pieces: Vec::new(),
+            pieces: BTreeMap::new(),
             last_updated: std::time::Instant::now(),
         }
     }
 
     fn try_merge_pieces(&self) -> Option<RpcPacket> {
-        if self.first_piece.is_none() || self.pieces.is_empty() {
+        let total_pieces = self.first_piece.as_ref()?.total_pieces;
+        if self.pieces.len() < total_pieces as usize {
             return None;
         }
 
-        for p in &self.pieces {
-            if p.total_pieces == 0 {
-                return None;
-            }
-        }
-
         let mut body = Vec::new();
-        for p in &self.pieces {
+        for p in self.pieces.values() {
             body.extend_from_slice(&p.body);
         }
 
-        let mut tmpl_packet = self.pieces[0].clone();
+        let mut tmpl_packet = self.pieces.get(&0)?.clone();
         tmpl_packet.total_pieces = 1;
         tmpl_packet.piece_idx = 0;
         tmpl_packet.body = body;
@@ -135,9 +133,16 @@ impl PacketMerger {
             tracing::trace!(?rpc_packet, "got first piece");
         }
 
-        self.pieces
-            .resize(total_pieces as usize, Default::default());
-        self.pieces[piece_idx as usize] = rpc_packet;
+        if self
+            .first_piece
+            .as_ref()
+            .is_some_and(|first| first.total_pieces != total_pieces)
+        {
+            return Err(Error::MalformatRpcPacket(
+                "total_pieces differs between pieces".to_owned(),
+            ));
+        }
+        self.pieces.insert(piece_idx, rpc_packet);
 
         self.last_updated = std::time::Instant::now();
 
@@ -281,9 +286,37 @@ pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
 mod tests {
     use crate::proto::common::CompressionAlgoPb;
 
-    use super::accepted_compression_algo;
     #[cfg(not(feature = "zstd"))]
     use super::compress_packet;
+    use super::{PacketMerger, RpcPacket, accepted_compression_algo};
+
+    fn piece(total_pieces: u32, piece_idx: u32) -> RpcPacket {
+        RpcPacket {
+            total_pieces,
+            piece_idx,
+            descriptor: Some(Default::default()),
+            body: vec![piece_idx as u8],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pieces_are_merged_in_order() {
+        let mut merger = PacketMerger::new();
+        for idx in [2, 0, 2] {
+            assert!(merger.feed(piece(3, idx)).unwrap().is_none());
+        }
+        assert!(merger.feed(piece(4, 1)).is_err());
+        let packet = merger.feed(piece(3, 1)).unwrap().unwrap();
+        assert_eq!(packet.body, [0, 1, 2]);
+    }
+
+    #[test]
+    fn one_piece_does_not_reserve_the_whole_message() {
+        let mut merger = PacketMerger::new();
+        assert!(merger.feed(piece(32 * 1024, 7)).unwrap().is_none());
+        assert_eq!(merger.pieces.len(), 1);
+    }
 
     #[test]
     fn accepted_compression_matches_build_capabilities() {

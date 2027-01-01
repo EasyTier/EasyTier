@@ -122,7 +122,9 @@ fn parse_rpc_portal(rpc_portal: Option<String>) -> anyhow::Result<SocketAddr> {
     } else {
         rpc_portal
             .map(|addr| {
-                addr.parse::<SocketAddr>()
+                addr.strip_prefix("tcp://")
+                    .unwrap_or(&addr)
+                    .parse::<SocketAddr>()
                     .context("failed to parse rpc portal address")
             })
             .transpose()?
@@ -160,14 +162,19 @@ mod tests {
     use easytier_core::{
         rpc::bidirect::BidirectRpcManager,
         socket::SocketListener,
-        tunnel::{Tunnel, ring::create_ring_tunnel_pair},
+        tunnel::{
+            Tunnel,
+            ring::{RingTunnel, create_ring_socket_pair, create_ring_tunnel_pair},
+        },
     };
+    use futures::StreamExt;
     use tokio::sync::mpsc;
 
     use crate::{
         instance::factory::native_instance_manager,
         proto::{
             api::logger::{GetLoggerConfigRequest, LoggerRpc, LoggerRpcClientFactory},
+            common::TunnelInfo,
             rpc_types::controller::BaseController,
         },
     };
@@ -179,18 +186,27 @@ mod tests {
         assert_ne!(parse_rpc_portal(Some("0".to_owned())).unwrap().port(), 0);
     }
 
-    struct RingListener {
+    #[test]
+    fn rpc_portal_accepts_tcp_url() {
+        assert_eq!(
+            parse_rpc_portal(Some("tcp://127.0.0.1:15999".to_owned())).unwrap(),
+            "127.0.0.1:15999".parse().unwrap()
+        );
+    }
+
+    struct TestListener {
+        url: url::Url,
         accepted: mpsc::Receiver<Box<dyn Tunnel>>,
     }
 
-    impl fmt::Debug for RingListener {
+    impl fmt::Debug for TestListener {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.debug_struct("RingListener").finish()
+            formatter.debug_struct("TestListener").finish()
         }
     }
 
     #[async_trait::async_trait]
-    impl SocketListener for RingListener {
+    impl SocketListener for TestListener {
         type Accepted = Box<dyn Tunnel>;
 
         async fn listen(&mut self) -> anyhow::Result<()> {
@@ -205,7 +221,7 @@ mod tests {
         }
 
         fn local_url(&self) -> url::Url {
-            "ring://management-test".parse().unwrap()
+            self.url.clone()
         }
     }
 
@@ -215,13 +231,62 @@ mod tests {
         let (accepted, receiver) = mpsc::channel(1);
         accepted.send(server_tunnel).await.unwrap();
         let server = ApiRpcServer::from_tunnel(
-            RingListener { accepted: receiver },
+            TestListener {
+                url: "ring://management-test".parse().unwrap(),
+                accepted: receiver,
+            },
             Arc::new(native_instance_manager()),
         )
         .with_rx_timeout(Some(Duration::from_secs(1)))
         .serve()
         .await
         .unwrap();
+        check_logger_rpc(client_tunnel).await;
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn tcp_management_uses_default_client_ranges() {
+        let (accepted, receiver) = mpsc::channel(1);
+        let server = ApiRpcServer::from_tunnel(
+            TestListener {
+                url: "tcp://0.0.0.0:15999".parse().unwrap(),
+                accepted: receiver,
+            },
+            Arc::new(native_instance_manager()),
+        )
+        .with_rx_timeout(None)
+        .serve()
+        .await
+        .unwrap();
+
+        for (host, allowed) in [("192.0.2.1", false), ("127.0.0.1", true), ("[::1]", true)] {
+            let (client, peer) = create_ring_socket_pair(16);
+            let remote: url::Url = format!("tcp://{host}:12345").parse().unwrap();
+            let info = TunnelInfo {
+                tunnel_type: "tcp".into(),
+                remote_addr: Some(remote.into()),
+                ..Default::default()
+            };
+            accepted
+                .send(Box::new(RingTunnel::new(peer, Some(info))))
+                .await
+                .unwrap();
+            let client = Box::new(RingTunnel::new(client, None));
+            if allowed {
+                check_logger_rpc(client).await;
+            } else {
+                let (mut stream, _sink) = client.split();
+                let packet = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .unwrap();
+                assert!(packet.is_none());
+            }
+        }
+        drop(server);
+    }
+
+    async fn check_logger_rpc(client_tunnel: Box<dyn Tunnel>) {
         let client = BidirectRpcManager::new().set_rx_timeout(Some(Duration::from_secs(1)));
         client.run_with_tunnel(client_tunnel);
         let logger = client
@@ -235,7 +300,5 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-
-        drop(server);
     }
 }

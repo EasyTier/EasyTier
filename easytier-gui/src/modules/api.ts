@@ -2,6 +2,8 @@ import { type Api, type NetworkTypes } from "easytier-frontend-lib";
 import * as backend from "~/composables/backend";
 
 export class GUIRemoteClient implements Api.RemoteClient {
+    import_derp_map = backend.importDerpMap;
+
     async validate_config(config: NetworkTypes.NetworkConfig): Promise<Api.ValidateConfigResponse> {
         return backend.validateConfig(config);
     }

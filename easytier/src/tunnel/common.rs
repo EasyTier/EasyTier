@@ -577,7 +577,7 @@ pub(crate) mod tests {
         .context("send timed out")?
         .context("send failed")?;
 
-        let ret = tokio::time::timeout(tokio::time::Duration::from_secs(1), recv.next())
+        let ret = tokio::time::timeout(timeout, recv.next())
             .await
             .context("echo timed out")?
             .context("tunnel closed before echo")?

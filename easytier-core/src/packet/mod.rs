@@ -4,6 +4,7 @@ mod hole_punch;
 pub(crate) mod ip;
 pub mod stun;
 
+pub(crate) use flow::FlowHash;
 pub use flow::FlowKey;
 
 pub(crate) use hole_punch::{
@@ -157,6 +158,12 @@ pub struct PeerManagerHeader {
 pub const PEER_MANAGER_HEADER_SIZE: usize = std::mem::size_of::<PeerManagerHeader>();
 
 impl PeerManagerHeader {
+    /// Relay handshakes are sent in plain text and authenticated by their content.
+    pub fn is_relay_handshake(&self) -> bool {
+        self.packet_type == PacketType::RelayHandshake as u8
+            || self.packet_type == PacketType::RelayHandshakeAck as u8
+    }
+
     pub fn is_encrypted(&self) -> bool {
         PeerManagerHeaderFlags::from_bits(self.flags)
             .unwrap()
@@ -320,6 +327,9 @@ pub struct ForeignNetworkPacketHeader {
 }
 
 impl ForeignNetworkPacketHeader {
+    /// `header_len` covers this header and the name, and has to fit its 16 bits.
+    pub const MAX_NETWORK_NAME_LEN: usize = u16::MAX as usize - std::mem::size_of::<Self>();
+
     pub fn new(dst_peer_id: u32, network_name: &str) -> Self {
         let network_name_offset = std::mem::size_of::<ForeignNetworkPacketHeader>() as u16;
         let network_name_len = network_name.len() as u16;
@@ -332,12 +342,12 @@ impl ForeignNetworkPacketHeader {
         }
     }
 
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
+    /// Returns `None` if the name lies outside of the payload or isn't valid UTF-8.
+    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> Option<String> {
         let offset = self.network_name_offset.get() as usize;
         let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
+        let name = zc_packet_payload.get(offset..offset + len)?;
+        std::str::from_utf8(name).ok().map(str::to_owned)
     }
 
     pub fn get_dst_peer_id(&self) -> u32 {
@@ -566,7 +576,7 @@ pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
     /// Local scheduling metadata; never serialized into a tunnel packet.
-    pub(crate) flow_key: Option<FlowKey>,
+    pub(crate) flow_hash: Option<FlowHash>,
     /// Remaining RPC fragments, kept together only until the connection writer.
     /// Box the Vec header so ordinary packets only carry one extra pointer.
     #[allow(clippy::box_collection)]
@@ -580,7 +590,7 @@ impl std::fmt::Debug for ZCPacket {
         f.debug_struct("ZCPacket")
             .field("inner", &self.inner)
             .field("packet_type", &self.packet_type)
-            .field("flow_key", &self.flow_key)
+            .field("flow_hash", &self.flow_hash)
             .field("batch", &self.batch)
             .field("peer_session", &self.peer_session.is_some())
             .finish()
@@ -660,7 +670,7 @@ impl ZCPacket {
         Self {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
-            flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -670,7 +680,7 @@ impl ZCPacket {
         Self {
             inner: buf,
             packet_type,
-            flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -720,7 +730,7 @@ impl ZCPacket {
             .copy_from_slice(foreign_zc_packet.tunnel_payload());
 
         ret.fill_peer_manager_hdr(0, 0, PacketType::ForeignNetworkPacket as u8);
-        ret.flow_key = foreign_zc_packet.flow_key;
+        ret.flow_hash = foreign_zc_packet.flow_hash;
         ret.batch = foreign_zc_packet.batch.as_ref().map(|rest| {
             Box::new(
                 rest.iter()
@@ -835,6 +845,20 @@ impl ZCPacket {
         self.inner.len()
     }
 
+    /// Drops trailing payload bytes beyond `len`.
+    ///
+    /// A packet read from a host TUN device may carry trailing bytes that are
+    /// not part of the IP packet (e.g. the Ethernet minimum-frame padding that
+    /// the Linux flow offload fast path leaves on the skb), so the host
+    /// adapter trims the payload down to the IP packet before forwarding it.
+    pub fn truncate_payload(&mut self, len: usize) {
+        let new_len = self
+            .payload_offset()
+            .saturating_add(len)
+            .min(self.inner.len());
+        self.inner.truncate(new_len);
+    }
+
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.for_each_packet_mut(|packet| {
             let payload_len = packet.payload_len();
@@ -906,7 +930,7 @@ impl ZCPacket {
             unsafe { buf.set_len(new_pm_offset) };
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
-            packet.flow_key = self.flow_key;
+            packet.flow_hash = self.flow_hash;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
             return packet;
@@ -973,10 +997,11 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
-    pub fn foreign_network_packet(mut self) -> Self {
+    /// Extracts the inner packet. Returns `None` if the envelope doesn't hold one.
+    pub fn foreign_network_packet(mut self) -> Option<Self> {
+        self.foreign_network_inner_packet_info()?;
         let batch = self.batch.take();
-        let hdr = self.foreign_network_hdr().unwrap();
-        let foreign_hdr_len = hdr.get_header_len();
+        let foreign_hdr_len = self.foreign_network_hdr()?.get_header_len();
 
         let mut packet = Self::new_from_buf(
             {
@@ -985,16 +1010,17 @@ impl ZCPacket {
             },
             ZCPacketType::DummyTunnel,
         );
-        packet.flow_key = self.flow_key;
-        packet.batch = batch.map(|rest| {
-            Box::new(
+        packet.flow_hash = self.flow_hash;
+        packet.batch = match batch {
+            Some(rest) => Some(Box::new(
                 (*rest)
                     .into_iter()
                     .map(Self::foreign_network_packet)
-                    .collect(),
-            )
-        });
-        packet
+                    .collect::<Option<_>>()?,
+            )),
+            None => None,
+        };
+        Some(packet)
     }
 
     pub fn get_src_peer_id(&self) -> Option<u32> {
@@ -1032,6 +1058,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn truncate_payload_drops_trailing_bytes() {
+        let mut packet = ZCPacket::new_with_payload(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(packet.payload_len(), 6);
+
+        packet.truncate_payload(3);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+
+        // Asking for a longer payload keeps the packet unchanged, even when
+        // the addition of the payload offset would overflow.
+        packet.truncate_payload(10);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+        packet.truncate_payload(usize::MAX);
+        assert_eq!(packet.payload(), &[1, 2, 3]);
+    }
+
     #[cfg(feature = "aes-gcm")]
     #[test]
     fn rpc_batch_foreign_wrapping_preserves_each_wire_packet() {
@@ -1065,6 +1107,7 @@ mod tests {
         }
         let restored: Vec<_> = wrapped
             .foreign_network_packet()
+            .unwrap()
             .into_batch()
             .map(|mut packet| {
                 assert!(packet.peer_manager_header().unwrap().is_encrypted());

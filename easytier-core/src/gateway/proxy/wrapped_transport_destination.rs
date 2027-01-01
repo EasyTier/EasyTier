@@ -13,9 +13,13 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore, connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost, listener::RunningListenerRegistry,
-    peers::peer_manager::PeerManagerCore, process_runtime::ProtectedTcpPortRegistry,
+    config::runtime::CoreRuntimeConfigStore,
+    connectivity::direct::DirectConnectorHost,
+    connectivity::hole_punch::tcp::TcpHolePunchHost,
+    gateway::relay::{REQUEST_SHUTDOWN_IDLE_TIMEOUT, RelayPolicy, ResponseWriteFailure},
+    listener::RunningListenerRegistry,
+    peers::peer_manager::PeerManagerCore,
+    process_runtime::ProtectedTcpPortRegistry,
     socket::SocketContext,
 };
 
@@ -279,6 +283,7 @@ where
         let route = self.peer_manager.get_route();
         let plan = plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
+                src_peer_id: accepted.stream.src_peer_id,
                 src: accepted.stream.src,
                 dst: accepted.stream.dst,
                 initial_packet_size: accepted.stream.initial_acl_packet_size,
@@ -298,8 +303,25 @@ where
             .await?;
         entry.set_state(TcpNatEntryState::Connected);
 
+        let source = accepted.stream.stream;
+        let policy = match accepted.transport {
+            // A KCP source resets an abandoned response only after the peer has
+            // acknowledged its whole request; deliver it before closing. A
+            // destination that answered and then stays silent is released by
+            // the response idle limit.
+            // During rolling upgrades we accept that a v2.7.1 destination
+            // may discard acknowledged request bytes still queued for TCP
+            // on RST. Both versions negotiate v1, so the source cannot tell
+            // whether the destination drains those bytes after FIN.
+            WrappedTransportKind::Kcp => RelayPolicy {
+                request_shutdown_idle: Some(REQUEST_SHUTDOWN_IDLE_TIMEOUT),
+                response_write_failure: ResponseWriteFailure::FinishRequestIf(|_| true),
+                ..Default::default()
+            },
+            WrappedTransportKind::Quic => RelayPolicy::default(),
+        };
         plan.acl_handler
-            .copy_bidirection_with_acl(accepted.stream.stream, destination)
+            .copy_bidirection_with_acl(source, destination, policy)
             .await
     }
 

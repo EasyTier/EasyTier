@@ -5,7 +5,7 @@ use easytier_core::{
     connectivity::{
         protocol::{
             ClientProtocolUpgrader, ServerProtocolAdmission, ServerProtocolUpgrade,
-            ServerProtocolUpgrader,
+            ServerProtocolUpgrader, UdpInterfaceSelection,
         },
         transport::ConnectedTransport,
     },
@@ -36,6 +36,12 @@ pub(super) fn server_adapter(_global_ctx: &ArcGlobalCtx) -> ServerAdapter {
 impl ClientProtocolUpgrader<RuntimeTcpSocket> for QuicAdapter {
     fn supports_scheme(&self, scheme: &str) -> bool {
         scheme == "quic"
+    }
+
+    fn udp_interface_selection(&self, _scheme: &str) -> UdpInterfaceSelection {
+        // Opening a classified session only registers a local socket.
+        // The QUIC handshake is the first proof of reachability.
+        UdpInterfaceSelection::Tunnel
     }
 
     async fn upgrade_client(

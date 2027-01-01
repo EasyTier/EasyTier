@@ -1,5 +1,6 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import PrimeVue from 'primevue/config'
+import { toRaw } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Status from '../src/components/Status.vue'
 import type { NetworkInstance } from '../src/types/network'
@@ -56,6 +57,19 @@ async function render(localStun: unknown, peerStun: unknown, lossRate?: number) 
 }
 
 describe('status protobuf JSON rendering', () => {
+  it('separates overlay routes from devices and identifies their next hop', async () => {
+    const wrapper = await render({}, {})
+    const instance = structuredClone(toRaw(wrapper.props('curNetworkInst')))
+    const pairs = instance.detail.peer_route_pairs
+    Object.assign(pairs[0].route, { cost: 3, next_hop_peer_id: 41 })
+    pairs.push({ route: { peer_id: 41, feature_flag: { overlay_owner_peer_id: 1 } } })
+    await wrapper.setProps({ curNetworkInst: instance })
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[1].text()).toContain('status.overlay (3)')
+    expect(wrapper.get('details').text()).toContain('Peer ID 41 · status.overlay_owner 1')
+  })
+
   it('renders enum names and omitted zero loss in the real peer table', async () => {
     const wrapper = await render({ udp_nat_type: 'FullCone' }, { udp_nat_type: 'PortRestricted' })
     const rows = wrapper.findAll('tbody tr')

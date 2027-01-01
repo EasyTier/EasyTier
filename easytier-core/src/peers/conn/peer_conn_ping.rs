@@ -242,12 +242,11 @@ impl PeerConnPinger {
             loop {
                 match receiver.recv().await {
                     Ok(p) => {
-                        let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        let Some(seq_buf) = p.payload().first_chunk::<4>() else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
-                        let resp_seq = u32::from_le_bytes(seq_buf);
+                        let resp_seq = u32::from_le_bytes(*seq_buf);
                         if resp_seq == seq {
                             break;
                         }
@@ -482,6 +481,41 @@ mod tests {
         };
         assert!(rtt >= 50_000, "send queue wait was excluded: {rtt} us");
         reply.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pong_without_a_sequence_number_is_skipped() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        let (left, right) = create_ring_socket_pair(1);
+        let tunnel = MpscTunnel::new(RingTunnel::new(left, None), None);
+        let (mut stream, _sink) = RingTunnel::new(right, None).split();
+        let (ctrl_sender, mut receiver) = broadcast::channel(16);
+        let pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender.clone(),
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+        let reply = async {
+            let ping = stream.next().await.unwrap().unwrap();
+            for payload in [&[][..], &[1], &[1, 0, 0]] {
+                ctrl_sender
+                    .send(ZCPacket::new_with_payload(payload))
+                    .unwrap();
+            }
+            // The matching reply still completes the same probe.
+            ctrl_sender.send(ping).unwrap();
+        };
+        let (ret, ()) = tokio::join!(pinger.do_pingpong_once(&mut receiver, 1, None), reply);
+        assert!(matches!(ret, Ok(PingResponse::Pong(_))));
     }
 
     #[cfg(not(target_os = "wasi"))]

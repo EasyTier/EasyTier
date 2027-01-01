@@ -157,6 +157,7 @@ message PortForwardConfig {
   string dst_ip = 3;
   uint32 dst_port = 4;
   string proto = 5;
+  optional string comment = 6;
 }
 
 message MyNodeInfo {

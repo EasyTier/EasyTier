@@ -16,8 +16,8 @@ use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
 use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
-use axum_messages::MessagesManagerLayer;
 use easytier::common::config::{ConfigLoader, NetworkConfig, NetworkConfigExt, TomlConfigLoader};
+use easytier::derp_map;
 use easytier::proto::rpc_types;
 use network::NetworkApi;
 use sea_orm::DbErr;
@@ -60,6 +60,11 @@ pub struct RestfulServer {
 
 type AppStateInner = Arc<ClientManager>;
 type AppState = State<AppStateInner>;
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct ImportDerpMapRequest {
+    source: String,
+}
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct ListSessionJsonResp(Vec<StorageToken>);
@@ -128,9 +133,10 @@ pub fn other_error<T: ToString>(error_message: T) -> Error {
     }
 }
 
-fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleError> {
+async fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleError> {
     auth_session
-        .user
+        .user()
+        .await
         .as_ref()
         .map(|user| user.id())
         .ok_or_else(|| {
@@ -186,7 +192,7 @@ impl RestfulServer {
         auth_session: AuthSession,
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
         let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
@@ -199,7 +205,7 @@ impl RestfulServer {
         Extension(config): Extension<ConsoleInfoConfig>,
         Extension(service): Extension<Arc<CentralNetworkService>>,
     ) -> Result<Json<GetSummaryJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
@@ -224,7 +230,7 @@ impl RestfulServer {
         auth_session: AuthSession,
         Extension(config): Extension<ConsoleInfoConfig>,
     ) -> Result<Json<GetConsoleInfoJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
+        let Some(user) = auth_session.user().await else {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
@@ -236,6 +242,23 @@ impl RestfulServer {
             webhook_auth: config.webhook_auth,
         }
         .into())
+    }
+
+    async fn handle_import_derp_map(
+        Json(req): Json<ImportDerpMapRequest>,
+    ) -> Result<Json<Vec<String>>, (StatusCode, Json<derp_map::ImportError>)> {
+        derp_map::import(&req.source, derp_map::ImportMode::Web)
+            .await
+            .map(Json)
+            .map_err(|err| {
+                let status = match err {
+                    derp_map::ImportError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                    derp_map::ImportError::FetchFailed => StatusCode::BAD_GATEWAY,
+                    derp_map::ImportError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                (status, Json(err))
+            })
     }
 
     async fn handle_generate_config(
@@ -355,6 +378,7 @@ impl RestfulServer {
             .route("/api/v1/summary", get(Self::handle_get_summary))
             .route("/api/v1/console-info", get(Self::handle_get_console_info))
             .route("/api/v1/sessions", get(Self::handle_list_all_sessions))
+            .route("/api/v1/derp-map", post(Self::handle_import_derp_map))
             .merge(central_routes)
             .merge(NetworkApi::build_route())
             .merge(rpc::router())
@@ -375,7 +399,6 @@ impl RestfulServer {
                 config_server_host: self.config_server_host.clone(),
                 webhook_auth: self.webhook_config.has_external_endpoint(),
             }))
-            .layer(MessagesManagerLayer)
             .layer(auth_layer)
             .layer(tower_http::cors::CorsLayer::very_permissive())
             .layer(compression_layer);

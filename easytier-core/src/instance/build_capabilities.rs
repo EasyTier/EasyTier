@@ -28,6 +28,26 @@ fn validate_snapshot(
     peer: &PeerRuntimeSnapshot,
 ) -> anyhow::Result<()> {
     let core = &peer.runtime.core;
+    let has_derp_peer = peer
+        .pinned_peers
+        .iter()
+        .any(|(url, _)| url.scheme() == "derp");
+    if has_derp_peer {
+        require(cfg!(feature = "derp"), true, "DERP discovery")?;
+        crate::tunnel::encrypt::validate_algorithm(&peer.flags.encryption_algorithm)?;
+        let identity = &peer.runtime.network_identity;
+        crate::config::validate_derp_settings(
+            &identity.network_name,
+            identity.network_secret.as_deref(),
+        )?;
+        anyhow::ensure!(
+            peer.runtime
+                .secure_mode
+                .as_ref()
+                .is_some_and(|config| config.enabled),
+            "DERP requires secure mode"
+        );
+    }
     require(DHCP_IPV4_AVAILABLE, runtime.dhcp_ipv4, "DHCP IPv4")?;
     require(DHCP_IPV6_AVAILABLE, runtime.dhcp_ipv6, "DHCP IPv6")?;
     require(
@@ -67,6 +87,16 @@ fn validate_snapshot(
 
 pub(super) fn validate(config: &CoreInstanceConfig) -> anyhow::Result<()> {
     validate_snapshot(&config.connectivity.runtime, &config.peer.snapshot)?;
+    anyhow::ensure!(
+        !config
+            .peer
+            .snapshot
+            .pinned_peers
+            .iter()
+            .any(|(url, _)| url.scheme() == "derp")
+            || config.connectivity.startup_plan.connectivity == super::CoreConnectivityMode::Full,
+        "DERP discovery requires full connectivity"
+    );
     require(
         VPN_PORTAL_AVAILABLE,
         config.vpn_portal.is_some(),

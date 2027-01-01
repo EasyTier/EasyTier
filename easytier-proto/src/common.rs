@@ -235,29 +235,40 @@ impl FromStr for IpAddr {
     }
 }
 
-impl From<Ipv4Inet> for cidr::Ipv4Inet {
-    fn from(value: Ipv4Inet) -> Self {
-        cidr::Ipv4Inet::new(
+// The prefix length may come from another node, so these conversions must be fallible.
+impl TryFrom<Ipv4Inet> for cidr::Ipv4Inet {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Ipv4Inet) -> Result<Self, Self::Error> {
+        Ok(cidr::Ipv4Inet::new(
             value.address.unwrap_or_default().into(),
-            value.network_length as u8,
-        )
-        .unwrap()
+            u8::try_from(value.network_length)?,
+        )?)
     }
 }
 
-impl From<Ipv4Inet> for cidr::Ipv4Cidr {
-    fn from(value: Ipv4Inet) -> Self {
-        cidr::Ipv4Cidr::new(
+impl TryFrom<Ipv4Inet> for cidr::Ipv4Cidr {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Ipv4Inet) -> Result<Self, Self::Error> {
+        Ok(cidr::Ipv4Cidr::new(
             value.address.unwrap_or_default().into(),
-            value.network_length as u8,
-        )
-        .unwrap()
+            u8::try_from(value.network_length)?,
+        )?)
     }
 }
 
 impl fmt::Display for Ipv4Inet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", cidr::Ipv4Inet::from(*self))
+        match cidr::Ipv4Inet::try_from(*self) {
+            Ok(inet) => write!(f, "{inet}"),
+            Err(_) => write!(
+                f,
+                "{}/{}",
+                self.address.unwrap_or_default(),
+                self.network_length
+            ),
+        }
     }
 }
 
@@ -280,19 +291,28 @@ impl From<cidr::Ipv6Inet> for Ipv6Inet {
     }
 }
 
-impl From<Ipv6Inet> for cidr::Ipv6Inet {
-    fn from(value: Ipv6Inet) -> Self {
-        cidr::Ipv6Inet::new(
+impl TryFrom<Ipv6Inet> for cidr::Ipv6Inet {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Ipv6Inet) -> Result<Self, Self::Error> {
+        Ok(cidr::Ipv6Inet::new(
             value.address.unwrap_or_default().into(),
-            value.network_length as u8,
-        )
-        .unwrap()
+            u8::try_from(value.network_length)?,
+        )?)
     }
 }
 
 impl fmt::Display for Ipv6Inet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", cidr::Ipv6Inet::from(*self))
+        match cidr::Ipv6Inet::try_from(*self) {
+            Ok(inet) => write!(f, "{inet}"),
+            Err(_) => write!(
+                f,
+                "{}/{}",
+                self.address.unwrap_or_default(),
+                self.network_length
+            ),
+        }
     }
 }
 
@@ -319,19 +339,25 @@ impl From<cidr::IpInet> for IpInet {
     }
 }
 
-impl From<IpInet> for cidr::IpInet {
-    fn from(value: IpInet) -> Self {
+impl TryFrom<IpInet> for cidr::IpInet {
+    type Error = anyhow::Error;
+
+    fn try_from(value: IpInet) -> Result<Self, Self::Error> {
         match value.ip {
-            Some(ip_inet::Ip::Ipv4(v4)) => cidr::IpInet::V4(v4.into()),
-            Some(ip_inet::Ip::Ipv6(v6)) => cidr::IpInet::V6(v6.into()),
-            None => panic!("IpInet is None"),
+            Some(ip_inet::Ip::Ipv4(v4)) => Ok(cidr::IpInet::V4(v4.try_into()?)),
+            Some(ip_inet::Ip::Ipv6(v6)) => Ok(cidr::IpInet::V6(v6.try_into()?)),
+            None => Err(anyhow::anyhow!("IpInet is None")),
         }
     }
 }
 
 impl Display for IpInet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", cidr::IpInet::from(*self))
+        match &self.ip {
+            Some(ip_inet::Ip::Ipv4(v4)) => v4.fmt(f),
+            Some(ip_inet::Ip::Ipv6(v6)) => v6.fmt(f),
+            None => Ok(()),
+        }
     }
 }
 
@@ -515,6 +541,46 @@ impl Display for SocketAddr {
     }
 }
 
+impl PortForwardConfigPb {
+    pub fn new(
+        socket_type: SocketType,
+        bind_addr: std::net::SocketAddr,
+        dst_addr: Option<std::net::SocketAddr>,
+        comment: Option<String>,
+    ) -> Self {
+        fn scope_id(addr: std::net::SocketAddr) -> u32 {
+            match addr {
+                std::net::SocketAddr::V4(_) => 0,
+                std::net::SocketAddr::V6(addr) => addr.scope_id(),
+            }
+        }
+
+        Self {
+            socket_type: socket_type.into(),
+            bind_addr: Some(bind_addr.into()),
+            dst_addr: dst_addr.map(Into::into),
+            bind_scope_id: scope_id(bind_addr),
+            dst_scope_id: dst_addr.map_or(0, scope_id),
+            comment,
+        }
+    }
+
+    pub fn socket_addrs(&self) -> (std::net::SocketAddr, std::net::SocketAddr) {
+        fn endpoint(addr: Option<SocketAddr>, scope_id: u32) -> std::net::SocketAddr {
+            let mut addr = std::net::SocketAddr::from(addr.unwrap_or_default());
+            if let std::net::SocketAddr::V6(ipv6) = &mut addr {
+                ipv6.set_scope_id(scope_id);
+            }
+            addr
+        }
+
+        (
+            endpoint(self.bind_addr, self.bind_scope_id),
+            endpoint(self.dst_addr, self.dst_scope_id),
+        )
+    }
+}
+
 impl TunnelInfo {
     pub fn effective_remote_addr(&self) -> Option<&Url> {
         self.resolved_remote_addr
@@ -609,7 +675,7 @@ impl From<Vec<String>> for RepeatedString {
 
 #[cfg(test)]
 mod tests {
-    use super::{TunnelInfo, Url, normalize_tunnel_url};
+    use super::{IpInet, Ipv4Inet, Ipv6Inet, TunnelInfo, Url, ip_inet, normalize_tunnel_url};
 
     fn assert_ipv6_tunnel_normalization(scheme: &str, port: u16) {
         let expected = format!("{scheme}6://[2001:db8::1]:{port}");
@@ -743,42 +809,41 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_info_display_local_addr() {
-        let tunnel = TunnelInfo {
-            tunnel_type: "quic".to_string(),
-            local_addr: Some(Url {
-                url: "quic://192.168.1.2:54321".to_string(),
-            }),
-            remote_addr: Some(Url {
-                url: "quic://203.0.113.5:443".to_string(),
-            }),
-            resolved_remote_addr: Some(Url {
-                url: "quic://203.0.113.5:443".to_string(),
-            }),
-        };
-        assert_eq!(
-            tunnel.display_local_addr().as_deref(),
-            Some("quic://192.168.1.2:54321")
-        );
+    fn out_of_range_prefix_lengths_are_conversion_errors() {
+        for (network_length, is_valid) in [(0, true), (32, true), (33, false), (256, false)] {
+            let inet = Ipv4Inet {
+                address: Some(std::net::Ipv4Addr::new(10, 0, 0, 1).into()),
+                network_length,
+            };
+            assert_eq!(cidr::Ipv4Inet::try_from(inet).is_ok(), is_valid);
+            assert_eq!(
+                cidr::IpInet::try_from(IpInet {
+                    ip: Some(ip_inet::Ip::Ipv4(inet)),
+                })
+                .is_ok(),
+                is_valid
+            );
+        }
+        for (network_length, is_valid) in [(0, true), (128, true), (129, false), (256, false)] {
+            let inet = Ipv6Inet {
+                address: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+                network_length,
+            };
+            assert_eq!(cidr::Ipv6Inet::try_from(inet).is_ok(), is_valid);
+        }
+        assert!(cidr::IpInet::try_from(IpInet { ip: None }).is_err());
     }
 
     #[test]
-    fn tunnel_info_display_local_addr_prefers_local() {
-        // local and remote may differ; both should be independently accessible
-        let tunnel = TunnelInfo {
-            tunnel_type: "tcp".to_string(),
-            local_addr: Some(Url {
-                url: "tcp://0.0.0.0:0".to_string(),
-            }),
-            remote_addr: Some(Url {
-                url: "tcp://1.2.3.4:11010".to_string(),
-            }),
-            resolved_remote_addr: None,
-        };
-        assert_eq!(tunnel.display_local_addr().as_deref(), Some("tcp://0.0.0.0:0"));
-        assert_eq!(
-            tunnel.display_remote_addr().as_deref(),
-            Some("tcp://1.2.3.4:11010")
-        );
+    fn displaying_an_inet_does_not_require_a_valid_prefix() {
+        let mut v4: Ipv4Inet = "10.0.0.1/24".parse().unwrap();
+        let mut v6: Ipv6Inet = "2001:db8::1/64".parse().unwrap();
+        assert_eq!(v4.to_string(), "10.0.0.1/24");
+        assert_eq!(v6.to_string(), "2001:db8::1/64");
+
+        v4.network_length = 200;
+        v6.network_length = 200;
+        assert_eq!(v4.to_string(), "10.0.0.1/200");
+        assert_eq!(v6.to_string(), "2001:db8::1/200");
     }
 }

@@ -113,6 +113,50 @@ fn core_plans_transport_and_external_listener_capabilities() {
 }
 
 #[test]
+fn unavailable_listener_reports_what_the_host_needs() {
+    struct UnavailableFactory;
+
+    impl ExternalListenerFactory<()> for UnavailableFactory {
+        fn supports_scheme(&self, _scheme: &str) -> bool {
+            false
+        }
+
+        fn unavailable_reason(&self, scheme: &str) -> Option<String> {
+            (scheme == "faketcp").then(|| "install the driver".to_owned())
+        }
+
+        fn create(
+            &self,
+            _request: ExternalListenerRequest,
+        ) -> Box<dyn SocketListener<Accepted = ()>> {
+            unreachable!()
+        }
+    }
+
+    let config = ListenerRuntimeConfig::new(
+        vec![
+            "tcp://127.0.0.1:11010".parse().unwrap(),
+            "faketcp://127.0.0.1:11013".parse().unwrap(),
+        ],
+        false,
+        SocketContext::default(),
+    );
+
+    let plan = prepare_listener_plan::<(), ()>(
+        Some(&config),
+        uuid::Uuid::new_v4(),
+        Some(&TestServerProtocol),
+        Some(&UnavailableFactory),
+    )
+    .unwrap();
+
+    assert_eq!(plan.transports.len(), 2);
+    assert!(plan.external.is_empty());
+    assert_eq!(plan.failures.len(), 1);
+    assert_eq!(plan.failures[0].message, "install the driver");
+}
+
+#[test]
 fn unsupported_protocol_listener_becomes_a_plan_failure() {
     let config = ListenerRuntimeConfig::new(
         vec!["wg://127.0.0.1:11011".parse().unwrap()],
@@ -228,7 +272,7 @@ fn acl_config_rejects_invalid_whitelist() {
     assert!(error.to_string().contains("Start port must be <= end port"));
 }
 
-mod portable_runtime {
+pub(super) mod portable_runtime {
     use std::{
         net::{IpAddr, Ipv6Addr, SocketAddr},
         sync::{
@@ -455,8 +499,79 @@ mod portable_runtime {
         CoreInstance::new(config, adapters)
     }
 
-    fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
+    pub(in crate::instance) fn build_instance(
+        config: CoreInstanceConfig,
+    ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         build_with_engines(config, WrappedTransportEngines::default())
+    }
+
+    #[cfg(feature = "derp")]
+    pub(in crate::instance) fn derp_config() -> CoreInstanceConfig {
+        let mut config = test_config("derp-runtime");
+        let peer = &mut config.peer.snapshot;
+        peer.runtime.network_identity =
+            NetworkIdentity::new("derp-runtime".into(), "test shared 12345678".into());
+        peer.runtime.secure_mode = Some(
+            crate::config::normalize_secure_mode_config(crate::proto::common::SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        peer.pinned_peers = vec![("derp://127.0.0.1:443".parse().unwrap(), None)];
+        if cfg!(feature = "chacha20") {
+            peer.flags.encryption_algorithm = "chacha20".into();
+        }
+        config
+    }
+
+    #[cfg(feature = "derp")]
+    #[tokio::test]
+    async fn derp_runtime_preserves_the_live_peer_on_unchanged_or_invalid_updates() {
+        let instance = build_instance(derp_config()).unwrap();
+        instance.start().await.unwrap();
+        let overlay = instance.peer_manager.list_peer_snapshots().await[0].peer_id;
+        let current = instance.runtime_config.snapshot();
+        let mut changed_secret = current.as_ref().clone();
+        Arc::make_mut(&mut changed_secret.peer)
+            .runtime
+            .network_identity
+            .network_secret = Some("another shared 12345678".into());
+        for invalid in [changed_secret] {
+            instance.update_runtime_config(invalid).await.unwrap_err();
+            assert!(Arc::ptr_eq(&current, &instance.runtime_config.snapshot()));
+            assert!(instance.peer_manager.has_directly_connected_conn(overlay));
+        }
+        instance
+            .update_runtime_config(current.as_ref().clone())
+            .await
+            .unwrap();
+        assert!(instance.peer_manager.has_directly_connected_conn(overlay));
+        instance.stop().await;
+        assert!(!instance.peer_manager.has_directly_connected_conn(overlay));
+    }
+
+    #[cfg(feature = "derp")]
+    #[tokio::test]
+    async fn derp_cannot_hot_enable_secure_mode_on_a_plain_instance() {
+        let mut config = derp_config();
+        let secure = runtime_snapshot(&config);
+        config.peer.snapshot.runtime.secure_mode = None;
+        config.peer.snapshot.pinned_peers.clear();
+        let instance = build_instance(config).unwrap();
+        instance.start().await.unwrap();
+        let error = instance.update_runtime_config(secure).await.unwrap_err();
+        assert!(error.to_string().contains("restart"));
+        assert!(
+            instance
+                .runtime_config
+                .snapshot()
+                .peer
+                .pinned_peers
+                .is_empty()
+        );
+        assert!(instance.peer_manager.list_peer_snapshots().await.is_empty());
+        instance.stop().await;
     }
 
     #[cfg(feature = "management")]
@@ -977,6 +1092,150 @@ network_secret = "network-secret"
 
     #[cfg(feature = "management")]
     #[tokio::test]
+    async fn manual_route_patch_with_an_invalid_prefix_changes_nothing() {
+        use easytier_proto::{
+            api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch},
+            common::Ipv4Inet,
+        };
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            "routes = ['10.20.0.0/24']\n\
+             [network_identity]\nnetwork_name = 'manual-routes'\nnetwork_secret = 'secret'",
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+        let patch = |action, network_length| RoutePatch {
+            action: action as i32,
+            cidr: Some(Ipv4Inet {
+                address: Some(std::net::Ipv4Addr::new(10, 30, 0, 0).into()),
+                network_length,
+            }),
+        };
+        let clear = RoutePatch {
+            action: ConfigPatchAction::Clear as i32,
+            ..Default::default()
+        };
+        let expected = Some(vec!["10.20.0.0/24".parse::<cidr::Ipv4Cidr>().unwrap()]);
+
+        for mode in [Some(true), Some(false), None] {
+            for routes in [
+                vec![clear, patch(ConfigPatchAction::Add, 33)],
+                vec![
+                    clear,
+                    patch(ConfigPatchAction::Add, 24),
+                    patch(ConfigPatchAction::Add, 256),
+                ],
+                vec![patch(ConfigPatchAction::Remove, 33)],
+            ] {
+                let ret = crate::management::apply_config_patch(
+                    &instance,
+                    InstanceConfigPatch {
+                        enable_manual_routes: mode,
+                        routes,
+                        ..Default::default()
+                    },
+                    Some(&persistence),
+                )
+                .await;
+                assert!(ret.is_err(), "{mode:?}");
+                assert_eq!(instance.toml_config().unwrap().get_routes(), expected);
+                assert_eq!(
+                    instance.runtime_config.snapshot().services.manual_routes,
+                    expected
+                        .as_ref()
+                        .map(|routes| routes.iter().copied().collect())
+                );
+                assert!(persistence.writes.lock().unwrap().is_empty());
+            }
+        }
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
+    async fn proxy_network_patch_with_an_invalid_prefix_changes_nothing() {
+        use easytier_proto::{
+            api::config::{ConfigPatchAction, InstanceConfigPatch, ProxyNetworkPatch},
+            common::Ipv4Inet,
+        };
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            "[[proxy_network]]\ncidr = '10.20.0.0/24'\n\
+             [network_identity]\nnetwork_name = 'proxy-networks'\nnetwork_secret = 'secret'",
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+        let inet = |network_length| Ipv4Inet {
+            address: Some(std::net::Ipv4Addr::new(10, 30, 0, 0).into()),
+            network_length,
+        };
+        let patch = |action, cidr: Option<u32>, mapped_cidr: Option<u32>| ProxyNetworkPatch {
+            action: action as i32,
+            cidr: cidr.map(inet),
+            mapped_cidr: mapped_cidr.map(inet),
+        };
+        let clear = patch(ConfigPatchAction::Clear, None, None);
+        let add = |cidr, mapped_cidr| patch(ConfigPatchAction::Add, cidr, mapped_cidr);
+        let apply = |proxy_networks| {
+            crate::management::apply_config_patch(
+                &instance,
+                InstanceConfigPatch {
+                    proxy_networks,
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+        };
+        let configured = || instance.toml_config().unwrap().get_proxy_cidrs();
+        let running = || {
+            let snapshot = instance.runtime_config.snapshot();
+            snapshot.peer.runtime.core.routes.proxy_networks.clone()
+        };
+        let initial = configured();
+        assert_eq!(running(), [proxy_network("10.20.0.0/24", None)]);
+
+        for patches in [
+            vec![clear, add(Some(33), None)],
+            vec![clear, add(Some(24), Some(33))],
+            vec![clear, add(Some(24), None), add(Some(256), None)],
+            vec![clear, patch(ConfigPatchAction::Remove, Some(33), None)],
+        ] {
+            assert!(apply(patches.clone()).await.is_err(), "{patches:?}");
+            assert_eq!(configured(), initial, "{patches:?}");
+            assert_eq!(running(), [proxy_network("10.20.0.0/24", None)]);
+            assert!(persistence.writes.lock().unwrap().is_empty());
+        }
+
+        // Prefixes that an action doesn't use are ignored, and valid patches apply in order.
+        apply(vec![
+            add(Some(16), None),
+            patch(ConfigPatchAction::Clear, Some(33), None),
+            add(None, Some(33)),
+            add(Some(24), None),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(running(), [proxy_network("10.30.0.0/24", None)]);
+        assert_eq!(persistence.writes.lock().unwrap().len(), 1);
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management")]
+    #[tokio::test]
     async fn managed_credential_patch_is_durable_atomic_and_does_not_restart() {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
         use easytier_proto::api::{
@@ -1310,6 +1569,7 @@ source = "web"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 ..Default::default()
@@ -1448,6 +1708,7 @@ virtual_ip = "10.82.0.2/24"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 connectors: vec![UrlPatch {
@@ -1970,6 +2231,14 @@ virtual_ip = "10.82.0.2/24"
         runtime_host.shutdown_started.notified().await;
         deletion.abort();
         assert!(deletion.await.unwrap_err().is_cancelled());
+        assert!(instances.mutation_lock().try_lock().is_err());
+        assert!(
+            instances
+                .retain_network_instances(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let mut wait = tokio::spawn({
             let instances = instances.clone();
@@ -3030,7 +3299,7 @@ virtual_ip = "10.82.0.2/24"
             });
             let config =
                 TomlConfig::new_from_str("instance_name = \"port-forward-reload\"").unwrap();
-            config.set_port_forwards(vec![forward(19491, 19381)]);
+            config.set_port_forwards(vec![forward(19491, 19381).into()]);
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
             let instance = CoreInstance::from_toml(
                 config,
@@ -3310,6 +3579,8 @@ virtual_ip = "10.82.0.2/24"
         let mut config = test_config("wrapped-destination");
         config.peer.snapshot.flags.enable_kcp_proxy = false;
         config.peer.snapshot.flags.disable_kcp_input = false;
+        config.peer.snapshot.runtime.core.routes.proxy_networks =
+            vec![proxy_network("10.1.0.0/24", None)];
         let engine = Arc::new(RecordingProxyService::default());
         let (connections, mut connection_receiver) = tokio::sync::mpsc::unbounded_channel();
         let host = Arc::new(TestHost {
@@ -3330,7 +3601,7 @@ virtual_ip = "10.82.0.2/24"
             WrappedTransportRole::Destination,
         ));
 
-        let destination: SocketAddr = "127.0.0.1:20100".parse().unwrap();
+        let destination: SocketAddr = "10.1.0.5:20100".parse().unwrap();
         let ingress = engine
             .destination_ingress()
             .expect("core should inject a destination ingress");
@@ -3338,6 +3609,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    src_peer_id: 2,
                     src: "10.0.0.2:40000".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -3392,6 +3664,7 @@ virtual_ip = "10.82.0.2/24"
         ingress
             .submit(
                 crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                    src_peer_id: 2,
                     src: "10.0.0.2:40001".parse().unwrap(),
                     dst: destination,
                     initial_acl_packet_size: 16,
@@ -3437,6 +3710,7 @@ virtual_ip = "10.82.0.2/24"
             ingress
                 .submit(
                     crate::gateway::proxy::wrapped_transport::WrappedTransportAcceptedStream {
+                        src_peer_id: 2,
                         src: "10.0.0.2:40002".parse().unwrap(),
                         dst: destination,
                         initial_acl_packet_size: 16,

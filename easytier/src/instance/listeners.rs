@@ -18,9 +18,17 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     #[allow(clippy::match_like_matches_macro)]
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
-            "faketcp" => cfg!(feature = "faketcp"),
+            "faketcp" => cfg!(feature = "faketcp") && self.unavailable_reason("faketcp").is_none(),
             "unix" => cfg!(unix),
             _ => false,
+        }
+    }
+
+    fn unavailable_reason(&self, scheme: &str) -> Option<String> {
+        match scheme {
+            #[cfg(feature = "faketcp")]
+            "faketcp" => crate::socket::fake_tcp::unavailable_reason().map(str::to_owned),
+            _ => None,
         }
     }
 
@@ -174,7 +182,7 @@ mod tests {
 
         assert_eq!(
             factory.supports_scheme("faketcp"),
-            cfg!(feature = "faketcp")
+            cfg!(feature = "faketcp") && factory.unavailable_reason("faketcp").is_none()
         );
         assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
         assert!(!factory.supports_scheme("tcp"));

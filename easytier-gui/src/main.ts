@@ -28,7 +28,7 @@ if (import.meta.env.PROD) {
 }
 
 async function main() {
-  await I18nUtils.loadLanguageAsync(localStorage.getItem('lang') || 'en')
+  await I18nUtils.loadLanguageAsync(I18nUtils.preferredLanguage())
 
   const app = createApp(App)
 

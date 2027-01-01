@@ -17,15 +17,17 @@ Build it with:
 cargo build --release -p easytier-mini
 ```
 
-For the static size target used by this POC:
+For the compact x86-64 musl build, install Clang and LLD and use Rust 1.95
+with its matching standard library sources:
 
 ```sh
-cargo build --profile mini --target x86_64-unknown-linux-musl -p easytier-mini
+rustup component add rust-src
+rustup target add x86_64-unknown-linux-musl
+./easytier-contrib/easytier-mini/build-x86_64.sh
 ```
 
-MIPS targets use the repository's existing musl-cross toolchains. The helper
-builds the standard library for size, applies immediate-abort only to the mini
-MIPS target graph, and can build either or both byte orders:
+MIPS targets also require `rust-src` and the repository's musl-cross
+toolchains. The helper can build either or both byte orders:
 
 ```sh
 ./easytier-contrib/easytier-mini/build-mips.sh all
@@ -37,11 +39,16 @@ The `mini` profile derives from `release` and applies `opt-level=z` to the
 entire compact binary dependency graph. Full EasyTier release builds retain
 their normal `opt-level=3` profile. The musl builds use a mini-only static
 linker policy to stay below 5,000,000 bytes on x86-64 and 5,500,000 bytes on
-MIPS without UPX or another executable compressor. The compact x86-64 linker
-policy retains static PIE, packs relative relocations and folds identical code.
-MIPS builds omit standard-library backtrace support and use immediate abort;
-normal workspace MIPS builds are not affected. Compact linker policies omit
-unwind tables.
+MIPS without UPX or another executable compressor. Both scripts enable
+`RUSTC_BOOTSTRAP` for the mini build so Cargo can rebuild the standard
+library for size. A plain `cargo build --profile mini` uses the prebuilt
+standard library and may exceed these limits.
+
+LLD folds identical code on all three targets. The x86-64 binary retains
+static PIE and packed relative relocations. Rust caller locations retain
+file names but omit line and column numbers. MIPS uses static addressing,
+Rust's bundled LLD and immediate abort. The linker discards MIPS procedure
+descriptors and unwind tables from these compact builds.
 
 Start it with a normal EasyTier TOML file:
 

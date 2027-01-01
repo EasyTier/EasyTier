@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    os::unix::net::UnixStream,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -360,11 +361,15 @@ impl BusDaemon {
             _directory: directory,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !socket.exists() {
+        // bind() creates the socket path before listen() accepts connections.
+        while let Err(error) = UnixStream::connect(&socket) {
             if let Some(status) = daemon.child.try_wait().unwrap() {
                 panic!("private dbus-daemon exited early: {status}");
             }
-            assert!(Instant::now() < deadline, "private D-Bus did not start");
+            assert!(
+                Instant::now() < deadline,
+                "private D-Bus did not start: {error}"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         (daemon, address)

@@ -285,10 +285,23 @@ impl TcpProxyEngine {
         if ip_packet.version() != 4 || ip_packet.next_header() != IpProtocol::Tcp {
             return TcpProxyPacketAction::Pass;
         }
-        let origin_ip = ip_packet.dst_addr();
+        // A peer can send bytes that are not a complete TCP header, such as a
+        // non-first IPv4 fragment. Leave them untouched instead of rewriting.
+        let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
+            return TcpProxyPacketAction::Pass;
+        };
 
-        let Some(real_dst_ip) =
-            self.real_dst_ip_for_mode(mode, origin_ip, hdr.is_exit_node(), &ctx)
+        let source_ip = ip_packet.src_addr();
+        let source_port = tcp_packet.src_port();
+        let dest_ip = ip_packet.dst_addr();
+        let dest_port = tcp_packet.dst_port();
+        let flow = TcpNatFlowKey {
+            src: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+            mapped_dst: SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port)),
+        };
+        let is_syn = tcp_packet.syn() && !tcp_packet.ack();
+
+        let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, hdr.is_exit_node(), &ctx)
         else {
             return TcpProxyPacketAction::Pass;
         };
@@ -299,19 +312,6 @@ impl TcpProxyEngine {
         hdr.packet_type = PacketType::Data as u8;
 
         let payload_bytes = packet.mut_payload();
-        let ip_packet = Ipv4Packet::new_checked(&payload_bytes[..]).expect("checked ipv4 packet");
-        let tcp_packet = TcpPacket::new_checked(ip_packet.payload()).expect("checked tcp packet");
-
-        let source_ip = ip_packet.src_addr();
-        let source_port = tcp_packet.src_port();
-        let dest_ip = ip_packet.dst_addr();
-        let dest_port = tcp_packet.dst_port();
-        let flow = TcpNatFlowKey {
-            src: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
-            mapped_dst: SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port)),
-        };
-
-        let is_syn = tcp_packet.syn() && !tcp_packet.ack();
         let (entry, new_syn) = if is_syn {
             let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
             let Some(entry) = self.entry_for_syn(flow, real_dst) else {
@@ -554,6 +554,7 @@ impl TcpProxyEngine {
                     return Some(real_ip);
                 }
                 let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
+                let is_exit_node = ctx.enable_exit_node && is_exit_node;
                 (is_exit_node || no_tun_local_virtual_ip).then_some(origin_ip)
             }
             TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
@@ -679,6 +680,49 @@ mod tests {
     }
 
     #[test]
+    fn peer_packet_without_complete_tcp_header_passes_unchanged() {
+        let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
+        let mapped_dst = SocketAddrV4::new("10.10.10.42".parse().unwrap(), 80);
+        let modes = [
+            (TcpProxyMode::Tcp, PacketType::Data),
+            (TcpProxyMode::KcpSrc, PacketType::DataWithKcpSrcModified),
+            (TcpProxyMode::QuicSrc, PacketType::DataWithQuicSrcModified),
+        ];
+        for (mode, packet_type) in modes {
+            for trailing_fragment in [true, false] {
+                let engine = tcp_engine();
+                let mut packet = build_tcp_packet(src, mapped_dst, true, false);
+                packet.fill_peer_manager_hdr(2, 2, packet_type as u8);
+                {
+                    let mut ipv4 = Ipv4Packet::new_unchecked(packet.mut_payload());
+                    if trailing_fragment {
+                        // A trailing IPv4 fragment carries only part of the TCP payload.
+                        ipv4.set_total_len((smoltcp::wire::IPV4_HEADER_LEN + 8) as u16);
+                        ipv4.set_frag_offset(1480);
+                    } else {
+                        // A data offset below five words is not a valid TCP header.
+                        TcpPacket::new_unchecked(ipv4.payload_mut()).set_header_len(16);
+                    }
+                    ipv4.fill_checksum();
+                }
+                let original_payload = packet.payload().to_vec();
+
+                assert_eq!(
+                    engine.try_handle_peer_packet(mode, &mut packet, peer_ctx()),
+                    TcpProxyPacketAction::Pass
+                );
+                assert_eq!(packet.payload(), original_payload.as_slice());
+                assert_eq!(
+                    packet.peer_manager_header().unwrap().packet_type,
+                    packet_type as u8
+                );
+                assert!(engine.flow_map.is_empty());
+                assert!(engine.translated_src_map.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn nic_response_rewrites_back_to_mapped_destination() {
         let engine = tcp_engine();
         let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
@@ -775,6 +819,29 @@ mod tests {
             let tcp = TcpPacket::new_checked(ipv4.payload()).unwrap();
             assert_eq!(tcp.src_port(), expected_source.port());
             assert_eq!(tcp.dst_port(), src.port());
+        }
+    }
+
+    #[test]
+    fn exit_node_flag_needs_an_enabled_exit_node() {
+        let engine = tcp_engine();
+        let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
+        let dst = SocketAddrV4::new("192.0.2.42".parse().unwrap(), 80);
+        for enable_exit_node in [false, true] {
+            let mut packet = build_tcp_packet(src, dst, true, false);
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_exit_node(true);
+            let mut ctx = peer_ctx();
+            ctx.enable_exit_node = enable_exit_node;
+            let action = engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut packet, ctx);
+            let expected = if enable_exit_node {
+                TcpProxyPacketAction::Handled { new_syn: true }
+            } else {
+                TcpProxyPacketAction::Pass
+            };
+            assert_eq!(action, expected);
         }
     }
 

@@ -328,6 +328,10 @@ impl SecureDatagramSession {
         max_epoch.wrapping_add(1)
     }
 
+    pub(crate) fn check_session_algorithms(&self, other: &Self) -> anyhow::Result<()> {
+        self.check_encrypt_algo_same(&other.send_cipher_algorithm, &other.recv_cipher_algorithm)
+    }
+
     pub fn check_encrypt_algo_same(
         &self,
         send_algorithm: &str,

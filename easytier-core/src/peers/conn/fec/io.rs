@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{PeerConnFec, send::Tx, wire};
+use super::{PeerConnFec, Phase, send::Tx, wire};
 
 pub(crate) struct PeerConnFecIo {
     sender: Option<MpscTunnelSender>,
@@ -111,6 +111,37 @@ async fn write_one(
     }
 }
 
+// Disabled is terminal except for close. Keep one close waiter for the
+// whole stream instead of scheduling FEC maintenance for each datagram.
+async fn write_plain(
+    receiver: &mut MpscTunnelReceiver,
+    sink: &mut Pin<Box<dyn ZCPacketSink>>,
+    filter: &impl TunnelFilter,
+    fec: &PeerConnFec,
+) -> Result<(), TunnelError> {
+    let closed = async {
+        while !fec.closed() {
+            fec.writer_wake.notified().await;
+        }
+    };
+    let forward = async {
+        while let Some(packet) = receiver.recv().await {
+            if fec.closed() {
+                break;
+            }
+            if let Some(packet) = filter.before_send(packet) {
+                timeout(Duration::from_secs(7), sink.send(packet)).await??;
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        _ = closed => Ok(()),
+        result = forward => result,
+    }
+}
+
 async fn writer<F: TunnelFilter + 'static>(
     mut receiver: MpscTunnelReceiver,
     mut sink: Pin<Box<dyn ZCPacketSink>>,
@@ -121,13 +152,18 @@ async fn writer<F: TunnelFilter + 'static>(
     let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
     let result: Result<(), TunnelError> = async {
         loop {
-            if fec.closed() {
-                return Ok(());
+            let phase = fec.state.lock().phase;
+            match phase {
+                Phase::Closed => return Ok(()),
+                Phase::Disabled => {
+                    return write_plain(&mut receiver, &mut sink, filter.as_ref(), &fec).await;
+                }
+                Phase::Waiting | Phase::Active => {}
             }
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
-            if fec.active() && tx.repairs_due(now) {
+            if phase == Phase::Active && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
                     write_one(&mut sink, repair, &fec, &mut tx).await?;
@@ -194,10 +230,13 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
         let this = self.get_mut();
         this.fec.reader_wake.register(cx.waker());
         for _ in 0..64 {
-            if this.fec.closed() {
+            let phase = this.fec.state.lock().phase;
+            if phase == Phase::Closed {
                 return Poll::Ready(None);
             }
-            if let Some(packet) = this.fec.take_received(Instant::now()) {
+            if phase == Phase::Active
+                && let Some(packet) = this.fec.take_received(Instant::now())
+            {
                 if let Some(result) = this.filter.after_received(Ok(packet)) {
                     return Poll::Ready(Some(result));
                 }

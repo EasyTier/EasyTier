@@ -9,6 +9,8 @@ mod implementation;
 
 #[cfg(feature = "endpoint-discovery")]
 pub(crate) use implementation::CoreManualEndpointResolver;
+#[cfg(feature = "derp")]
+pub(crate) use implementation::connect_tls;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualEndpointDiscoveryConfig {

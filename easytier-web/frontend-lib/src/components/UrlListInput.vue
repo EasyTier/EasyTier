@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { Button } from 'primevue'
+import type { DerpMapApi } from '../modules/api'
+import DerpMapDialog from './DerpMapDialog.vue'
 import UrlInput from './UrlInput.vue'
 
 const props = defineProps<{
+    derpMapApi?: DerpMapApi
     protos: { [proto: string]: number }
     addLabel: string
     placeholder?: string
@@ -34,5 +37,6 @@ const removeUrl = (index: number) => {
             <i class="pi pi-plus text-sm"></i>
             <span class="text-sm font-medium">{{ addLabel }}</span>
         </div>
+        <DerpMapDialog v-if="derpMapApi" v-model="list" :api="derpMapApi" />
     </div>
 </template>

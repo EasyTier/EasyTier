@@ -342,6 +342,8 @@ impl UdpSocket {
 mod tests {
     use std::{sync::Arc, time::Duration as StdDuration};
 
+    use bytes::BytesMut;
+
     use smoltcp::{
         iface::Config,
         phy::{DeviceCapabilities, Medium},
@@ -362,8 +364,8 @@ mod tests {
 
     type TestNet = (
         Net,
-        tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::mpsc::Sender<std::io::Result<BytesMut>>,
+        tokio::sync::mpsc::Receiver<BytesMut>,
     );
 
     fn test_net() -> TestNet {
@@ -384,8 +386,8 @@ mod tests {
     }
 
     async fn begin_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<BytesMut>>,
+        egress: &mut tokio::sync::mpsc::Receiver<BytesMut>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -400,7 +402,7 @@ mod tests {
     }
 
     async fn finish_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<BytesMut>>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -428,8 +430,8 @@ mod tests {
 
     async fn connected_stream(
         net: &Net,
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<BytesMut>>,
+        egress: &mut tokio::sync::mpsc::Receiver<BytesMut>,
     ) -> TcpStream {
         let mut listener = net
             .tcp_bind("10.126.126.1:34569".parse().unwrap())
