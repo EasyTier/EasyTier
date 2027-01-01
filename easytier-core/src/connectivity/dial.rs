@@ -1,5 +1,9 @@
 //! Interface selection for resolved client connections.
 
+#[cfg(test)]
+#[path = "dial_tests.rs"]
+mod tests;
+
 use std::{net::SocketAddr, sync::Arc};
 
 use futures::stream::FuturesUnordered;
@@ -28,6 +32,9 @@ pub(super) struct ClientDial<'a, H: VirtualTcpSocketFactory> {
     // Manual reconnect uses this to distinguish an interface timeout from
     // a later protocol or peer admission timeout.
     pub interface_connect_pending: bool,
+    // Remains true after a transport failure, false once protocol upgrading
+    // starts. Direct recovery must never retry protocol/admission failures.
+    pub transport_connect_pending: bool,
 }
 
 impl<'a, H: VirtualTcpSocketFactory + VirtualUdpSocketFactory> ClientDial<'a, H> {
@@ -39,6 +46,7 @@ impl<'a, H: VirtualTcpSocketFactory + VirtualUdpSocketFactory> ClientDial<'a, H>
             host,
             protocol,
             interface_connect_pending: false,
+            transport_connect_pending: false,
         }
     }
 
@@ -50,6 +58,7 @@ impl<'a, H: VirtualTcpSocketFactory + VirtualUdpSocketFactory> ClientDial<'a, H>
         url: Url,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         self.interface_connect_pending = !bind_addrs.is_empty();
+        self.transport_connect_pending = true;
         let connected = match transport {
             IpTransport::Tcp(purpose, bind) => transport::connect_tcp(
                 self.host.clone(),
@@ -64,6 +73,9 @@ impl<'a, H: VirtualTcpSocketFactory + VirtualUdpSocketFactory> ClientDial<'a, H>
                 if self.protocol.udp_interface_selection(url.scheme())
                     == UdpInterfaceSelection::Tunnel =>
             {
+                // Tunnel selection interleaves transport and protocol attempts;
+                // its failure cannot safely authorize a routing retry.
+                self.transport_connect_pending = false;
                 let candidates = transport::udp_candidates(
                     self.host.clone(),
                     remote_addr,
@@ -92,6 +104,8 @@ impl<'a, H: VirtualTcpSocketFactory + VirtualUdpSocketFactory> ClientDial<'a, H>
             .map(ConnectedTransport::Udp),
         };
         self.interface_connect_pending = false;
-        self.protocol.upgrade_client(connected?, url).await
+        let connected = connected?;
+        self.transport_connect_pending = false;
+        self.protocol.upgrade_client(connected, url).await
     }
 }

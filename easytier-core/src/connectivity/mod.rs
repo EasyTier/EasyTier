@@ -9,6 +9,7 @@ pub mod composite;
 pub mod derp;
 mod dial;
 pub mod direct;
+pub mod gateway_fallback;
 pub mod hole_punch;
 // Kept public: the host-driven adapter chain is WASI-only production code
 // (cfg(target_os = "wasi")), so crate-private visibility would surface

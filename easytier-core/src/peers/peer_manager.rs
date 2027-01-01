@@ -1,3 +1,5 @@
+mod gateway_fallback;
+
 use std::time::{Duration, SystemTime};
 use std::{
     collections::BTreeSet,

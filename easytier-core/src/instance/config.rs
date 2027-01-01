@@ -184,6 +184,15 @@ impl CoreInstanceConfig {
     ) -> anyhow::Result<Self> {
         crate::config::validate_derp_config(config)?;
         let flags = host.runtime_flags(config.get_flags());
+        let gateway_fallback_targets =
+            crate::connectivity::gateway_fallback::policy::parse_targets(
+                &flags.gateway_fallback_targets,
+            )?;
+        anyhow::ensure!(
+            gateway_fallback_targets.is_empty()
+                || config.get_secure_mode().is_some_and(|mode| mode.enabled),
+            "gateway_fallback_targets requires secure_mode.enabled = true",
+        );
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -451,6 +460,176 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
     use super::*;
+
+    #[test]
+    fn gateway_fallback_targets_round_trip_without_enabling_defaults() {
+        let target = format!("192.168.20.3={}", BASE64_STANDARD.encode([7u8; 32]));
+        let text = format!("[flags]\ngateway_fallback_targets = {target:?}\n");
+        let config = TomlConfig::new_from_str(&text).unwrap();
+        let flags = serde_json::to_value(config.get_flags()).unwrap();
+        assert_eq!(flags["gateway_fallback_targets"], target);
+        let default_flags = serde_json::to_value(TomlConfig::default().get_flags()).unwrap();
+        assert_eq!(
+            default_flags
+                .get("gateway_fallback_targets")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            ""
+        );
+    }
+
+    #[test]
+    fn gateway_fallback_nonempty_targets_require_secure_mode_at_construction() {
+        let target = format!("192.168.20.3={}", BASE64_STANDARD.encode([7u8; 32]));
+        for secure_mode in [None, Some(false)] {
+            let config = TomlConfig::default();
+            let mut flags = config.get_flags();
+            flags.gateway_fallback_targets = target.clone();
+            config.set_flags(flags);
+            config.set_secure_mode(secure_mode.map(|enabled| {
+                crate::proto::common::SecureModeConfig {
+                    enabled,
+                    ..Default::default()
+                }
+            }));
+            let error = CoreInstanceConfig::from_toml(&config).unwrap_err();
+            assert!(
+                error.to_string().contains("secure_mode.enabled"),
+                "{error:#}"
+            );
+            // Unsupported host capabilities must not turn invalid authorization into success.
+            let host = CoreInstanceHostConfig {
+                ignore_unsupported_config: true,
+                connectivity: CoreConnectivityMode::InboundOnly,
+                ..Default::default()
+            };
+            assert!(CoreInstanceConfig::from_toml_with_host(&config, &host).is_err());
+        }
+    }
+
+    #[test]
+    fn gateway_fallback_disabled_targets_do_not_require_secure_mode() {
+        for value in ["", " , \t\r\n\u{000b}\u{000c}, "] {
+            for enabled in [None, Some(false), Some(true)] {
+                let config = TomlConfig::default();
+                let mut flags = config.get_flags();
+                flags.gateway_fallback_targets = value.to_owned();
+                config.set_flags(flags);
+                config.set_secure_mode(enabled.map(|enabled| {
+                    crate::proto::common::SecureModeConfig {
+                        enabled,
+                        ..Default::default()
+                    }
+                }));
+                let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+                assert_eq!(
+                    normalized.peer.snapshot.flags.gateway_fallback_targets,
+                    value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_fallback_secure_targets_survive_normalization_and_toml_round_trip() {
+        let targets = format!(
+            "10.0.0.1={},\t192.168.20.3={}",
+            BASE64_STANDARD.encode([7u8; 32]),
+            BASE64_STANDARD.encode([8u8; 32]),
+        );
+        let config = TomlConfig::new_from_str(&format!(
+            "[secure_mode]\nenabled = true\n[flags]\ngateway_fallback_targets = {targets:?}\n"
+        ))
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        assert_eq!(
+            normalized.peer.snapshot.flags.gateway_fallback_targets,
+            targets
+        );
+        assert!(
+            normalized
+                .peer
+                .snapshot
+                .runtime
+                .secure_mode
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+        let reloaded = TomlConfig::new_from_str(&config.dump()).unwrap();
+        assert_eq!(
+            CoreInstanceConfig::from_toml(&reloaded)
+                .unwrap()
+                .peer
+                .snapshot
+                .flags
+                .gateway_fallback_targets,
+            targets
+        );
+        assert_eq!(config.get_flags().gateway_fallback_targets, targets);
+    }
+
+    #[test]
+    fn gateway_fallback_invalid_targets_are_rejected_at_construction() {
+        let key = BASE64_STANDARD.encode([7u8; 32]);
+        let targets = [
+            format!("8.8.8.8={key}"),
+            format!("192.168.20.0/24={key}"),
+            format!("192.168.20.3={key},192.168.20.3={key}"),
+            format!("192.168.20.3={}", BASE64_STANDARD.encode([0u8; 32])),
+            "192.168.20.3=invalid".to_owned(),
+            (1..=65)
+                .map(|last| format!("10.0.0.{last}={key}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            " ".repeat(8193),
+        ];
+        for target in targets {
+            let config = TomlConfig::default();
+            config.set_secure_mode(Some(crate::proto::common::SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            }));
+            let mut flags = config.get_flags();
+            flags.gateway_fallback_targets = target.clone();
+            config.set_flags(flags);
+            assert!(
+                CoreInstanceConfig::from_toml(&config).is_err(),
+                "accepted invalid targets"
+            );
+            assert_eq!(config.get_flags().gateway_fallback_targets, target);
+        }
+    }
+
+    #[test]
+    fn gateway_fallback_revalidation_rejects_a_secure_mode_downgrade() {
+        let config = TomlConfig::default();
+        config.set_secure_mode(Some(crate::proto::common::SecureModeConfig {
+            enabled: true,
+            ..Default::default()
+        }));
+        let mut flags = config.get_flags();
+        flags.gateway_fallback_targets =
+            format!("192.168.20.3={}", BASE64_STANDARD.encode([7u8; 32]));
+        config.set_flags(flags);
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        config.set_secure_mode(None);
+        assert!(CoreInstanceConfig::from_toml(&config).is_err());
+        assert!(
+            normalized
+                .peer
+                .snapshot
+                .runtime
+                .secure_mode
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+        let mut flags = config.get_flags();
+        flags.gateway_fallback_targets.clear();
+        config.set_flags(flags);
+        assert!(CoreInstanceConfig::from_toml(&config).is_ok());
+    }
 
     #[test]
     fn udp_fec_rejects_mtu_overhead_underflow() {

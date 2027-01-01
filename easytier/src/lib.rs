@@ -7,6 +7,7 @@ mod arch;
 #[cfg(feature = "management")]
 pub mod derp_map;
 mod gateway;
+mod gateway_fallback;
 mod host_runtime;
 pub mod instance;
 mod vpn_portal;

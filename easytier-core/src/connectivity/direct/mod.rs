@@ -59,6 +59,7 @@ use super::manual::{
     resolve_url_addrs,
 };
 
+mod gateway;
 mod udp;
 
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -75,6 +76,16 @@ pub trait DirectConnectorHost: ManualConnectorHost {
 
     async fn collect_foreign_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
         self.collect_ip_addrs(context).await
+    }
+
+    /// Acquire a socket-scoped gateway path after local authorization. Portable
+    /// hosts do not mutate host routing by default.
+    async fn acquire_gateway_route(
+        &self,
+        _target: Ipv4Addr,
+        _context: SocketContext,
+    ) -> anyhow::Result<Option<super::gateway_fallback::GatewayRoute>> {
+        Ok(None)
     }
 
     fn mapped_listeners(&self) -> Vec<Url>;
@@ -740,17 +751,8 @@ where
         } else {
             Vec::new()
         };
-        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
-            let transport = match transport {
-                DirectTransport::Tcp(purpose) => IpTransport::Tcp(purpose, &self.options.tcp_bind),
-                DirectTransport::Udp(mode) => IpTransport::Udp(mode, &self.options.udp_bind),
-            };
-            let tunnel = ClientDial::new(self.host.clone(), self.protocol.as_ref())
-                .connect(transport, remote_addr, bind_addrs, url)
-                .await?;
-            self.admit(tunnel, dst_peer_id).await
-        })
-        .await?
+        self.connect_resolved_with_gateway(dst_peer_id, transport, remote_addr, bind_addrs, url)
+            .await
     }
 
     async fn connect_public_ipv4(
@@ -1276,6 +1278,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod gateway;
     mod scheduling;
 
     use std::sync::atomic::Ordering;
