@@ -786,6 +786,40 @@ fn is_foreign_network_info_newer(
     )
 }
 
+fn local_foreign_contents_changed(
+    next: &ForeignNetworkRouteInfoEntry,
+    prev: &ForeignNetworkRouteInfoEntry,
+) -> bool {
+    if next.network_secret_digest != prev.network_secret_digest
+        || next.my_peer_id_for_this_network != prev.my_peer_id_for_this_network
+        || next.foreign_peer_ids.len() != prev.foreign_peer_ids.len()
+    {
+        return true;
+    }
+    if next.foreign_peer_ids == prev.foreign_peer_ids {
+        return false;
+    }
+    // Snapshots can enumerate the same members in a different order.
+    let mut a = next.foreign_peer_ids.clone();
+    let mut b = prev.foreign_peer_ids.clone();
+    a.sort_unstable();
+    b.sort_unstable();
+    a != b
+}
+
+fn needs_foreign_network_timestamp_refresh(
+    entry: &ForeignNetworkRouteInfoEntry,
+    now: SystemTime,
+) -> bool {
+    entry
+        .last_update
+        .and_then(|x| SystemTime::try_from(x).ok())
+        .is_none_or(|t| {
+            now.duration_since(t)
+                .is_ok_and(|d| d > UPDATE_PEER_INFO_PERIOD)
+        })
+}
+
 #[allow(deprecated)]
 fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
     RoutePeerInfo {
@@ -1650,12 +1684,19 @@ impl SyncedRouteInfo {
                 assert!(!new_entry.foreign_peer_ids.is_empty());
                 if let Some(is_newer) = is_foreign_network_info_newer(&new_entry, entry) {
                     let need_renew = is_newer
+                        || local_foreign_contents_changed(&new_entry, entry)
                         || now
                             .duration_since(entry.last_update.unwrap().try_into().unwrap())
                             .unwrap_or(Duration::from_secs(0))
                             > UPDATE_PEER_INFO_PERIOD;
                     if need_renew {
-                        new_entry.version = std::cmp::max(new_entry.version + 1, now_version);
+                        if needs_foreign_network_timestamp_refresh(&new_entry, now) {
+                            new_entry.last_update = Some(now.into());
+                        }
+                        new_entry.version = std::cmp::max(
+                            std::cmp::max(new_entry.version + 1, now_version),
+                            entry.version + 1,
+                        );
                         *entry = new_entry.clone();
                         updated = true;
                     }
@@ -1682,6 +1723,9 @@ impl SyncedRouteInfo {
                 .or_insert_with(|| {
                     let mut v = item.value().clone();
                     v.version = now_version;
+                    if needs_foreign_network_timestamp_refresh(&v, now) {
+                        v.last_update = Some(now.into());
+                    }
                     v
                 });
             updated = true;
@@ -5934,6 +5978,205 @@ mod tests {
         assert_eq!(sender.build_foreign_network_info(&session).unwrap(), update);
         session.update_dst_saved_foreign_network_version(&update, 2);
         assert!(sender.build_foreign_network_info(&session).is_none());
+    }
+
+    fn foreign_network_test_key(peer_id: PeerId, network_name: &str) -> ForeignNetworkRouteInfoKey {
+        ForeignNetworkRouteInfoKey {
+            peer_id,
+            network_name: network_name.to_owned(),
+        }
+    }
+
+    fn foreign_network_test_entry(
+        peers: &[PeerId],
+        stamp: SystemTime,
+    ) -> ForeignNetworkRouteInfoEntry {
+        ForeignNetworkRouteInfoEntry {
+            foreign_peer_ids: peers.to_vec(),
+            last_update: Some(stamp.into()),
+            network_secret_digest: vec![7; 16],
+            my_peer_id_for_this_network: 900,
+            ..Default::default()
+        }
+    }
+
+    fn foreign_network_test_map(
+        key: &ForeignNetworkRouteInfoKey,
+        entry: ForeignNetworkRouteInfoEntry,
+    ) -> ForeignNetworkRouteInfoMap {
+        let map = ForeignNetworkRouteInfoMap::new();
+        map.insert(key.clone(), entry);
+        map
+    }
+
+    fn foreign_network_test_age_ms(entry: &ForeignNetworkRouteInfoEntry, now: SystemTime) -> u128 {
+        now.duration_since(SystemTime::try_from(entry.last_update.unwrap()).unwrap())
+            .unwrap()
+            .as_millis()
+    }
+
+    #[tokio::test]
+    async fn foreign_network_stale_snapshot_renews_once_and_survives_cleanup() {
+        let service = test_service_impl(1);
+        let key = foreign_network_test_key(1, "stale-insert");
+        let stale = SystemTime::now() - Duration::from_secs(3661);
+        let snapshot =
+            || foreign_network_test_map(&key, foreign_network_test_entry(&[10, 11], stale));
+        assert!(
+            service
+                .synced_route_info
+                .update_my_foreign_network(1, snapshot())
+        );
+        let row = service.synced_route_info.foreign_network.get(&key).unwrap();
+        let version = row.version;
+        let age_ms = foreign_network_test_age_ms(&row, SystemTime::now());
+        drop(row);
+        assert!(
+            age_ms < 60_000,
+            "stale insertion kept last_update age {age_ms} ms"
+        );
+        assert!(
+            !service
+                .synced_route_info
+                .update_my_foreign_network(1, snapshot())
+        );
+        assert_eq!(
+            service
+                .synced_route_info
+                .foreign_network
+                .get(&key)
+                .unwrap()
+                .version,
+            version
+        );
+        service.clear_expired_peer().await;
+        assert!(service.synced_route_info.foreign_network.contains_key(&key));
+    }
+
+    #[test]
+    fn foreign_network_existing_stale_row_refreshes_on_renewal() {
+        let service = test_service_impl(1);
+        let key = foreign_network_test_key(1, "stale-existing");
+        let stale = SystemTime::now() - Duration::from_secs(3610);
+        let mut existing = foreign_network_test_entry(&[20, 21], stale);
+        existing.version = 41;
+        service
+            .synced_route_info
+            .foreign_network
+            .insert(key.clone(), existing);
+        let snapshot =
+            || foreign_network_test_map(&key, foreign_network_test_entry(&[20, 21], stale));
+        assert!(
+            service
+                .synced_route_info
+                .update_my_foreign_network(1, snapshot())
+        );
+        let row = service.synced_route_info.foreign_network.get(&key).unwrap();
+        let version = row.version;
+        let age_ms = foreign_network_test_age_ms(&row, SystemTime::now());
+        drop(row);
+        assert!(age_ms < 60_000, "renewal kept last_update age {age_ms} ms");
+        assert!(version > 41);
+        assert!(
+            !service
+                .synced_route_info
+                .update_my_foreign_network(1, snapshot())
+        );
+        assert_eq!(
+            service
+                .synced_route_info
+                .foreign_network
+                .get(&key)
+                .unwrap()
+                .version,
+            version
+        );
+    }
+
+    #[test]
+    fn foreign_network_snapshot_race_keeps_changed_contents_and_ignores_order() {
+        let service = test_service_impl(1);
+        let key = foreign_network_test_key(1, "snapshot-race");
+        let stamp = SystemTime::now() - Duration::from_secs(1);
+        let entry = |peers: &[PeerId]| foreign_network_test_entry(peers, stamp);
+        let apply = |entry: ForeignNetworkRouteInfoEntry| {
+            service
+                .synced_route_info
+                .update_my_foreign_network(1, foreign_network_test_map(&key, entry))
+        };
+
+        assert!(apply(entry(&[2, 3])));
+        assert!(!apply(entry(&[3, 2])));
+        assert!(apply(entry(&[2, 4])));
+        assert!(!apply(entry(&[4, 2])));
+        assert!(apply(entry(&[2, 4, 4])));
+        assert!(!apply(entry(&[4, 2, 4])));
+
+        let mut changed = entry(&[4, 2, 4]);
+        changed.my_peer_id_for_this_network += 1;
+        assert!(apply(changed.clone()));
+        assert!(!apply(changed.clone()));
+        changed.network_secret_digest.push(8);
+        assert!(apply(changed.clone()));
+        assert!(!apply(changed));
+    }
+
+    #[test]
+    fn foreign_network_reentry_after_delete_beats_tombstone_version() {
+        let sender = test_service_impl(1);
+        let session = SyncRouteSession::new(1, 2);
+        let key = foreign_network_test_key(1, "reentry-after-delete");
+        let now_sec = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as Version;
+        let high_version = now_sec + 100;
+        let mut initial =
+            foreign_network_test_entry(&[40], SystemTime::now() - Duration::from_millis(1));
+        initial.version = high_version;
+        sender
+            .synced_route_info
+            .foreign_network
+            .insert(key.clone(), initial);
+        let initial_update = sender.build_foreign_network_info(&session).unwrap();
+        assert_eq!(
+            initial_update.infos[0]
+                .value
+                .as_ref()
+                .unwrap()
+                .foreign_peer_ids,
+            vec![40]
+        );
+        session.update_dst_saved_foreign_network_version(&initial_update, 2);
+
+        assert!(
+            sender
+                .synced_route_info
+                .update_my_foreign_network(1, ForeignNetworkRouteInfoMap::new())
+        );
+        let tombstone_update = sender.build_foreign_network_info(&session).unwrap();
+        let tombstone = tombstone_update.infos[0].value.as_ref().unwrap();
+        assert!(tombstone.foreign_peer_ids.is_empty());
+        let tombstone_version = tombstone.version;
+        assert!(tombstone_version > high_version);
+        session.update_dst_saved_foreign_network_version(&tombstone_update, 2);
+
+        assert!(sender.synced_route_info.update_my_foreign_network(
+            1,
+            foreign_network_test_map(
+                &key,
+                foreign_network_test_entry(
+                    &[40, 41],
+                    SystemTime::now() + Duration::from_millis(10),
+                ),
+            ),
+        ));
+        let reentry_update = sender
+            .build_foreign_network_info(&session)
+            .expect("reentry version must exceed the saved tombstone version");
+        let reentry = reentry_update.infos[0].value.as_ref().unwrap();
+        assert_eq!(reentry.foreign_peer_ids, vec![40, 41]);
+        assert!(reentry.version > tombstone_version);
     }
 
     #[tokio::test]
