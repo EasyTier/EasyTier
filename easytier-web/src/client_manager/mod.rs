@@ -672,7 +672,7 @@ impl
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         future::Future,
         sync::{
             Arc,
@@ -685,7 +685,10 @@ mod tests {
     use easytier::{
         common::{
             MachineIdOptions,
-            config::{ConfigSource, NetworkConfigExt},
+            config::{
+                ConfigFileControl, ConfigFilePermission, ConfigLoader as _, ConfigSource,
+                NetworkConfigExt,
+            },
         },
         instance::factory::{
             NativeInstanceManager, native_compact_instance_manager_with_runtime,
@@ -696,7 +699,7 @@ mod tests {
             common::CompressionAlgoPb,
             rpc::standalone::{runtime_udp_tunnel_dialer, runtime_udp_tunnel_listener},
         },
-        web_client::{WebClient, run_web_client},
+        web_client::{WebClient, WebClientHooks, run_web_client},
     };
     use easytier_core::management::remote_client::{
         RemoteClientManager as _, Storage as RemoteStorage,
@@ -1091,6 +1094,15 @@ mod tests {
         machine_id: uuid::Uuid,
         manager: Arc<NativeInstanceManager>,
     ) -> WebClient {
+        start_web_client_with_hooks(config_server_addr, machine_id, manager, None).await
+    }
+
+    async fn start_web_client_with_hooks(
+        config_server_addr: std::net::SocketAddr,
+        machine_id: uuid::Uuid,
+        manager: Arc<NativeInstanceManager>,
+        hooks: Option<Arc<dyn WebClientHooks>>,
+    ) -> WebClient {
         run_web_client(
             &format!("udp://{config_server_addr}/{MANAGED_CONFIG_TOKEN}"),
             MachineIdOptions {
@@ -1100,7 +1112,7 @@ mod tests {
             Some("managed-config-core".to_string()),
             false,
             manager,
-            None,
+            hooks,
         )
         .await
         .unwrap()
@@ -1377,10 +1389,10 @@ mod tests {
     async fn edit_readback_preserves_saved_dns_and_port_forward_comments_on_legacy_cores() {
         use easytier::proto::{
             api::manage::{
-                GetNetworkInstanceConfigRequest, GetNetworkInstanceConfigResponse,
-                ListNetworkInstanceMetaResponse, ListNetworkInstanceResponse,
-                RunNetworkInstanceRequest, RunNetworkInstanceResponse, ValidateConfigRequest,
-                ValidateConfigResponse, WebClientServiceDescriptor,
+                DeleteNetworkInstanceRequest, GetNetworkInstanceConfigRequest,
+                GetNetworkInstanceConfigResponse, ListNetworkInstanceMetaResponse,
+                ListNetworkInstanceResponse, RunNetworkInstanceRequest, RunNetworkInstanceResponse,
+                ValidateConfigRequest, ValidateConfigResponse, WebClientServiceDescriptor,
                 WebClientServiceMethodDescriptor,
             },
             rpc::bidirect::BidirectRpcManager,
@@ -1393,6 +1405,7 @@ mod tests {
         struct Requests {
             runs: Vec<RunNetworkInstanceRequest>,
             validations: Vec<ValidateConfigRequest>,
+            deletes: Vec<DeleteNetworkInstanceRequest>,
             runtime_config: Option<NetworkConfig>,
         }
         #[derive(Clone)]
@@ -1441,6 +1454,9 @@ mod tests {
                         .encode_to_vec()
                     }
                     WebClientServiceMethodDescriptor::DeleteNetworkInstance => {
+                        requests
+                            .deletes
+                            .push(DeleteNetworkInstanceRequest::decode(input)?);
                         requests.runtime_config = None;
                         easytier::proto::api::manage::DeleteNetworkInstanceResponse::default()
                             .encode_to_vec()
@@ -1674,6 +1690,14 @@ mod tests {
             assert!(observed.runs.iter().all(|request| {
                 request.source == easytier::proto::api::manage::ConfigSource::User as i32
             }));
+            // Disabling keeps the configuration here, so the device is told not to forget it.
+            assert_eq!(
+                observed.deletes,
+                vec![DeleteNetworkInstanceRequest {
+                    inst_ids: vec![instance_id.into()],
+                    disable_only: true,
+                }]
+            );
         }
         let persisted = db
             .get_network_config(identify, &instance_id.to_string())
@@ -2252,6 +2276,214 @@ mod tests {
         assert_eq!(replayed.instance_recv_bps_limit, Some(654321));
 
         webhook_server.abort();
+    }
+
+    /// A device with its own network list, like the GUI: a removal forgets the
+    /// profile, a disable keeps it.
+    #[derive(Default)]
+    struct DeviceProfiles {
+        profiles: std::sync::Mutex<HashSet<uuid::Uuid>>,
+        stopped: std::sync::Mutex<HashSet<uuid::Uuid>>,
+    }
+
+    impl DeviceProfiles {
+        fn contains(&self, instance_id: uuid::Uuid) -> bool {
+            self.profiles.lock().unwrap().contains(&instance_id)
+        }
+
+        async fn wait_for_stopped(&self, instance_ids: &[uuid::Uuid]) {
+            wait_for_condition(
+                || async {
+                    let stopped = self.stopped.lock().unwrap();
+                    instance_ids.iter().all(|id| stopped.contains(id))
+                },
+                Duration::from_secs(12),
+            )
+            .await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WebClientHooks for DeviceProfiles {
+        async fn post_run_network_instance(&self, instance_id: &uuid::Uuid) -> Result<(), String> {
+            self.profiles.lock().unwrap().insert(*instance_id);
+            self.stopped.lock().unwrap().remove(instance_id);
+            Ok(())
+        }
+
+        async fn post_remove_network_instances(
+            &self,
+            instance_ids: &[uuid::Uuid],
+        ) -> Result<(), String> {
+            self.profiles
+                .lock()
+                .unwrap()
+                .retain(|id| !instance_ids.contains(id));
+            self.stopped.lock().unwrap().extend(instance_ids);
+            Ok(())
+        }
+
+        async fn post_disable_network_instances(
+            &self,
+            instance_ids: &[uuid::Uuid],
+        ) -> Result<(), String> {
+            self.stopped.lock().unwrap().extend(instance_ids);
+            Ok(())
+        }
+    }
+
+    /// Waits until consecutive heartbeats report exactly the expected instances.
+    /// A single match is not enough: the stopping instance triggers a heartbeat
+    /// that can be reconciled before the console has stored the disabled state,
+    /// and the console then restarts the network once before stopping it again.
+    async fn wait_for_settled_instances(
+        mgr: &ClientManager,
+        (user_id, machine_id): (i32, uuid::Uuid),
+        expected: &[uuid::Uuid],
+    ) {
+        let expected = expected.iter().copied().collect::<HashSet<_>>();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut matching_reports = HashSet::new();
+            while matching_reports.len() < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let Some(session) = mgr.get_session_by_machine_id(user_id, &machine_id) else {
+                    continue;
+                };
+                let Some(req) = session.get_heartbeat_req().await else {
+                    continue;
+                };
+                let reported = req
+                    .running_network_instances
+                    .into_iter()
+                    .map(uuid::Uuid::from)
+                    .collect::<HashSet<_>>();
+                if reported == expected {
+                    matching_reports.insert(req.report_time);
+                } else {
+                    matching_reports.clear();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn unmanaged_console() -> (ClientManager, std::net::SocketAddr, (i32, uuid::Uuid)) {
+        let mut mgr = ClientManager::new(
+            Db::memory_db().await,
+            None,
+            HeartbeatPolicy::from_millis(1_000, 15_000).unwrap(),
+            Arc::new(FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        let config_server_addr = add_random_udp_listener(&mut mgr).await;
+        let user_id = mgr
+            .db()
+            .auto_create_user(MANAGED_CONFIG_TOKEN)
+            .await
+            .unwrap()
+            .id;
+        (mgr, config_server_addr, (user_id, uuid::Uuid::new_v4()))
+    }
+
+    async fn run_from_console(
+        mgr: &ClientManager,
+        identify: (i32, uuid::Uuid),
+        instance_id: uuid::Uuid,
+    ) {
+        let config = serde_json::from_value(initial_managed_network_config(instance_id)).unwrap();
+        mgr.handle_run_network_instance_with_source(identify, config, true, ConfigSource::Web)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabling_a_web_network_keeps_the_device_profile() {
+        let (mgr, config_server_addr, identify) = unmanaged_console().await;
+        let device = Arc::new(DeviceProfiles::default());
+        let _client = start_web_client_with_hooks(
+            config_server_addr,
+            identify.1,
+            Arc::new(native_instance_manager()),
+            Some(device.clone()),
+        )
+        .await;
+        wait_for_validated_user(&mgr, identify.1).await;
+        let instance_id = uuid::Uuid::new_v4();
+        run_from_console(&mgr, identify, instance_id).await;
+        wait_for_settled_instances(&mgr, identify, &[instance_id]).await;
+
+        mgr.handle_update_network_state(identify, instance_id, true)
+            .await
+            .unwrap();
+        wait_for_settled_instances(&mgr, identify, &[]).await;
+        assert!(device.contains(instance_id));
+    }
+
+    #[tokio::test]
+    async fn reconnect_cleanup_forgets_only_networks_without_a_stored_config() {
+        let (mgr, config_server_addr, identify) = unmanaged_console().await;
+        let machine_id = identify.1;
+        let core = Arc::new(native_instance_manager());
+        let device = Arc::new(DeviceProfiles::default());
+        let client = start_web_client_with_hooks(
+            config_server_addr,
+            machine_id,
+            core.clone(),
+            Some(device.clone()),
+        )
+        .await;
+        wait_for_validated_user(&mgr, machine_id).await;
+
+        let disabled_id = uuid::Uuid::new_v4();
+        let deleted_id = uuid::Uuid::new_v4();
+        for instance_id in [disabled_id, deleted_id] {
+            run_from_console(&mgr, identify, instance_id).await;
+        }
+        wait_for_settled_instances(&mgr, identify, &[disabled_id, deleted_id]).await;
+
+        mgr.handle_update_network_state(identify, disabled_id, true)
+            .await
+            .unwrap();
+        wait_for_settled_instances(&mgr, identify, &[deleted_id]).await;
+
+        // While the device is offline, its user starts the disabled network
+        // again and the other network loses its configuration on the console.
+        drop(client);
+        let local: NetworkConfig =
+            serde_json::from_value(initial_managed_network_config(disabled_id)).unwrap();
+        let local = local.gen_config().unwrap();
+        local.set_network_config_source(Some(ConfigSource::Web));
+        core.run_network_instance(
+            local,
+            ConfigFileControl::new(None, ConfigFilePermission::default()),
+        )
+        .unwrap();
+        device
+            .post_run_network_instance(&disabled_id)
+            .await
+            .unwrap();
+        mgr.db()
+            .delete_network_configs(identify, &[deleted_id])
+            .await
+            .unwrap();
+
+        // Neither network is enabled on the console, so reconnecting stops both.
+        let _client = start_web_client_with_hooks(
+            config_server_addr,
+            machine_id,
+            core.clone(),
+            Some(device.clone()),
+        )
+        .await;
+        device.wait_for_stopped(&[disabled_id, deleted_id]).await;
+        assert!(
+            device.contains(disabled_id),
+            "a network the console only disabled must stay in the device's list"
+        );
+        assert!(!device.contains(deleted_id));
     }
 
     #[tokio::test]
