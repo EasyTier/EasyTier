@@ -172,9 +172,10 @@ fn ipv4_route_exists_in_ns(ns: &str, needle: &str) -> bool {
         "failed to list IPv4 routes in {ns}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let prefix = format!("{needle} ");
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .any(|line| line.contains(needle))
+        .any(|line| line == needle || line.starts_with(&prefix))
 }
 
 fn tun_ifindex(ns: &str, dev_name: &str) -> Option<u64> {
@@ -215,7 +216,8 @@ async fn proxy_route_survives_tun_link_cycle(#[case] shared: bool, #[case] drop_
         ip,
     );
     config.set_routes(Some(vec![PROXY_CIDR.parse().unwrap()]));
-    let mut instance = SharedTestRuntime::new().instance(config);
+    let runtime = SharedTestRuntime::new();
+    let mut instance = runtime.instance(config);
     instance.run().await.unwrap();
     let dev = instance.get_global_ctx().get_tun_device_name().unwrap();
     let index = tun_ifindex(ns, &dev).unwrap();
@@ -255,11 +257,14 @@ async fn proxy_route_survives_tun_link_cycle(#[case] shared: bool, #[case] drop_
     wait_for_condition(|| async { installed() }, timeout).await;
     assert_eq!(tun_ifindex(ns, &dev), Some(index));
     if shared {
-        assert!(ipv4_route_exists_in_ns(
-            ns,
-            &format!("{route} src 198.18.1.1")
-        ));
+        let cidr = PROXY_CIDR.parse::<cidr::Ipv4Cidr>().unwrap();
+        let claim = SharedIpv4Route::new(cidr.first_address(), cidr.network_length(), None);
+        let owners = shared_route_owner_count(&runtime.registry, &dev, &claim).await;
+        assert_eq!(owners, 1);
     }
+    let src = if shared { " src 198.18.1.1" } else { "" };
+    let expected = format!("{route}{src} metric 65535");
+    assert!(ipv4_route_exists_in_ns(ns, &expected));
     instance.clear_resources().await;
     wait_for_condition(|| async { tun_ifindex(ns, &dev).is_none() }, WAIT).await;
 }
@@ -813,6 +818,7 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
 enum BetweenSamples {
     AdvertiseWhileDown,
     AdvertiseWhileUp,
+    AdvertiseThroughRecovery,
     Withdraw,
 }
 
@@ -822,6 +828,8 @@ enum BetweenSamples {
 #[case::installed(false, BetweenSamples::AdvertiseWhileUp)]
 #[case::shared_installed(true, BetweenSamples::AdvertiseWhileUp)]
 #[case::brief_withdrawal(true, BetweenSamples::Withdraw)]
+#[case::brief_advertisement(false, BetweenSamples::AdvertiseThroughRecovery)]
+#[case::shared_brief_advertisement(true, BetweenSamples::AdvertiseThroughRecovery)]
 #[tokio::test]
 #[serial_test::serial]
 async fn recovery_between_cidr_samples(#[case] shared: bool, #[case] change: BetweenSamples) {
@@ -954,8 +962,12 @@ async fn recovery_between_cidr_samples(#[case] shared: bool, #[case] change: Bet
             ip(&["link", "set", &dev, "down"]);
         }
     }
-    patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
-    wait_for_condition(|| live(false), WAIT).await;
+    // Keep an unpublished B visible to live lookups throughout recovery.
+    let transient = change == BetweenSamples::AdvertiseThroughRecovery;
+    if !transient {
+        patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+        wait_for_condition(|| live(false), WAIT).await;
+    }
 
     assert!(!installed(existing) && !installed(PROXY_CIDR));
     let recovery = ctx.recovery_complete.notified();
@@ -974,6 +986,11 @@ async fn recovery_between_cidr_samples(#[case] shared: bool, #[case] change: Bet
     if withdrawing {
         patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
         wait_for_condition(|| live(true), WAIT).await;
+    }
+    if transient {
+        assert!(live(true).await);
+        patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+        wait_for_condition(|| live(false), WAIT).await;
     }
     // Both changes must have completed within one sample interval.
     while !during.is_empty() {
@@ -1159,6 +1176,27 @@ async fn tun_reconciles_proxy_changes(#[case] shared: bool, #[case] drop_source:
             adding
         );
     }
+
+    // A link cycle can leave a competing static route ahead of the recovered
+    // proxy route in the dump. Withdrawing the proxy must keep that route.
+    patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+    wait_for_condition(|| async { installed(PROXY_CIDR) }, WAIT).await;
+    ip(&["link", "set", &dev, "down"]);
+    assert!(!installed(PROXY_CIDR));
+    ip(&["link", "set", &dev, "up"]);
+    let route = format!("{PROXY_CIDR} dev {dev} proto static metric");
+    let has_metric = |metric| ipv4_route_exists_in_ns(ns, &format!("{route} {metric}"));
+    wait_for_condition(|| async { has_metric(65535) }, WAIT).await;
+    ip(&[
+        "route", "add", PROXY_CIDR, "dev", &dev, "proto", "static", "scope", "global", "metric",
+        "100",
+    ]);
+    assert!(has_metric(100));
+    patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+    wait_for_condition(|| async { !has_metric(65535) || !has_metric(100) }, WAIT).await;
+    assert!(has_metric(100));
+    assert!(!has_metric(65535));
+    assert_eq!(tun_ifindex(ns, &dev), Some(index));
     drop_insts(vec![source, owner]).await;
 }
 

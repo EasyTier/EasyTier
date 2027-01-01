@@ -1470,9 +1470,20 @@ impl NicCtx {
             if !cur_proxy_cidrs.contains(&cidr) {
                 continue;
             }
-            let ret = backend
-                .remove_route(cidr.first_address(), cidr.network_length())
-                .await;
+            let address = cidr.first_address();
+            let prefix = cidr.network_length();
+            let ret = match backend {
+                // Match the metric used on install, even if a competing static
+                // route on this TUN now comes first in the kernel dump.
+                #[cfg(all(target_os = "linux", feature = "linux-netlink", not(mobile)))]
+                NicBackend::Dedicated(nic) => {
+                    nic.lock()
+                        .await
+                        .remove_route_with_cost_and_source_hint(address, prefix, None, None)
+                        .await
+                }
+                _ => backend.remove_route(address, prefix).await,
+            };
 
             if ret.is_err() {
                 tracing::trace!(
