@@ -611,6 +611,12 @@ impl TunnelInfo {
         self.effective_remote_addr()
             .map(Url::normalized_tunnel_display)
     }
+
+    pub fn display_local_addr(&self) -> Option<String> {
+        self.local_addr
+            .as_ref()
+            .map(Url::normalized_tunnel_display)
+    }
 }
 
 impl fmt::Debug for Ipv4Addr {
