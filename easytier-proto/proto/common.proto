@@ -92,6 +92,9 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Distinct peers directly connected to this instance per foreign network. Zero is unlimited.
+  uint32 max_peers_per_foreign_network = 48 [(easytier.flag) = { default: "0" }];
 }
 
 

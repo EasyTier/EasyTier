@@ -5417,6 +5417,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_network_peer_limit_counts_distinct_peers_per_network() {
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("relay"));
+        config.snapshot.flags.relay_network_whitelist = "*".into();
+        config.snapshot.flags.max_peers_per_foreign_network = 2;
+        let relay = build_portable_config_for_test(config).unwrap();
+        let guest = || build_portable_for_test(portable_runtime_config("guest")).unwrap();
+        let first = guest();
+        let second = guest();
+        let third = guest();
+        let other = build_portable_for_test(portable_runtime_config("other")).unwrap();
+
+        let admit = async |client: &PeerManagerCore| {
+            let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (_, admitted) = tokio::join!(
+                client.add_client_tunnel(left),
+                relay.add_tunnel_as_server_with_origin(right, PeerConnectionOrigin::Listener)
+            );
+            admitted
+        };
+        let (id, conn) = admit(&first).await.unwrap();
+        // Race two distinct peers for the last slot.
+        let (a, b) = tokio::join!(admit(&second), admit(&third));
+        let (rejected, error) = match (a, b) {
+            (Ok(_), Err(e)) => (&third, e),
+            (Err(e), Ok(_)) => (&second, e),
+            results => panic!("expected one admission, got {results:?}"),
+        };
+        assert!(
+            error.to_string().contains("limit of 2 direct peers"),
+            "{error}"
+        );
+
+        let (_, extra) = admit(&first).await.unwrap();
+        connect_tunnel(&other, &relay).await;
+        let networks = relay.list_foreign_network_infos(false).await;
+        assert_eq!(networks["other"].peers.len(), 1);
+        assert_eq!(networks["guest"].peers.len(), 2);
+
+        // Closing one connection keeps the slot until the last one goes away.
+        let manager = &relay.foreign_network_manager;
+        manager.close_peer_conn(id, &conn).await.unwrap();
+        assert!(admit(rejected).await.is_err());
+        manager.close_peer_conn(id, &extra).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while admit(rejected).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for node in [&first, &second, &third, &other, &relay] {
+            node.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
     async fn network_name_that_does_not_fit_the_relay_header_is_refused() {
         // Each length is used by a network of its own; the header is ten bytes long.
         for (len, is_allowed) in [(65_525, true), (65_526, false), (65_536, false)] {

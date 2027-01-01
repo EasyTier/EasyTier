@@ -2040,6 +2040,8 @@ enabled = true
             "Zstd",
             "--socket-mark",
             "42",
+            "--max-peers-per-foreign-network",
+            "128",
             "--disable-relay-data",
             "--enable-udp-fec",
             "--enable-udp-fec-kcp",
@@ -2054,6 +2056,7 @@ enabled = true
             Some(CompressionAlgoPb::Zstd as i32)
         );
         assert_eq!(patch.socket_mark, Some(42));
+        assert_eq!(patch.max_peers_per_foreign_network, Some(128));
         assert_eq!(patch.disable_relay_data, Some(true));
         assert_eq!(patch.enable_udp_fec, Some(true));
         assert_eq!(patch.enable_udp_fec_kcp, Some(true));

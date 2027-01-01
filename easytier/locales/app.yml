@@ -270,6 +270,9 @@ core_clap:
   private_mode:
     en: "if true, foreign networks are only allowed when this node can verify they use the same network secret, or when a foreign credential node is already trusted via admin-issued credential propagation; different or missing secrets are otherwise rejected."
     zh-CN: "如果为true，则仅允许两类 foreign network 接入：本节点能验证其使用相同 network secret 的节点，或已通过 foreign network 管理节点传播而被信任的 credential 节点；否则 secret 不同或缺失时会被拒绝。"
+  max_peers_per_foreign_network:
+    en: "Maximum number of distinct peers directly connected to this instance per foreign network. Multiple connections from one peer count once. Default 0 allows unlimited peers."
+    zh-CN: "限制每个外部网络直连本实例的节点数。同一节点的多条连接只计一次，默认 0 表示不限制。"
   foreign_relay_bps_limit:
     en: "the maximum bps limit for foreign network relay, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "作为共享节点时，限制非本地网络的流量转发速率，默认无限制，单位 BPS （字节每秒）"
