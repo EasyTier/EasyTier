@@ -27,7 +27,7 @@ use crate::{
     },
     rpc::packet::{
         BuildRpcPacketArgs, PacketMerger, accepted_compression_algo, build_rpc_packet,
-        compress_packet, decompress_packet,
+        compress_request, decompress_packet,
     },
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
@@ -235,8 +235,19 @@ impl Client {
         to_peer_id: PeerId,
         domain_name: String,
     ) -> F::ClientImpl {
+        self.scoped_client_with_zstd_hint::<F>(from_peer_id, to_peer_id, domain_name, false)
+    }
+
+    pub(crate) fn scoped_client_with_zstd_hint<F: RpcClientFactory>(
+        &self,
+        from_peer_id: PeerId,
+        to_peer_id: PeerId,
+        domain_name: String,
+        zstd_hint: bool,
+    ) -> F::ClientImpl {
         #[derive(Clone)]
         struct HandlerImpl<F> {
+            zstd_hint: bool,
             domain_name: String,
             from_peer_id: PeerId,
             to_peer_id: PeerId,
@@ -323,17 +334,12 @@ impl Client {
                     ..Default::default()
                 };
 
-                let peer_info = self
+                let accepted = self
                     .peer_info
                     .get(&self.to_peer_id)
-                    .map(|v| v.clone())
-                    .unwrap_or_default();
-                let (buf, c_algo) = compress_packet(
-                    peer_info.compression_info.accepted_algo(),
-                    &rpc_req.encode_to_vec(),
-                )
-                .await
-                .unwrap();
+                    .map(|v| v.compression_info.accepted_algo());
+                let (buf, c_algo) =
+                    compress_request(accepted, self.zstd_hint, &rpc_req.encode_to_vec()).await?;
 
                 let packets = build_rpc_packet(BuildRpcPacketArgs {
                     from_peer: self.from_peer_id,
@@ -416,6 +422,7 @@ impl Client {
         }
 
         F::new(HandlerImpl::<F> {
+            zstd_hint,
             domain_name,
             from_peer_id,
             to_peer_id,
