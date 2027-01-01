@@ -809,6 +809,195 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
 }
 
 #[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BetweenSamples {
+    AdvertiseWhileDown,
+    AdvertiseWhileUp,
+    Withdraw,
+}
+
+#[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
+#[rstest::rstest]
+#[case::pending(false, BetweenSamples::AdvertiseWhileDown)]
+#[case::installed(false, BetweenSamples::AdvertiseWhileUp)]
+#[case::shared_installed(true, BetweenSamples::AdvertiseWhileUp)]
+#[case::brief_withdrawal(true, BetweenSamples::Withdraw)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recovery_between_cidr_samples(#[case] shared: bool, #[case] change: BetweenSamples) {
+    use crate::common::global_ctx::GlobalCtxEvent;
+    use crate::proto::api::config::ConfigPatchAction;
+
+    let name = test_dev_name();
+    let lab = ProxyLab::new();
+    let ns = lab.network.namespace("source");
+    let runtime = SharedTestRuntime::new();
+    let mut source = runtime.instance(test_config(
+        "source",
+        "repair",
+        "repair",
+        Some(ns),
+        shared.then_some(name.as_str()),
+        "10.144.244.1/24",
+    ));
+    let config = test_config(
+        "owner",
+        "repair",
+        "repair",
+        Some(lab.network.namespace("owner")),
+        None,
+        "10.144.244.2/24",
+    );
+    let existing = "192.0.2.0/24";
+    config
+        .add_proxy_cidr(existing.parse().unwrap(), None)
+        .unwrap();
+    let mut owner = runtime.instance(config);
+    source.run().await.unwrap();
+    let ctx = source.get_global_ctx();
+    let mut updates = ctx.proxy_route_updates.subscribe();
+    let dev = ctx.get_tun_device_name().unwrap();
+    let index = tun_ifindex(ns, &dev).unwrap();
+    let installed =
+        |prefix: &str| ipv4_route_exists_in_ns(ns, &format!("{prefix} dev {dev} proto static"));
+    let ip = |args: &[&str]| {
+        assert!(
+            Command::new("ip")
+                .args(["-n", ns])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let pending = change == BetweenSamples::AdvertiseWhileDown;
+    let withdrawing = change == BetweenSamples::Withdraw;
+    let plane = source.get_core_instance().packet_plane();
+    let gate = ctx.route_gate.lock().await;
+    let mut events = ctx.subscribe();
+    if pending {
+        ip(&["link", "set", &dev, "down"]);
+    }
+    owner.run().await.unwrap();
+    owner.add_connector_url(source.ring_listener_url());
+    let a = existing.parse::<cidr::Ipv4Cidr>().unwrap();
+    let b = PROXY_CIDR.parse::<cidr::Ipv4Cidr>().unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let GlobalCtxEvent::ProxyCidrsUpdated(added, _) = events.recv().await.unwrap()
+                && added.contains(&a)
+            {
+                assert!(!added.contains(&b));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // For a withdrawal, establish B in the monitor and kernel first. For
+    // a transient advertisement, keep the consumer waiting on the A event.
+    let gate = if withdrawing {
+        drop(gate);
+        wait_for_condition(|| async { installed(existing) }, WAIT).await;
+        patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+        wait_for_condition(|| async { installed(PROXY_CIDR) }, WAIT).await;
+        None
+    } else {
+        Some(gate)
+    };
+    let live = |present| {
+        let plane = &plane;
+        async move {
+            plane
+                .proxy_cidr_diff(&Default::default())
+                .await
+                .unwrap()
+                .current
+                .contains(&b)
+                == present
+        }
+    };
+    let pause = plane.pause_proxy_cidr_sampling().await;
+    let mut during = ctx.subscribe();
+    assert_eq!(
+        plane
+            .published_proxy_cidr_diff(&Default::default())
+            .unwrap()
+            .current
+            .contains(&b),
+        withdrawing
+    );
+
+    if withdrawing {
+        ip(&["link", "set", &dev, "down"]);
+    } else {
+        patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+        wait_for_condition(|| live(true), WAIT).await;
+        drop(gate);
+        let update = tokio::time::timeout(WAIT, async {
+            loop {
+                let update = updates.recv().await.unwrap();
+                if update.added.contains(&a) {
+                    break update;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(update.added, [a]);
+        assert_eq!(
+            update.error,
+            pending.then_some(std::io::ErrorKind::NetworkDown)
+        );
+        assert!(!installed(PROXY_CIDR));
+        if !pending {
+            ip(&["link", "set", &dev, "down"]);
+        }
+    }
+    patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+    wait_for_condition(|| live(false), WAIT).await;
+
+    assert!(!installed(existing) && !installed(PROXY_CIDR));
+    let recovery = ctx.recovery_complete.notified();
+    ip(&["link", "set", &dev, "up"]);
+    tokio::time::timeout(WAIT, recovery).await.unwrap();
+    wait_for_condition(|| async { installed(existing) }, WAIT).await;
+    assert_eq!(tun_ifindex(ns, &dev), Some(index));
+    assert_eq!(installed(PROXY_CIDR), withdrawing);
+    if shared {
+        let route = SharedIpv4Route::new(b.first_address(), b.network_length(), None);
+        assert_eq!(
+            shared_route_owner_count(&runtime.registry, &dev, &route).await,
+            usize::from(withdrawing)
+        );
+    }
+    if withdrawing {
+        patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+        wait_for_condition(|| live(true), WAIT).await;
+    }
+    // Both changes must have completed within one sample interval.
+    while !during.is_empty() {
+        if let GlobalCtxEvent::ProxyCidrsUpdated(added, removed) = during.try_recv().unwrap() {
+            assert!(!added.contains(&b) && !removed.contains(&b));
+        }
+    }
+    drop(pause);
+
+    // Verify that the next sustained change still reaches the kernel.
+    if !withdrawing {
+        patch_proxy_cidr(&owner, ConfigPatchAction::Add).await;
+        wait_for_condition(|| async { installed(PROXY_CIDR) }, WAIT).await;
+    }
+    patch_proxy_cidr(&owner, ConfigPatchAction::Remove).await;
+    wait_for_condition(
+        || async { !installed(PROXY_CIDR) && installed(existing) },
+        WAIT,
+    )
+    .await;
+    drop_insts(vec![source, owner]).await;
+}
+
+#[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
 #[rstest::rstest]
 #[case::dedicated(false, false)]
 #[case::shared_down(true, false)]
@@ -865,6 +1054,13 @@ async fn tun_reconciles_proxy_changes(#[case] shared: bool, #[case] drop_source:
         );
     };
     if shared {
+        // Keep the address monitor from repairing the missing source before
+        // the new claim reaches the shared NIC.
+        let pause = if drop_source {
+            Some(ctx.static_ipv4_gate.lock().await)
+        } else {
+            None
+        };
         ip(&["link", "set", &dev, "down"]);
         assert!(!installed(existing));
         if drop_source {
@@ -885,6 +1081,7 @@ async fn tun_reconciles_proxy_changes(#[case] shared: bool, #[case] drop_source:
             "replacement NIC with both routes",
         )
         .await;
+        drop(pause);
         for prefix in [existing, PROXY_CIDR] {
             assert!(ipv4_route_exists_in_ns(
                 ns,

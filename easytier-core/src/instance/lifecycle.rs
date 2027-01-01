@@ -133,6 +133,11 @@ where
         #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.start().await;
 
+        // Configuration can change between construction and start. Seed the
+        // first TUN under the same operation lock that serializes config updates.
+        #[cfg(feature = "proxy-cidr-monitor")]
+        self.proxy_cidr_monitor
+            .prepare(&self.runtime_config.snapshot());
         let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
         #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
         self.start_dhcp(dhcp_host).await?;

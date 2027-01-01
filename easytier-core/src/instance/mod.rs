@@ -855,13 +855,13 @@ where
         let proxy_cidr_monitor =
             ProxyCidrMonitorRuntime::new(proxy_cidr_monitor_enabled, events.clone());
         #[cfg(feature = "proxy-cidr-monitor")]
-        let proxy_cidr_monitor_available = proxy_cidr_monitor.is_enabled();
+        let published_proxy_cidrs = proxy_cidr_monitor.published.clone();
         #[cfg(not(feature = "proxy-cidr-monitor"))]
-        let proxy_cidr_monitor_available = false;
+        let published_proxy_cidrs = None;
         let packet_plane = Arc::new(CorePacketPlane::new(
             peer_manager.clone(),
             runtime_config.clone(),
-            proxy_cidr_monitor_available,
+            published_proxy_cidrs,
         ));
 
         Ok(Arc::new(Self {
