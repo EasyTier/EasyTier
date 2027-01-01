@@ -115,6 +115,14 @@ impl InterfaceAddrCache {
 /// Mechanical connector operations supplied by one process-wide runtime.
 #[async_trait]
 pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
+    async fn acquire_gateway_route(
+        &self,
+        _target: std::net::Ipv4Addr,
+        _context: SocketContext,
+    ) -> anyhow::Result<Option<super::gateway_fallback::GatewayRoute>> {
+        Ok(None)
+    }
+
     fn supports_external_tunnel(&self, _scheme: &str) -> bool {
         false
     }
@@ -297,6 +305,14 @@ where
     S: ConnectorRuntime + VirtualUdpSocketFactory,
     E: ConnectorEnvironment,
 {
+    async fn acquire_gateway_route(
+        &self,
+        target: std::net::Ipv4Addr,
+        context: SocketContext,
+    ) -> anyhow::Result<Option<super::gateway_fallback::GatewayRoute>> {
+        self.sockets.acquire_gateway_route(target, context).await
+    }
+
     async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
         self.cached_ip_addrs(context).await
     }

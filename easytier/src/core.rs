@@ -1503,7 +1503,8 @@ async fn run_with_manager(
         }
     };
 
-    tokio::select! {
+    let stopped: anyhow::Result<()> = async {
+        tokio::select! {
         _ = manager.wait() => {
             let infos = manager.collect_network_infos().await?;
             let mut errors = String::new();
@@ -1530,8 +1531,15 @@ async fn run_with_manager(
         _ = service_stop => {
             log::info!("service stop received, exiting...");
         }
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    // Route releases are asynchronous native actor messages. A normal process
+    // exit must await exact-owned cleanup, not terminate that actor mid-release.
+    // Keep this outside the result block so manager errors clean up too.
+    crate::gateway_fallback::shutdown().await?;
+    stopped
 }
 
 fn memory_monitor(_force_dump: Arc<AtomicBool>) {
@@ -1687,6 +1695,27 @@ mod tests {
     /// Parses the flags the way the binary does.
     fn parse_flags(argv: &[&str]) -> Result<FlagsPatch, clap::Error> {
         flags_from(&cli_command().try_get_matches_from(argv)?)
+    }
+
+    #[test]
+    fn gateway_fallback_targets_parse_through_the_real_cli_schema() {
+        let target = "192.168.20.3=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let patch = parse_flags(&["easytier-core", "--gateway-fallback-targets", target]).unwrap();
+        assert_eq!(
+            serde_json::to_value(patch).unwrap()["gateway_fallback_targets"],
+            target
+        );
+        let empty = parse_flags(&["easytier-core", "--gateway-fallback-targets", ""]).unwrap();
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["gateway_fallback_targets"],
+            ""
+        );
+        assert!(cli_command().get_arguments().any(|argument| {
+            argument.get_id() == "gateway_fallback_targets"
+                && argument
+                    .get_env()
+                    .is_some_and(|name| name == "ET_GATEWAY_FALLBACK_TARGETS")
+        }));
     }
 
     #[test]

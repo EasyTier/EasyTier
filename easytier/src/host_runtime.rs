@@ -94,6 +94,14 @@ impl VirtualTcpSocketFactory for NativeHostRuntime {
 
 #[async_trait]
 impl ConnectorRuntime for NativeHostRuntime {
+    async fn acquire_gateway_route(
+        &self,
+        target: std::net::Ipv4Addr,
+        context: SocketContext,
+    ) -> anyhow::Result<Option<easytier_core::connectivity::gateway_fallback::GatewayRoute>> {
+        crate::gateway_fallback::acquire(target, context).await
+    }
+
     async fn connect_byte_stream(
         &self,
         url: &url::Url,

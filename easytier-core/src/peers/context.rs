@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod gateway_tests;
+
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -960,16 +963,46 @@ impl PeerContext for CorePeerContext {
     }
 
     fn pinned_remote_static_pubkey(&self, tunnel_info: Option<&TunnelInfo>) -> Option<String> {
-        let remote_url = tunnel_info
-            .and_then(|info| info.remote_addr.as_ref())?
-            .url
-            .parse::<url::Url>()
-            .ok()?;
-        self.snapshot()
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let info = tunnel_info?;
+        let snapshot = self.snapshot();
+        let remote_url = info.remote_addr.as_ref()?.url.parse::<url::Url>().ok()?;
+        let manual = snapshot
             .pinned_peers
             .iter()
             .find(|(uri, _)| *uri == remote_url)
-            .and_then(|(_, public_key)| public_key.clone())
+            .and_then(|(_, public_key)| public_key.clone());
+        // Pin the endpoint actually selected by local resolution, not a remote
+        // advertisement or a hostname that may resolve differently on retry.
+        let actual = info
+            .resolved_remote_addr
+            .as_ref()
+            .or(info.remote_addr.as_ref())
+            .and_then(|address| address.url.parse::<url::Url>().ok())
+            .and_then(|url| {
+                url.host_str()
+                    .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+            });
+        let gateway = actual.and_then(|ip| {
+            crate::connectivity::gateway_fallback::policy::parse_targets(
+                &snapshot.flags.gateway_fallback_targets,
+            )
+            .ok()?
+            .into_iter()
+            .find(|target| target.ip == ip)
+        });
+        match (manual, gateway) {
+            (Some(manual), Some(target))
+                if STANDARD.decode(&manual).ok().as_deref()
+                    != Some(target.public_key.as_slice()) =>
+            {
+                // The existing handshake rejects an invalid pin before admission.
+                // Do not silently weaken either independent local requirement.
+                Some("conflicting-gateway-fallback-pin".to_owned())
+            }
+            (_, Some(target)) => Some(STANDARD.encode(target.public_key)),
+            (manual, None) => manual,
+        }
     }
 
     fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {

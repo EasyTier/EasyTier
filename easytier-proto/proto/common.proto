@@ -92,6 +92,9 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+  // Opt-in Linux same-subnet gateway retry. Exact IPv4=base64(public key)
+  // entries, separated by commas/ASCII whitespace; empty disables routing I/O.
+  string gateway_fallback_targets = 48 [(easytier.flag) = { default: "" }];
 }
 
 
