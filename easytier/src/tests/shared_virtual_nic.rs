@@ -194,6 +194,76 @@ fn tun_ifindex(ns: &str, dev_name: &str) -> Option<u64> {
     links[0]["ifindex"].as_u64()
 }
 
+#[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
+#[rstest::rstest]
+#[case::shared(true, false)]
+#[case::dedicated(false, false)]
+#[case::shared_loses_source(true, true)]
+#[tokio::test]
+async fn proxy_route_survives_tun_link_cycle(#[case] shared: bool, #[case] drop_source: bool) {
+    let mut network = TestNetwork::new();
+    network.create_empty_namespace("repair");
+    let ns = network.namespace("repair");
+    let name = test_dev_name();
+    let ip = "198.18.1.1/24";
+    let config = test_config(
+        "route",
+        "route",
+        "route",
+        Some(ns),
+        shared.then_some(name.as_str()),
+        ip,
+    );
+    config.set_routes(Some(vec![PROXY_CIDR.parse().unwrap()]));
+    let mut instance = SharedTestRuntime::new().instance(config);
+    instance.run().await.unwrap();
+    let dev = instance.get_global_ctx().get_tun_device_name().unwrap();
+    let index = tun_ifindex(ns, &dev).unwrap();
+    let route = format!("{PROXY_CIDR} dev {dev} proto static");
+    let installed = || ipv4_route_exists_in_ns(ns, &route);
+    wait_for_condition(|| async { installed() }, WAIT).await;
+
+    // An external link cycle drops static routes without a proxy CIDR update.
+    for state in ["down", "up"] {
+        assert!(
+            Command::new("ip")
+                .args(["-n", ns, "link", "set", "dev", &dev, state])
+                .status()
+                .unwrap()
+                .success()
+        );
+        if state == "down" {
+            assert!(!installed());
+            if drop_source {
+                assert!(
+                    Command::new("ip")
+                        .args(["-n", ns, "addr", "del", ip, "dev", &dev])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+    }
+    // The static address monitor runs every 10 seconds. No second link
+    // cycle or proxy CIDR update should be needed after it restores the IP.
+    let timeout = if drop_source {
+        Duration::from_secs(30)
+    } else {
+        WAIT
+    };
+    wait_for_condition(|| async { installed() }, timeout).await;
+    assert_eq!(tun_ifindex(ns, &dev), Some(index));
+    if shared {
+        assert!(ipv4_route_exists_in_ns(
+            ns,
+            &format!("{route} src 198.18.1.1")
+        ));
+    }
+    instance.clear_resources().await;
+    wait_for_condition(|| async { tun_ifindex(ns, &dev).is_none() }, WAIT).await;
+}
+
 #[cfg(feature = "linux-netlink")]
 #[tokio::test]
 async fn missing_static_ipv4_is_restored_on_the_same_tun() {

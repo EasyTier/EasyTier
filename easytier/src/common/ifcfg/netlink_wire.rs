@@ -68,6 +68,29 @@ fn read_u32(bytes: &[u8]) -> io::Result<u32> {
         .ok_or_else(|| invalid_data("truncated netlink u32"))
 }
 
+#[cfg(feature = "tun")]
+pub(crate) fn is_route_recovery_event(kind: u16, payload: &[u8], index: u32) -> io::Result<bool> {
+    match kind {
+        libc::RTM_NEWLINK => {
+            // ifinfomsg: family, pad, type, index, flags, change mask.
+            if payload.len() < 16 {
+                return Err(invalid_data("truncated link message"));
+            }
+            let flags = read_u32(&payload[8..])?;
+            let change = read_u32(&payload[12..])?;
+            Ok(read_u32(&payload[4..])? == index && flags & change & libc::IFF_UP as u32 != 0)
+        }
+        RTM_NEWADDR => {
+            // ifaddrmsg: family, prefix length, flags, scope, index.
+            if payload.len() < 8 {
+                return Err(invalid_data("truncated address message"));
+            }
+            Ok(payload[0] == libc::AF_INET as u8 && read_u32(&payload[4..])? == index)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn read_i32(bytes: &[u8]) -> io::Result<i32> {
     bytes
         .get(..4)
@@ -625,6 +648,35 @@ impl NetlinkEncode for NeighborMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn link_up_requires_the_original_index_and_a_flag_transition() {
+        let mut msg = [0_u8; 16];
+        msg[4..8].copy_from_slice(&7_u32.to_ne_bytes());
+        msg[8..12].copy_from_slice(&libc::IFF_UP.to_ne_bytes());
+        assert!(!is_route_recovery_event(libc::RTM_NEWLINK, &msg, 7).unwrap());
+        msg[12..].copy_from_slice(&libc::IFF_UP.to_ne_bytes());
+        assert!(is_route_recovery_event(libc::RTM_NEWLINK, &msg, 7).unwrap());
+        assert!(!is_route_recovery_event(libc::RTM_NEWLINK, &msg, 8).unwrap());
+        msg[8..12].fill(0);
+        assert!(!is_route_recovery_event(libc::RTM_NEWLINK, &msg, 7).unwrap());
+        assert!(is_route_recovery_event(libc::RTM_NEWLINK, &msg[..15], 7).is_err());
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn address_recovery_requires_ipv4_on_the_original_interface() {
+        let mut msg = [0_u8; 8];
+        msg[0] = libc::AF_INET as u8;
+        msg[4..].copy_from_slice(&7_u32.to_ne_bytes());
+        assert!(is_route_recovery_event(RTM_NEWADDR, &msg, 7).unwrap());
+        assert!(!is_route_recovery_event(RTM_NEWADDR, &msg, 8).unwrap());
+        assert!(!is_route_recovery_event(RTM_DELADDR, &msg, 7).unwrap());
+        assert!(is_route_recovery_event(RTM_NEWADDR, &msg[..7], 7).is_err());
+        msg[0] = libc::AF_INET6 as u8;
+        assert!(!is_route_recovery_event(RTM_NEWADDR, &msg, 7).unwrap());
+    }
 
     fn encode<T: NetlinkEncode>(message: &T) -> Vec<u8> {
         let mut bytes = Vec::new();
