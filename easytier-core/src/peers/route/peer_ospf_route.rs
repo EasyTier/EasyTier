@@ -2077,6 +2077,7 @@ struct SyncRouteSession {
     need_sync_initiator_info: AtomicBool,
 
     rpc_tx_count: AtomicU32,
+    initial_zstd: AtomicBool,
     rpc_rx_count: AtomicU32,
 
     task: SessionTask,
@@ -2112,6 +2113,7 @@ impl SyncRouteSession {
             need_sync_initiator_info: AtomicBool::new(false),
 
             rpc_tx_count: AtomicU32::new(0),
+            initial_zstd: AtomicBool::new(false),
             rpc_rx_count: AtomicU32::new(0),
 
             task: SessionTask::new(my_peer_id),
@@ -2262,6 +2264,7 @@ impl SyncRouteSession {
         if session_id_changed {
             tracing::warn!(?self, ?session_id, "session id mismatch, clear saved info.");
             self.dst_session_id.store(session_id, Ordering::Relaxed);
+            self.initial_zstd.store(false, Ordering::Relaxed);
             self.dst_saved_conn_info_version.clear();
             self.dst_saved_peer_info_versions.clear();
             self.dst_saved_foreign_network_versions.clear();
@@ -3556,14 +3559,6 @@ impl PeerRouteServiceImpl {
             .need_sync_initiator_info
             .store(false, Ordering::Relaxed);
 
-        let rpc_stub = peer_rpc
-            .rpc_client()
-            .scoped_client::<OspfRouteRpcClientFactory<BaseController>>(
-                self.my_peer_id,
-                dst_peer_id,
-                self.context.network_name(),
-            );
-
         let sync_route_info_req = SyncRouteInfoRequest {
             my_peer_id,
             my_session_id: request_snapshot.my_session_id,
@@ -3587,7 +3582,18 @@ impl PeerRouteServiceImpl {
         };
         ctrl.set_raw_input(raw_request.into());
 
+        // A retry must not reuse evidence from a failed first request.
+        let zstd_hint = session.last_sync_succ_timestamp.load().is_none()
+            && session.initial_zstd.swap(false, Ordering::Relaxed);
         drop(_session_lock);
+        let rpc_stub = peer_rpc
+            .rpc_client()
+            .scoped_client_with_zstd_hint::<OspfRouteRpcClientFactory<BaseController>>(
+                self.my_peer_id,
+                dst_peer_id,
+                self.context.network_name(),
+                zstd_hint,
+            );
         let ret = rpc_stub
             .sync_route_info(ctrl, SyncRouteInfoRequest::default())
             .await;
@@ -4304,6 +4310,12 @@ impl RouteSessionManager {
             &untrusted_peers,
         );
 
+        if session.last_sync_succ_timestamp.load().is_none() {
+            session.initial_zstd.store(
+                crate::rpc::server::request_accepts_zstd(from_peer_id, my_peer_id),
+                Ordering::Relaxed,
+            );
+        }
         drop(_session_lock);
         service_impl
             .disconnect_untrusted_peers(&untrusted_peers)
@@ -5044,6 +5056,7 @@ mod tests {
     }
 
     struct SyncLoopback {
+        reverse: Option<tokio::sync::mpsc::UnboundedSender<ZCPacket>>,
         tx: tokio::sync::mpsc::UnboundedSender<ZCPacket>,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ZCPacket>>,
         requests: Arc<Mutex<Vec<tokio::time::Instant>>>,
@@ -5057,6 +5070,13 @@ mod tests {
         }
 
         async fn send(&self, msg: ZCPacket, dst: PeerId) -> anyhow::Result<()> {
+            if let Some(reverse) = &self.reverse
+                && dst == 1
+                && crate::proto::common::RpcPacket::decode(msg.payload())?.is_request
+            {
+                reverse.send(msg).unwrap();
+                return Ok(());
+            }
             let mut requests = self.requests.lock();
             if dst == 2 {
                 requests.push(tokio::time::Instant::now());
@@ -5098,6 +5118,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn initial_compression_hint_follows_the_inbound_session() {
+        use crate::proto::common::{CompressionAlgoPb, RpcPacket};
+
+        let service = test_service_impl(1);
+        *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
+        let session = service.get_or_create_session(2);
+        session.update_initiator_flag(true);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reverse, mut packets) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = Arc::new(PeerRpcManager::new(SyncLoopback {
+            reverse: Some(reverse),
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            requests: Default::default(),
+            session,
+        }));
+        let (remote, receiver) = register_sync_receiver(&rpc).await;
+        rpc.run();
+        // The loopback drops the response, leaving only the inbound advertisement.
+        service.sync_route_with_peer(2, rpc.clone(), true).await;
+        assert_eq!(receiver.rpc_rx_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            receiver.initial_zstd.load(Ordering::Relaxed),
+            cfg!(feature = "zstd")
+        );
+        remote.synced_route_info.foreign_network.insert(
+            ForeignNetworkRouteInfoKey {
+                peer_id: 2,
+                network_name: "compressible".repeat(20),
+            },
+            ForeignNetworkRouteInfoEntry {
+                version: 1,
+                foreign_peer_ids: vec![3, 4],
+                ..Default::default()
+            },
+        );
+        for expected in [
+            crate::rpc::packet::accepted_compression_algo(),
+            CompressionAlgoPb::None,
+        ] {
+            remote.sync_route_with_peer(1, rpc.clone(), false).await;
+            let packet = packets.try_recv().unwrap();
+            let request = RpcPacket::decode(packet.payload()).unwrap();
+            assert_eq!(request.compression_info.unwrap().algo(), expected);
+            assert!(!receiver.initial_zstd.load(Ordering::Relaxed));
+        }
+        {
+            let _guard = receiver.lock.lock();
+            receiver.initial_zstd.store(true, Ordering::Relaxed);
+            let next = receiver
+                .dst_session_id
+                .load(Ordering::Relaxed)
+                .wrapping_add(1);
+            receiver.update_remote_state_locked(next, true);
+            assert!(!receiver.initial_zstd.load(Ordering::Relaxed));
+        }
+        rpc.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_failed_route_syncs_increase_backoff() {
         let service = Arc::new(test_service_impl(1));
         *service.interface.lock().await = Some(Box::new(CountingInterface::with_admin_peer(1, 2)));
@@ -5106,6 +5186,7 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let rpc = Arc::new(PeerRpcManager::new(SyncLoopback {
+            reverse: None,
             tx,
             rx: tokio::sync::Mutex::new(rx),
             requests: requests.clone(),

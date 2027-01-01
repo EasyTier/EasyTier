@@ -23,6 +23,32 @@ pub(crate) fn accepted_compression_algo() -> CompressionAlgoPb {
     }
 }
 
+pub(super) async fn compress_request(
+    cached: Option<CompressionAlgoPb>,
+    zstd_hint: bool,
+    content: &[u8],
+) -> Result<(Vec<u8>, CompressionAlgoPb), Error> {
+    if let Some(accepted) = cached {
+        return compress_packet(accepted, content).await;
+    }
+    // Keep the fast encoder separate from the ordinary RPC and data codecs.
+    // Limit hinted requests to the legacy decoder's guaranteed buffer.
+    #[cfg(feature = "zstd")]
+    if zstd_hint && content.len() <= 64 * 1024 {
+        thread_local! {
+            static FAST: std::cell::RefCell<std::io::Result<zstd::bulk::Compressor<'static>>> =
+                std::cell::RefCell::new(zstd::bulk::Compressor::new(-1));
+        }
+        let compressed = FAST.with(|cell| cell.borrow_mut().as_mut().ok()?.compress(content).ok());
+        if let Some(bytes) = compressed.filter(|v| v.len() < content.len()) {
+            return Ok((bytes, CompressionAlgoPb::Zstd));
+        }
+    }
+    #[cfg(not(feature = "zstd"))]
+    let _ = zstd_hint;
+    Ok((content.to_vec(), CompressionAlgoPb::None))
+}
+
 pub async fn compress_packet(
     accepted_compression_algo: CompressionAlgoPb,
     content: &[u8],
@@ -325,6 +351,47 @@ mod tests {
 
         #[cfg(not(feature = "zstd"))]
         assert_eq!(accepted_compression_algo(), CompressionAlgoPb::None);
+    }
+
+    #[tokio::test]
+    async fn first_request_respects_cached_refusal_and_size_limits() {
+        let data = vec![42; 65537];
+        for (cached, hint, len) in [
+            (Some(CompressionAlgoPb::None), true, 4096),
+            (None, false, 4096),
+            (None, true, 65537),
+            (None, true, 1),
+        ] {
+            let (bytes, algo) = super::compress_request(cached, hint, &data[..len])
+                .await
+                .unwrap();
+            assert_eq!(algo, CompressionAlgoPb::None);
+            assert_eq!(bytes, data[..len]);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn only_uncached_hinted_requests_use_fast_zstd() {
+        let data: Vec<_> = (0..65536)
+            .map(|i| ((i / 41 + i % 11) % 251) as u8)
+            .collect();
+        let fast = super::compress_request(None, true, &data).await.unwrap();
+        assert_eq!(fast.1, CompressionAlgoPb::Zstd);
+        assert_eq!(fast.0, zstd::bulk::compress(&data, -1).unwrap());
+        assert_eq!(
+            super::decompress_packet(fast.1, &fast.0).await.unwrap(),
+            data
+        );
+        let cached = super::compress_request(Some(CompressionAlgoPb::Zstd), true, &data)
+            .await
+            .unwrap();
+        assert_eq!(
+            cached,
+            super::compress_packet(CompressionAlgoPb::Zstd, &data)
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(not(feature = "zstd"))]

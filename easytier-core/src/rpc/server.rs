@@ -39,6 +39,18 @@ use super::{
     service_registry::ServiceRegistry,
 };
 
+tokio::task_local! {
+    // Scope the advertisement to dispatch, including nested calls. Only the
+    // route session that accepted the request can retain it for a reverse RPC.
+    static REQUEST_ACCEPTS: (u32, u32, common::CompressionAlgoPb);
+}
+
+pub(crate) fn request_accepts_zstd(from: u32, to: u32) -> bool {
+    REQUEST_ACCEPTS
+        .try_with(|v| *v == (from, to, common::CompressionAlgoPb::Zstd))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PacketMergerKey {
     from_peer_id: crate::config::PeerId,
@@ -245,14 +257,19 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(
-            reg.as_ref(),
-            descriptor,
-            rpc_request,
-            tunnel_info,
-            caller_peer_id,
-        )
-        .await
+        let accepted = packet.compression_info.unwrap_or_default().accepted_algo();
+        REQUEST_ACCEPTS
+            .scope(
+                (caller_peer_id, packet.to_peer, accepted),
+                dispatch_request(
+                    reg.as_ref(),
+                    descriptor,
+                    rpc_request,
+                    tunnel_info,
+                    caller_peer_id,
+                ),
+            )
+            .await
     }
 
     async fn handle_rpc(
@@ -383,6 +400,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn compression_advertisement_is_scoped_to_the_request_pair() {
+        use common::CompressionAlgoPb::{None, Zstd};
+        assert!(!request_accepts_zstd(1, 2));
+        REQUEST_ACCEPTS
+            .scope((1, 2, Zstd), async {
+                assert!(request_accepts_zstd(1, 2));
+                assert!(!request_accepts_zstd(2, 1));
+                assert!(!request_accepts_zstd(1, 3));
+                REQUEST_ACCEPTS
+                    .scope((1, 2, None), async {
+                        assert!(!request_accepts_zstd(1, 2));
+                    })
+                    .await;
+                assert!(request_accepts_zstd(1, 2));
+            })
+            .await;
+        assert!(!request_accepts_zstd(1, 2));
+    }
 
     #[derive(Clone)]
     struct CallerRecorder(Arc<Mutex<Vec<Option<u32>>>>);
