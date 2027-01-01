@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use cidr::Ipv4Cidr;
+
 #[cfg(feature = "proxy-cidr-monitor")]
 use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
@@ -10,6 +12,13 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     peers::peer_manager::PeerManagerCore,
 };
+
+#[derive(Default)]
+pub(crate) struct PublishedProxyCidrs {
+    pub(crate) routes: ArcSwap<BTreeSet<Ipv4Cidr>>,
+    #[cfg(feature = "test-utils")]
+    pub(crate) sample_gate: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProxyCidrConfigSnapshot {
@@ -26,7 +35,7 @@ impl From<&CoreInstanceRuntimeConfig> for ProxyCidrConfigSnapshot {
 
 #[cfg(feature = "proxy-cidr-monitor")]
 pub(crate) struct ProxyCidrMonitorRuntime {
-    enabled: bool,
+    pub(crate) published: Option<Arc<PublishedProxyCidrs>>,
     events: Arc<dyn CoreEventSink>,
     task: Mutex<Option<AbortOnDropHandle<()>>>,
 }
@@ -35,14 +44,18 @@ pub(crate) struct ProxyCidrMonitorRuntime {
 impl ProxyCidrMonitorRuntime {
     pub(crate) fn new(enabled: bool, events: Arc<dyn CoreEventSink>) -> Self {
         Self {
-            enabled,
+            published: enabled.then(Default::default),
             events,
             task: Mutex::new(None),
         }
     }
 
-    pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
+    pub(crate) fn prepare(&self, config: &CoreInstanceRuntimeConfig) {
+        if let Some(published) = &self.published {
+            published.routes.store(Arc::new(
+                config.services.manual_routes.clone().unwrap_or_default(),
+            ));
+        }
     }
 
     pub(crate) async fn start(
@@ -50,13 +63,14 @@ impl ProxyCidrMonitorRuntime {
         peer_manager: &Arc<PeerManagerCore>,
         runtime_config: CoreRuntimeConfigStore,
     ) {
-        if !self.enabled {
+        let Some(published) = &self.published else {
             return;
-        }
+        };
         let mut task = self.task.lock().await;
         if task.is_none() {
             task.replace(
-                ProxyCidrMonitor::new(peer_manager, runtime_config, self.events.clone()).start(),
+                ProxyCidrMonitor::new(peer_manager, runtime_config, self.events.clone())
+                    .start(published.clone()),
             );
         }
     }
@@ -150,30 +164,34 @@ impl ProxyCidrMonitor {
         }
     }
 
-    pub(crate) fn start(self) -> AbortOnDropHandle<()> {
+    pub(crate) fn start(self, published: Arc<PublishedProxyCidrs>) -> AbortOnDropHandle<()> {
         AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut current = BTreeSet::new();
-            let mut last_update = None;
+            let mut current = Arc::new(BTreeSet::new());
+            let mut last_revision = None;
             let mut last_runtime_config: Option<Arc<CoreInstanceRuntimeConfig>> = None;
 
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                #[cfg(feature = "test-utils")]
+                let _sample = published.sample_gate.lock().await;
                 let Some(peer_manager) = self.peer_manager.upgrade() else {
                     break;
                 };
-                let update = peer_manager
-                    .get_route()
-                    .get_peer_info_last_update_time()
-                    .await;
+                // Read the revision before the index. A concurrent publication
+                // then either reaches this sample or forces another one.
+                let revision = peer_manager.proxy_cidr_revision();
                 let runtime_config = self.runtime_config.snapshot();
                 let runtime_config_changed = last_runtime_config
                     .as_ref()
                     .map(|previous| !Arc::ptr_eq(previous, &runtime_config))
                     .unwrap_or(true);
-                if last_update == Some(update) && !runtime_config_changed {
+                if revision.is_some() && last_revision == revision && !runtime_config_changed {
                     continue;
                 }
-                last_update = Some(update);
+                // Preserve the initial add notification. A change to empty
+                // before the first sample must also clear the bootstrap set.
+                let first = last_runtime_config.is_none();
+                last_revision = revision;
                 last_runtime_config = Some(runtime_config.clone());
 
                 let diff = collect_proxy_cidr_diff_from_snapshot(
@@ -182,8 +200,14 @@ impl ProxyCidrMonitor {
                     &current,
                 )
                 .await;
-                current = diff.current;
-                if !diff.added.is_empty() || !diff.removed.is_empty() {
+                if !diff.added.is_empty()
+                    || !diff.removed.is_empty()
+                    || (first && !published.routes.load().is_empty())
+                {
+                    // Publish before notifying. Even lagged consumers can recover
+                    // the exact set against which the next delta will be computed.
+                    current = Arc::new(diff.current);
+                    published.routes.store(current.clone());
                     self.events.emit(CoreEvent::ProxyCidrsUpdated {
                         added: diff.added,
                         removed: diff.removed,

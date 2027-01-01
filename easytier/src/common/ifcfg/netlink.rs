@@ -136,7 +136,53 @@ fn dump_netlink_messages<T: NetlinkDecode>(
 #[derive(Default)]
 pub struct NetlinkIfConfiger {}
 
+#[cfg(feature = "tun")]
+pub(crate) struct TunMonitor {
+    socket: tokio::io::unix::AsyncFd<Socket>,
+    index: u32,
+}
+
+#[cfg(feature = "tun")]
+impl TunMonitor {
+    pub(crate) async fn next_recovery_event(&self) -> std::io::Result<u32> {
+        loop {
+            let received = self
+                .socket
+                .async_io(tokio::io::Interest::READABLE, Socket::recv_from_full)
+                .await;
+            // If the queue overflowed, try an exclusive replay rather than
+            // leaving the routes stale until the next link cycle.
+            let (bytes, sender) = match received {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => return Ok(self.index),
+                other => other?,
+            };
+            if sender.port_number() != 0 {
+                continue;
+            }
+            if super::netlink_wire::has_route_recovery_event(&bytes, self.index) {
+                return Ok(self.index);
+            }
+        }
+    }
+}
+
 impl NetlinkIfConfiger {
+    #[cfg(feature = "tun")]
+    pub(crate) fn watch_tun(name: &str) -> Result<TunMonitor, Error> {
+        let index = Self::get_interface_index(name)?;
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
+        // A shared route's preferred source may be missing at link-up.
+        // Retry when IPv4 comes back, even if a different member restored it.
+        let groups = libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR;
+        socket.bind(&SocketAddr::new(0, groups as u32))?;
+        socket.set_non_blocking(true)?;
+        Ok(TunMonitor {
+            socket: tokio::io::unix::AsyncFd::new(socket)?,
+            index,
+        })
+    }
+
     pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
         let name = CString::new(name).with_context(|| "failed to convert interface name")?;
         match unsafe { libc::if_nametoindex(name.as_ptr()) } {
@@ -369,6 +415,23 @@ impl NetlinkIfConfiger {
             .collect())
     }
 
+    pub(crate) fn add_ipv4_route_at_index(
+        index: u32,
+        address: Ipv4Addr,
+        cidr_prefix: u8,
+        cost: Option<i32>,
+        source_hint: Option<Ipv4Addr>,
+    ) -> Result<(), Error> {
+        let message =
+            NetlinkIfConfiger::ipv4_route_message(index, address, cidr_prefix, cost, source_hint);
+        let request = message_request(
+            RTM_NEWROUTE,
+            NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
+            &message,
+        )?;
+        send_netlink_req_and_wait_ack(request)
+    }
+
     fn ipv4_route_message(
         ifindex: u32,
         address: Ipv4Addr,
@@ -412,19 +475,13 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         cost: Option<i32>,
         source_hint: Option<Ipv4Addr>,
     ) -> Result<(), Error> {
-        let message = NetlinkIfConfiger::ipv4_route_message(
-            NetlinkIfConfiger::get_interface_index(name)?,
+        Self::add_ipv4_route_at_index(
+            Self::get_interface_index(name)?,
             address,
             cidr_prefix,
             cost,
             source_hint,
-        );
-        let request = message_request(
-            RTM_NEWROUTE,
-            NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
-            &message,
-        )?;
-        send_netlink_req_and_wait_ack(request)
+        )
     }
 
     async fn remove_ipv4_route(
