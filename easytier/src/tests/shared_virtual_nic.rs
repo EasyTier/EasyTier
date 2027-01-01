@@ -808,6 +808,108 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
     }
 }
 
+#[cfg(all(feature = "linux-netlink", feature = "proxy-cidr-monitor"))]
+#[tokio::test]
+#[serial_test::serial]
+async fn dedicated_tun_reconciles_proxy_changes_while_down() {
+    use crate::{common::global_ctx::GlobalCtxEvent, proto::api::config::ConfigPatchAction};
+
+    let lab = ProxyLab::new();
+    let ns = lab.network.namespace("source");
+    let runtime = SharedTestRuntime::new();
+    let mut source = runtime.instance(test_config(
+        "source",
+        "repair",
+        "repair",
+        Some(ns),
+        None,
+        "10.144.244.1/24",
+    ));
+    let config = test_config(
+        "owner",
+        "repair",
+        "repair",
+        Some(lab.network.namespace("owner")),
+        None,
+        "10.144.244.2/24",
+    );
+    let existing = "192.0.2.0/24";
+    config
+        .add_proxy_cidr(existing.parse().unwrap(), None)
+        .unwrap();
+    let mut owner = runtime.instance(config);
+    source.run().await.unwrap();
+    owner.run().await.unwrap();
+    owner.add_connector_url(source.ring_listener_url());
+
+    let ctx = source.get_global_ctx();
+    let dev = ctx.get_tun_device_name().unwrap();
+    let index = tun_ifindex(ns, &dev).unwrap();
+    let installed =
+        |prefix: &str| ipv4_route_exists_in_ns(ns, &format!("{prefix} dev {dev} proto static"));
+    wait_for_condition(|| async { installed(existing) }, WAIT).await;
+    let ip = |args: &[&str]| {
+        assert!(
+            Command::new("ip")
+                .args(["-n", ns])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let mut events = ctx.subscribe();
+    for action in [ConfigPatchAction::Add, ConfigPatchAction::Remove] {
+        ip(&["link", "set", &dev, "down"]);
+        assert!(!installed(existing));
+        patch_proxy_cidr(&owner, action).await;
+        // Wait for the actual CIDR notification while the device is down.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let GlobalCtxEvent::ProxyCidrsUpdated(added, removed) =
+                    events.recv().await.unwrap()
+                {
+                    let changed = if action == ConfigPatchAction::Add {
+                        added
+                    } else {
+                        removed
+                    };
+                    if changed.contains(&PROXY_CIDR.parse().unwrap()) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(!installed(PROXY_CIDR));
+
+        // Another interface owns the old prefix during the first recovery.
+        let adding = action == ConfigPatchAction::Add;
+        ip(&[
+            "route",
+            if adding { "add" } else { "del" },
+            existing,
+            "dev",
+            "lo",
+            "metric",
+            "65535",
+        ]);
+        ip(&["link", "set", &dev, "up"]);
+        let expected = if adding { PROXY_CIDR } else { existing };
+        wait_for_condition(|| async { installed(expected) }, WAIT).await;
+        assert_eq!(tun_ifindex(ns, &dev), Some(index));
+        assert_eq!(installed(PROXY_CIDR), adding);
+        assert_eq!(installed(existing), !adding);
+        assert_eq!(
+            ipv4_route_exists_in_ns(ns, &format!("{existing} dev lo")),
+            adding
+        );
+    }
+    drop_insts(vec![source, owner]).await;
+}
+
 #[cfg(feature = "proxy-cidr-monitor")]
 #[tokio::test]
 #[serial_test::serial]
