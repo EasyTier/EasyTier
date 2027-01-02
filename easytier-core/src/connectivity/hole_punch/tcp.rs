@@ -22,7 +22,10 @@ use crate::{
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{
+                BackOff, PunchStabilityTracker, should_background_p2p_with_peer,
+                should_try_p2p_with_peer,
+            },
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
         stun::StunInfoProvider,
@@ -340,6 +343,7 @@ pub async fn accept_connections<L, ConnectedSocket>(
         dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
     >,
     dst_peer_id: PeerId,
+    on_admitted: impl Fn(),
 ) -> anyhow::Result<()>
 where
     L: VirtualTcpListener,
@@ -359,6 +363,7 @@ where
                     continue;
                 }
 
+                on_admitted();
                 tracing::info!(
                     dst_peer_id,
                     "tcp hole punch initiator accepted and added server tunnel"
@@ -596,6 +601,7 @@ where
     peer_source: Arc<P>,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     blacklist: TcpHolePunchBlacklist,
+    stability: PunchStabilityTracker,
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -616,6 +622,13 @@ where
                 tracing::warn!(
                     dst_peer_id,
                     "tcp hole punch initiator skipped (blacklisted)"
+                );
+                break;
+            }
+            if self.stability.is_in_cooldown(dst_peer_id) {
+                tracing::debug!(
+                    dst_peer_id,
+                    "tcp hole punch initiator skipped (flapping cooldown)"
                 );
                 break;
             }
@@ -684,6 +697,7 @@ where
         .await
         .is_ok()
         {
+            self.stability.record_admitted(dst_peer_id);
             tracing::info!(
                 dst_peer_id,
                 local_port,
@@ -718,7 +732,9 @@ where
 
         crate::foundation::time::timeout(
             Duration::from_secs(10),
-            accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
+            accept_connections(listener, self.transport_sink.clone(), dst_peer_id, || {
+                self.stability.record_admitted(dst_peer_id);
+            }),
         )
         .await??;
 
@@ -741,10 +757,13 @@ where
         }
 
         self.blacklist.cleanup();
+        self.stability.cleanup();
         let policy = self.peer_source.p2p_policy_flags();
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
+            self.stability
+                .observe_peer_state(candidate.peer_id, candidate.has_direct_connection);
             let static_allowed = should_background_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
                 false,
@@ -769,6 +788,13 @@ where
             }
             if self.blacklist.contains(peer_id) {
                 tracing::debug!(peer_id, "tcp hole punch task collect skip blacklisted");
+                continue;
+            }
+            if self.stability.is_in_cooldown(peer_id) {
+                tracing::debug!(
+                    peer_id,
+                    "tcp hole punch task collect skip flapping cooldown"
+                );
                 continue;
             }
             if candidate.has_direct_connection {
@@ -876,6 +902,7 @@ where
             peer_source: peer_source.clone(),
             transport_sink: transport_sink.clone(),
             blacklist: TcpHolePunchBlacklist::new(),
+            stability: PunchStabilityTracker::new(),
         });
         Self {
             server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
