@@ -1,11 +1,9 @@
 use core::cmp::Ordering;
 use petgraph::{
     algo::Measure,
-    visit::{EdgeRef, IntoEdges, VisitMap, Visitable},
+    visit::{EdgeRef, GraphBase, IntoEdges, NodeIndexable, VisitMap, Visitable},
 };
-use std::collections::HashMap;
-use std::collections::hash_map::Entry::{Occupied, Vacant};
-use std::{collections::BinaryHeap, hash::Hash};
+use std::collections::BinaryHeap;
 
 /// `MinScored<K, T>` holds a score `K` and a scored object `T` in
 /// a pair for use with a `BinaryHeap`.
@@ -58,68 +56,94 @@ impl<K: PartialOrd, T> Ord for MinScored<K, T> {
     }
 }
 
-pub type DijkstraResult<K, NodeId> = (HashMap<NodeId, K>, HashMap<NodeId, (NodeId, usize)>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortestPath<K, NodeId> {
+    pub score: K,
+    pub first_hop: NodeId,
+    pub hops: usize,
+}
 
+/// Paths to the reachable nodes, indexed by node.
+#[derive(Debug)]
+pub struct ShortestPaths<G: GraphBase, K> {
+    graph: G,
+    paths: Vec<Option<ShortestPath<K, G::NodeId>>>,
+}
+
+impl<G: NodeIndexable, K: Copy> ShortestPaths<G, K> {
+    pub fn get(&self, node: G::NodeId) -> Option<&ShortestPath<K, G::NodeId>> {
+        self.paths[self.graph.to_index(node)].as_ref()
+    }
+
+    pub fn score(&self, node: G::NodeId) -> Option<K> {
+        self.get(node).map(|path| path.score)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (G::NodeId, &ShortestPath<K, G::NodeId>)> {
+        self.paths
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, path)| Some((self.graph.from_index(idx), path.as_ref()?)))
+    }
+}
+
+/// Edges for which `edge_cost` returns `None` are not used.
 pub fn dijkstra_with_first_hop<G, F, K>(
     graph: G,
     start: G::NodeId,
     mut edge_cost: F,
-) -> DijkstraResult<K, G::NodeId>
+) -> ShortestPaths<G, K>
 where
-    G: IntoEdges + Visitable,
-    G::NodeId: Eq + Hash + Clone,
-    F: FnMut(G::EdgeRef) -> K,
+    G: IntoEdges + Visitable + NodeIndexable,
+    F: FnMut(G::EdgeRef) -> Option<K>,
     K: Measure + Copy,
 {
     let mut visited = graph.visit_map();
-    let mut scores = HashMap::new();
-    let mut first_hop = HashMap::new();
+    let mut paths: Vec<Option<ShortestPath<K, G::NodeId>>> = vec![None; graph.node_bound()];
     let mut visit_next = BinaryHeap::new();
     let zero_score = K::default();
-    scores.insert(start, zero_score);
+    paths[graph.to_index(start)] = Some(ShortestPath {
+        score: zero_score,
+        first_hop: start,
+        hops: 0,
+    });
     visit_next.push(MinScored(zero_score, start));
-    first_hop.insert(start, (start, 0));
 
     while let Some(MinScored(node_score, node)) = visit_next.pop() {
         if visited.is_visited(&node) {
             continue;
         }
+        let Some(node_path) = paths[graph.to_index(node)] else {
+            continue;
+        };
         for edge in graph.edges(node) {
             let next = edge.target();
             if visited.is_visited(&next) {
                 continue;
             }
-            let next_score = node_score + edge_cost(edge);
-            match scores.entry(next) {
-                Occupied(mut ent) => {
-                    if next_score < *ent.get() {
-                        *ent.get_mut() = next_score;
-                        visit_next.push(MinScored(next_score, next));
-                        // 继承前驱的 first_hop，或自己就是第一跳
-                        let hop = if node == start {
-                            (next, 0)
-                        } else {
-                            first_hop[&node]
-                        };
-                        first_hop.insert(next, (hop.0, hop.1 + 1));
-                    }
-                }
-                Vacant(ent) => {
-                    ent.insert(next_score);
-                    visit_next.push(MinScored(next_score, next));
-                    let hop = if node == start {
-                        (next, 0)
+            let Some(cost) = edge_cost(edge) else {
+                continue;
+            };
+            let next_score = node_score + cost;
+            let next_path = &mut paths[graph.to_index(next)];
+            if next_path.is_none_or(|path| next_score < path.score) {
+                visit_next.push(MinScored(next_score, next));
+                *next_path = Some(ShortestPath {
+                    score: next_score,
+                    // 继承前驱的 first_hop，或自己就是第一跳
+                    first_hop: if node == start {
+                        next
                     } else {
-                        first_hop[&node]
-                    };
-                    first_hop.insert(next, (hop.0, hop.1 + 1));
-                }
+                        node_path.first_hop
+                    },
+                    hops: node_path.hops + 1,
+                });
             }
         }
         visited.visit(node);
     }
 
-    (scores, first_hop)
+    ShortestPaths { graph, paths }
 }
 
 #[cfg(test)]
@@ -139,15 +163,19 @@ mod tests {
         graph.extend_with_edges([(b, c, 1)]);
         graph.extend_with_edges([(c, d, 2)]);
 
-        let (scores, first_hop) = dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
+        let paths = dijkstra_with_first_hop(&graph, a, |edge| Some(*edge.weight()));
+        let first_hop = |node| {
+            let path = paths.get(node).unwrap();
+            (path.first_hop, path.hops)
+        };
 
-        assert_eq!(scores[&b], 1);
-        assert_eq!(scores[&c], 2);
-        assert_eq!(scores[&d], 4);
+        assert_eq!(paths.score(b), Some(1));
+        assert_eq!(paths.score(c), Some(2));
+        assert_eq!(paths.score(d), Some(4));
 
-        assert_eq!(first_hop[&b], (b, 1));
-        assert_eq!(first_hop[&c], (b, 2));
-        assert_eq!(first_hop[&d], (b, 3));
+        assert_eq!(first_hop(b), (b, 1));
+        assert_eq!(first_hop(c), (b, 2));
+        assert_eq!(first_hop(d), (b, 3));
     }
 
     #[test]
@@ -161,16 +189,20 @@ mod tests {
 
         graph.extend_with_edges([(a, b, 1), (a, c, 2), (b, d, 1), (c, d, 3), (d, e, 1)]);
 
-        let (scores, first_hop) = dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
+        let paths = dijkstra_with_first_hop(&graph, a, |edge| Some(*edge.weight()));
+        let first_hop = |node| {
+            let path = paths.get(node).unwrap();
+            (path.first_hop, path.hops)
+        };
 
-        assert_eq!(scores[&b], 1);
-        assert_eq!(scores[&c], 2);
-        assert_eq!(scores[&d], 2);
-        assert_eq!(scores[&e], 3);
+        assert_eq!(paths.score(b), Some(1));
+        assert_eq!(paths.score(c), Some(2));
+        assert_eq!(paths.score(d), Some(2));
+        assert_eq!(paths.score(e), Some(3));
 
-        assert_eq!(first_hop[&b], (b, 1));
-        assert_eq!(first_hop[&c], (c, 1));
-        assert_eq!(first_hop[&d], (b, 2)); // d is reached via b
-        assert_eq!(first_hop[&e], (b, 3)); // e is reached via d
+        assert_eq!(first_hop(b), (b, 1));
+        assert_eq!(first_hop(c), (c, 1));
+        assert_eq!(first_hop(d), (b, 2)); // d is reached via b
+        assert_eq!(first_hop(e), (b, 3)); // e is reached via d
     }
 }

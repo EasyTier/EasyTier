@@ -231,13 +231,13 @@ impl RouteConnBitmap {
     }
 
     pub fn get_connected_peers(&self, peer_idx: usize) -> BTreeSet<PeerId> {
-        let mut connected_peers = BTreeSet::new();
-        for (idx, peer_id_version) in self.peer_ids.iter().enumerate() {
-            if self.get_bit(peer_idx * self.peer_ids.len() + idx) {
-                connected_peers.insert(peer_id_version.peer_id);
-            }
-        }
-        connected_peers
+        let row_start = peer_idx * self.peer_ids.len();
+        self.peer_ids
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.get_bit(row_start + idx))
+            .map(|(_, peer_id_version)| peer_id_version.peer_id)
+            .collect()
     }
 }
 
