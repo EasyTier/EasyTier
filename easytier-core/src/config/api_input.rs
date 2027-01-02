@@ -98,6 +98,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.data_compress_algo = flags.data_compress_algo;
     result.encryption_algorithm = flags.encryption_algorithm;
     result.instance_recv_bps_limit = flags.instance_recv_bps_limit;
+    result.max_peers_per_foreign_network = flags.max_peers_per_foreign_network;
     result.enable_private_mode = flags.private_mode;
 
     result.enable_relay_network_whitelist = flags
@@ -580,6 +581,7 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec_quic: self.enable_udp_fec_quic,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
+            max_peers_per_foreign_network: self.max_peers_per_foreign_network,
             ..Default::default()
         });
         super::validate_derp_config(&cfg)?;
@@ -1012,6 +1014,29 @@ records = [
             }
             let output = NetworkConfig::new_from_config(config).unwrap();
             assert_eq!(values(&output), enabled);
+        }
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn foreign_network_peer_limit_preserves_presence_through_api_and_toml() {
+        for (input, expected) in [
+            ("", None),
+            ("[flags]\nmax_peers_per_foreign_network = 0", Some(0)),
+            ("[flags]\nmax_peers_per_foreign_network = 12", Some(12)),
+        ] {
+            let config = TomlConfigLoader::new_from_str(input).unwrap();
+            let network = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(network.max_peers_per_foreign_network, expected);
+
+            let json = serde_json::to_value(&network).unwrap();
+            let network: NetworkConfig = serde_json::from_value(json).unwrap();
+            let saved = network.gen_config().unwrap().dump();
+            let restored = TomlConfigLoader::new_from_str(&saved).unwrap();
+            assert_eq!(
+                restored.get_flags_patch().max_peers_per_foreign_network,
+                expected
+            );
         }
     }
 

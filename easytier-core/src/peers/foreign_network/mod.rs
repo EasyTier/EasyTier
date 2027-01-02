@@ -1162,6 +1162,20 @@ impl ForeignNetworkManager {
             return Err(err.into());
         }
 
+        // The entry lock serializes this check with admission and peer removal.
+        // A second connection from an admitted peer needs no additional slot.
+        let limit = self.parent_context.flags().max_peers_per_foreign_network as usize;
+        if limit != 0 {
+            let peers = entry.indexed_peers.lock();
+            if peers.len() >= limit && !peers.contains(&dst_peer_id) {
+                return Err(anyhow::anyhow!(
+                    "foreign network {} reached its limit of {limit} direct peers",
+                    peer_network.network_name
+                )
+                .into());
+            }
+        }
+
         if !new_added && let Some(peer) = entry.peer_map.get_peer_by_id(dst_peer_id) {
             let direct_conns_len = peer.get_directly_connections().len();
             let max_count = self
