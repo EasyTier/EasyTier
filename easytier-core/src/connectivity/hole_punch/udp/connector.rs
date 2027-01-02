@@ -18,7 +18,7 @@ use crate::{
     proto::common::NatType,
 };
 
-use crate::connectivity::hole_punch::policy::BackOff;
+use crate::connectivity::hole_punch::policy::{BackOff, PunchStabilityTracker};
 
 use super::{
     BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
@@ -108,6 +108,7 @@ where
     stun: Arc<dyn StunInfoProvider>,
     sym_punch_lock: UdpSymPunchLock,
     blacklist: UdpHolePunchBlacklist,
+    stability: PunchStabilityTracker,
     try_cone_before_sym: Arc<AtomicBool>,
     pub sym_to_cone_client: UdpSymToConePunchClient<R, S>,
     pub both_easy_sym_client: UdpBothEasySymPunchClient<R, S>,
@@ -129,6 +130,7 @@ where
             stun: parts.stun.clone(),
             sym_punch_lock: parts.sym_punch_lock.clone(),
             blacklist: UdpHolePunchBlacklist::new(),
+            stability: PunchStabilityTracker::new(),
             try_cone_before_sym: Arc::new(AtomicBool::new(
                 parts.try_cone_before_sym.load(Ordering::Relaxed),
             )),
@@ -150,6 +152,12 @@ where
             tracing::debug!(
                 dst_peer_id = peer_id,
                 "peer is blacklisted, skipping hole punching"
+            );
+            true
+        } else if self.stability.is_in_cooldown(peer_id) {
+            tracing::debug!(
+                dst_peer_id = peer_id,
+                "peer is in post-admission flapping cooldown, skipping hole punching"
             );
             true
         } else {
@@ -177,6 +185,7 @@ where
     #[tracing::instrument(skip(self))]
     async fn handle_punch_result(
         &self,
+        dst_peer_id: PeerId,
         ret: Result<Option<UdpPunchSocket>, Error>,
         backoff: Option<&mut BackOff>,
         round: Option<&mut u32>,
@@ -206,6 +215,7 @@ where
                     op(true);
                     false
                 } else {
+                    self.stability.record_admitted(dst_peer_id);
                     tracing::info!(
                         "hole punching transport admitted; awaiting liveness measurement"
                     );
@@ -245,7 +255,7 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(task_info.dst_peer_id, ret, Some(&mut backoff), None)
                 .await
             {
                 break;
@@ -277,7 +287,10 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self
+                    .handle_punch_result(task_info.dst_peer_id, ret, None, None)
+                    .await
+                {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -299,7 +312,12 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), Some(&mut round))
+                .handle_punch_result(
+                    task_info.dst_peer_id,
+                    ret,
+                    Some(&mut backoff),
+                    Some(&mut round),
+                )
                 .await
             {
                 break;
@@ -329,7 +347,10 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self
+                    .handle_punch_result(task_info.dst_peer_id, ret, None, None)
+                    .await
+                {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -354,7 +375,7 @@ where
             if is_busy {
                 backoff.rollback();
             } else if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(task_info.dst_peer_id, ret, Some(&mut backoff), None)
                 .await
             {
                 break;
@@ -410,13 +431,18 @@ where
         }
 
         data.blacklist.cleanup();
+        data.stability.cleanup();
 
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy_flags();
         let candidates = data.peer_source.candidates().await;
+        for candidate in &candidates {
+            data.stability
+                .observe_peer_state(candidate.peer_id, candidate.has_direct_connection);
+        }
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
-                data.blacklist.contains(peer_id)
+                data.blacklist.contains(peer_id) || data.stability.is_in_cooldown(peer_id)
             });
         for task in &peers_to_connect {
             tracing::info!(
