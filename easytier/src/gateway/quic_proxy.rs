@@ -1560,7 +1560,10 @@ mod tests {
         );
 
         let _handshake = vanished.connect(server_addr, "localhost").unwrap();
-        answered.recv().await.unwrap();
+        timeout(Duration::from_secs(5), answered.recv())
+            .await
+            .expect("the server did not answer the vanished peer")
+            .unwrap();
 
         timeout(
             Duration::from_secs(5),
