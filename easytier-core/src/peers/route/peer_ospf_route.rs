@@ -2496,7 +2496,8 @@ struct PeerRouteServiceImpl {
     self_public_ipv6_addr_lease: std::sync::Mutex<Option<Ipv6Inet>>,
     cached_local_conn_map: std::sync::Mutex<RouteConnBitmap>,
     cached_local_conn_map_version: AtomicVersion,
-    // Synced route info version that the route table and the cached bitmap already reflect.
+    // Serializes route refreshes. Holds the synced route info version that the route table
+    // and the cached bitmap both reflect, if any.
     applied_route_version: std::sync::Mutex<Option<Version>>,
     cached_interface_peer_snapshot: std::sync::Mutex<Arc<InterfacePeerSnapshot>>,
     interface_peers_generation: AtomicU64,
@@ -2942,7 +2943,15 @@ impl PeerRouteServiceImpl {
         snapshot
     }
 
+    // Rebuilds the route table alone, so the cached bitmap no longer counts as current.
     fn update_route_table(&self) {
+        let mut applied = self.applied_route_version.lock().unwrap();
+        *applied = None;
+        self.build_route_table();
+    }
+
+    // Returns the version of the snapshot used. The caller holds `applied_route_version`.
+    fn build_route_table(&self) -> Version {
         self.cost_calculator
             .write()
             .unwrap()
@@ -2967,6 +2976,7 @@ impl PeerRouteServiceImpl {
             .as_mut()
             .unwrap()
             .end_update();
+        route_snapshot.version
     }
 
     fn update_foreign_network_owner_map(&self) {
@@ -3020,32 +3030,37 @@ impl PeerRouteServiceImpl {
     fn update_route_table_and_cached_local_conn_bitmap(&self) {
         self.update_peer_info_last_update();
 
+        // Held until both outputs are published: a slower refresh cannot overwrite a newer one.
+        let mut applied = self.applied_route_version.lock().unwrap();
+
         // Read the version before the data: a concurrent change then only causes one
         // more rebuild, it is never missed.
         let route_version = self.standalone_route_version();
-        if route_version.is_some() && *self.applied_route_version.lock().unwrap() == route_version {
+        if route_version.is_some() && *applied == route_version {
             return;
         }
 
         // update route table first because we want to filter out unreachable peers.
-        self.update_route_table();
-
-        let synced_version = self.synced_route_info.version.get();
+        let snapshot_version = self.build_route_table();
 
         let conn_bitmap = build_conn_bitmap(&self.synced_route_info.conn_map.read(), |peer_id| {
             self.route_table.topology_peer_reachable(peer_id)
         });
 
         let mut locked = self.cached_local_conn_map.lock().unwrap();
-        if self
+        // Stamp the bitmap with the version whose reachability filtered it.
+        let is_cached = if self
             .cached_local_conn_map_version
-            .set_if_larger(synced_version)
+            .set_if_larger(snapshot_version)
         {
             *locked = conn_bitmap;
-        }
+            true
+        } else {
+            *locked == conn_bitmap
+        };
         drop(locked);
 
-        *self.applied_route_version.lock().unwrap() = route_version;
+        *applied = route_version.filter(|version| *version == snapshot_version && is_cached);
     }
 
     // Version of the synced route info, if it alone determines the route table and the
@@ -6099,6 +6114,8 @@ mod tests {
             (vec![], vec![3])
         );
     }
+
+    mod rebuild;
 
     #[test]
     fn locate_in_sorted_matches_linear_search() {
