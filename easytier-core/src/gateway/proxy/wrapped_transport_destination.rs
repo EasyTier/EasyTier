@@ -98,6 +98,16 @@ pub struct WrappedTransportDestinationIngress {
 }
 
 impl WrappedTransportDestinationIngress {
+    /// An ingress that takes no streams, for testing an engine on its own.
+    #[doc(hidden)]
+    pub fn stopped(transport: WrappedTransportKind) -> Self {
+        let (accepted, _) = tokio::sync::mpsc::channel(1);
+        Self {
+            transport,
+            accepted,
+        }
+    }
+
     pub async fn submit(&self, stream: WrappedTransportAcceptedStream) -> anyhow::Result<()> {
         self.accepted
             .send(AcceptedDestination {
