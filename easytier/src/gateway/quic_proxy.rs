@@ -514,20 +514,6 @@ impl QuicStreamReceiver {
                     };
 
                     let addr = connection.remote_address();
-                    let connection = select! {
-                        biased;
-                        _ = self.cancel.cancelled() => break,
-                        result = connection => {
-                            match result {
-                                Ok(connection) => connection,
-                                Err(e) => {
-                                    error!("failed to accept quic connection from {:?}: {:?}", addr, e);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-
                     let destination_ingress = self.destination_ingress.clone();
                     let cancel = self.cancel.clone();
                     // Our socket has turned the peer id of the packets into this address.
@@ -536,6 +522,22 @@ impl QuicStreamReceiver {
                         continue;
                     };
                     self.tasks.spawn(async move {
+                        // A peer that vanishes in the middle of its handshake must not
+                        // hold up the others until it times out.
+                        let connection = select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            result = connection => {
+                                match result {
+                                    Ok(connection) => connection,
+                                    Err(e) => {
+                                        error!("failed to accept quic connection from {:?}: {:?}", addr, e);
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+
                         let mut tasks = JoinSet::new();
                         loop {
                             select! {
@@ -1496,5 +1498,83 @@ mod tests {
         connection.close(0u32.into(), b"done");
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn vanished_peer_does_not_hold_up_other_handshakes() {
+        // A peer that goes away in the middle of its handshake leaves the
+        // server waiting for the idle timeout (30 s). Others must still get in.
+        let margins: PacketMargins = (20, 25).into();
+        let endpoint = |addr| {
+            let (in_tx, in_rx) = channel(1024);
+            let (out_tx, out_rx) = channel(1024);
+            let mut endpoint = Endpoint::new_with_abstract_socket(
+                endpoint_config(),
+                Some(server_config()),
+                Arc::new(QuicSocket {
+                    addr,
+                    rx: AtomicRefCell::new(in_rx),
+                    tx: out_tx,
+                    margins,
+                }),
+                default_runtime().unwrap(),
+            )
+            .unwrap();
+            endpoint.set_default_client_config(client_config());
+            (endpoint, in_tx, out_rx)
+        };
+        let server_addr = QuicAddr::new(1, PacketType::QuicDst).into();
+        let vanished_addr = QuicAddr::new(2, PacketType::QuicSrc).into();
+        let client_addr = QuicAddr::new(3, PacketType::QuicSrc).into();
+        let (server, server_in, mut server_out) = endpoint(server_addr);
+        let (vanished, _vanished_in, vanished_out) = endpoint(vanished_addr);
+        let (client, client_in, client_out) = endpoint(client_addr);
+
+        forward(vanished_out, server_in.clone(), vanished_addr, margins);
+        forward(client_out, server_in, client_addr, margins);
+        // What the server sends to the vanished peer is lost.
+        let (to_client, client_rx) = channel(1024);
+        let (answered_tx, mut answered) = channel(1024);
+        forward(client_rx, client_in, server_addr, margins);
+        tokio::spawn(async move {
+            while let Some(packet) = server_out.recv().await {
+                if packet.addr == client_addr {
+                    let _ = to_client.send(packet).await;
+                } else {
+                    let _ = answered_tx.try_send(());
+                }
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let receiver = tokio::spawn(
+            QuicStreamReceiver {
+                endpoint: server,
+                tasks: JoinSet::new(),
+                destination_ingress: WrappedTransportDestinationIngress::stopped(
+                    WrappedTransportKind::Quic,
+                ),
+                cancel: cancel.clone(),
+            }
+            .run(),
+        );
+
+        let _handshake = vanished.connect(server_addr, "localhost").unwrap();
+        answered.recv().await.unwrap();
+
+        timeout(
+            Duration::from_secs(5),
+            client.connect(server_addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("held up by the vanished peer's handshake")
+        .unwrap();
+
+        // Stopping does not wait for the unfinished handshake either.
+        cancel.cancel();
+        timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("still waiting for the vanished peer's handshake")
+            .unwrap();
     }
 }
