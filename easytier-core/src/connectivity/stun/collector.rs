@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use rand::seq::IteratorRandom as _;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     config::{
@@ -91,7 +91,7 @@ where
     tcp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     public_ipv6: Arc<RwLock<Option<Ipv6Addr>>>,
     nat_test_result_time: Arc<RwLock<i64>>,
-    redetect_notify: Arc<tokio::sync::Notify>,
+    redetect_generation: watch::Sender<u64>,
     tasks: Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
@@ -163,7 +163,7 @@ where
             tcp_nat_test_result: Arc::new(RwLock::new(None)),
             public_ipv6: Arc::new(RwLock::new(None)),
             nat_test_result_time: Arc::new(RwLock::new(unix_timestamp())),
-            redetect_notify: Arc::new(tokio::sync::Notify::new()),
+            redetect_generation: watch::channel(0).0,
             tasks: Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
         }
@@ -291,9 +291,10 @@ where
         let stun_servers = self.stun_servers.clone();
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect = self.redetect_generation.subscribe();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let generation = *redetect.borrow_and_update();
                 let servers = sampled_servers(&stun_servers.read().unwrap());
                 let detector = UdpNatTypeDetector::new(
                     runtime.clone(),
@@ -322,20 +323,33 @@ where
                     }
                 }
 
-                let mut sleep_sec = 10;
-                if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
-                    let completed_extra_test = result.extra_bind_test.is_some();
-                    *udp_nat_test_result.write().unwrap() = Some(result);
-                    if nat_type != NatType::Unknown
-                        && (nat_type != NatType::Symmetric || completed_extra_test)
-                    {
-                        sleep_sec = 600;
+                let sleep_sec = {
+                    // Serialize publication with update_stun_info. The watch
+                    // read guard is dropped before the next await.
+                    let current = redetect.borrow();
+                    if *current != generation {
+                        continue;
                     }
-                }
+                    let mut sleep_sec = 10;
+                    if let Ok(result) = result {
+                        *nat_test_time.write().unwrap() = unix_timestamp();
+                        let completed_extra_test = result.extra_bind_test.is_some();
+                        *udp_nat_test_result.write().unwrap() = Some(result);
+                        if nat_type != NatType::Unknown
+                            && (nat_type != NatType::Symmetric || completed_extra_test)
+                        {
+                            sleep_sec = 600;
+                        }
+                    }
+                    sleep_sec
+                };
 
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    changed = redetect.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -347,9 +361,10 @@ where
         let tcp_stun_servers = self.tcp_stun_servers.clone();
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect = self.redetect_generation.subscribe();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let generation = *redetect.borrow_and_update();
                 let servers = sampled_servers(&tcp_stun_servers.read().unwrap());
                 let detector = TcpNatTypeDetector::new(
                     runtime.clone(),
@@ -361,18 +376,29 @@ where
                 let result = detector.detect_nat_type(0).await;
                 tracing::debug!(?result, "finish tcp nat type detect");
 
-                let mut sleep_sec = 10;
-                if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
-                    let nat_type = result.nat_type();
-                    *tcp_nat_test_result.write().unwrap() = Some(result);
-                    if nat_type != NatType::Unknown {
-                        sleep_sec = 600;
+                let sleep_sec = {
+                    let current = redetect.borrow();
+                    if *current != generation {
+                        continue;
                     }
-                }
+                    let mut sleep_sec = 10;
+                    if let Ok(result) = result {
+                        *nat_test_time.write().unwrap() = unix_timestamp();
+                        let nat_type = result.nat_type();
+                        *tcp_nat_test_result.write().unwrap() = Some(result);
+                        if nat_type != NatType::Unknown {
+                            sleep_sec = 600;
+                        }
+                    }
+                    sleep_sec
+                };
 
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    changed = redetect.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -385,9 +411,10 @@ where
         let stun_servers_v6 = self.stun_servers_v6.clone();
         let tcp_stun_servers_v6 = self.tcp_stun_servers_v6.clone();
         let public_ipv6 = self.public_ipv6.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect = self.redetect_generation.subscribe();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let generation = *redetect.borrow_and_update();
                 let servers = stun_servers_v6.read().unwrap().clone();
                 let mut ip = Self::get_public_ipv6(
                     runtime.clone(),
@@ -405,17 +432,26 @@ where
                     )
                     .await;
                 }
-                if let Some(ip) = ip {
-                    *public_ipv6.write().unwrap() = Some(ip);
-                }
-
-                let sleep_sec = if public_ipv6.read().unwrap().is_none() {
-                    60
-                } else {
-                    360
+                let sleep_sec = {
+                    let current = redetect.borrow();
+                    if *current != generation {
+                        continue;
+                    }
+                    if let Some(ip) = ip {
+                        *public_ipv6.write().unwrap() = Some(ip);
+                    }
+                    if public_ipv6.read().unwrap().is_none() {
+                        60
+                    } else {
+                        360
+                    }
                 };
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    changed = redetect.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -533,7 +569,10 @@ where
     }
 
     fn update_stun_info(&self) {
-        self.redetect_notify.notify_waiters();
+        // Keep a pending revision for every worker, even during a probe or
+        // between publishing its result and starting to wait.
+        self.redetect_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 }
 
@@ -760,6 +799,236 @@ mod tests {
         async fn resolve_srv(&self, _query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
             Ok(Vec::new())
         }
+    }
+
+    // Gate each worker at its virtual socket boundary. No OS sockets or actual
+    // timers are needed to hold an old-generation probe in flight.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    enum ProbeKind {
+        UdpV4,
+        TcpV4,
+        UdpV6,
+    }
+
+    type ProbeRequest = (ProbeKind, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
+
+    struct GatedRuntime {
+        requests: tokio::sync::mpsc::UnboundedSender<ProbeRequest>,
+    }
+
+    impl GatedRuntime {
+        async fn response(&self, kind: ProbeKind) -> anyhow::Result<SocketAddr> {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            self.requests
+                .send((kind, send))
+                .map_err(|_| anyhow::anyhow!("probe receiver dropped"))?;
+            receive
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("injected probe failure"))
+        }
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocketFactory for GatedRuntime {
+        type Socket = MockUdpSocket;
+
+        async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            let (kind, local_addr) = if options.context.ip_version == IpVersion::V6 {
+                (ProbeKind::UdpV6, "[::1]:40000")
+            } else {
+                (ProbeKind::UdpV4, "127.0.0.1:40000")
+            };
+            let mapped_addr = self.response(kind).await?;
+            Ok(Arc::new(MockUdpSocket {
+                local_addr: local_addr.parse().unwrap(),
+                mapped_addr,
+                responses: Mutex::new(VecDeque::new()),
+                response_ready: tokio::sync::Notify::new(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for GatedRuntime {
+        type Socket = MockTcpSocket;
+
+        async fn connect_tcp(&self, _options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            let mapped_addr = self.response(ProbeKind::TcpV4).await?;
+            let (client, mut server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                // TcpStunClient sends a header-only Binding Request.
+                let mut bytes = [0; 20];
+                server.read_exact(&mut bytes).await.unwrap();
+                let request = MessageDecoder::<Attribute>::new()
+                    .decode_from_bytes(&bytes)
+                    .unwrap()
+                    .unwrap();
+                let mut response = Message::<Attribute>::new(
+                    MessageClass::SuccessResponse,
+                    BINDING,
+                    request.transaction_id(),
+                );
+                response.add_attribute(Attribute::XorMappedAddress(XorMappedAddress::new(
+                    mapped_addr,
+                )));
+                let bytes = MessageEncoder::new().encode_into_bytes(response).unwrap();
+                server.write_all(&bytes).await.unwrap();
+            });
+            Ok(MockTcpSocket(client))
+        }
+    }
+
+    type GatedCollector = StunInfoCollector<GatedRuntime, MockDns>;
+
+    fn gated_collector() -> (
+        GatedCollector,
+        tokio::sync::mpsc::UnboundedReceiver<ProbeRequest>,
+    ) {
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let collector = StunInfoCollector::new(
+            Arc::new(GatedRuntime { requests }),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            vec!["192.0.2.1:3478".into(), "192.0.2.2:3478".into()],
+            vec!["192.0.2.3:3478".into()],
+            vec!["[2001:db8::1]:3478".into()],
+        );
+        (collector, receiver)
+    }
+
+    async fn next_probe_round(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ProbeRequest>,
+    ) -> std::collections::BTreeMap<ProbeKind, tokio::sync::oneshot::Sender<Option<SocketAddr>>>
+    {
+        let mut round = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            let (kind, reply) = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .expect("every STUN worker must promptly start a new round")
+                .unwrap();
+            assert!(
+                round.insert(kind, reply).is_none(),
+                "duplicate probe worker"
+            );
+        }
+        round
+    }
+
+    fn finish_probe_round(
+        round: std::collections::BTreeMap<
+            ProbeKind,
+            tokio::sync::oneshot::Sender<Option<SocketAddr>>,
+        >,
+        addresses: Option<[&str; 3]>,
+    ) {
+        for (kind, reply) in round {
+            let mapped = addresses.map(|a| {
+                a[match kind {
+                    ProbeKind::UdpV4 => 0,
+                    ProbeKind::TcpV4 => 1,
+                    ProbeKind::UdpV6 => 2,
+                }]
+                .parse()
+                .unwrap()
+            });
+            reply.send(mapped).unwrap();
+        }
+    }
+
+    async fn wait_for_addresses(collector: &GatedCollector, expected: &[&str]) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let info = collector.get_stun_info();
+                if info.public_ip == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redetect_during_probe_discards_obsolete_results_for_all_workers() {
+        let (collector, mut requests) = gated_collector();
+        let (other, mut other_requests) = gated_collector();
+
+        assert_eq!(collector.get_stun_info(), StunInfo::default());
+        assert_eq!(other.get_stun_info(), StunInfo::default());
+        let old = next_probe_round(&mut requests).await;
+        let other_initial = next_probe_round(&mut other_requests).await;
+        finish_probe_round(
+            other_initial,
+            Some([
+                "198.51.100.30:40001",
+                "198.51.100.31:40001",
+                "[2001:db8::30]:40001",
+            ]),
+        );
+        let other_ips = ["198.51.100.30", "198.51.100.31", "2001:db8::30"];
+        wait_for_addresses(&other, &other_ips).await;
+
+        // Each worker has already started but none can complete yet.
+        // Two notifications must coalesce into one replacement round.
+        *collector.nat_test_result_time.write().unwrap() = 123;
+        collector.update_stun_info();
+        collector.update_stun_info();
+        finish_probe_round(
+            old,
+            Some([
+                "198.51.100.10:40001",
+                "198.51.100.11:40001",
+                "[2001:db8::10]:40001",
+            ]),
+        );
+
+        // The replacement remains blocked, making obsolete publication
+        // observable even if a later successful round could otherwise hide it.
+        let replacement = next_probe_round(&mut requests).await;
+        assert_eq!(collector.get_stun_info(), StunInfo::default());
+        assert_eq!(*collector.nat_test_result_time.read().unwrap(), 123);
+        finish_probe_round(
+            replacement,
+            Some([
+                "198.51.100.20:40001",
+                "198.51.100.21:40001",
+                "[2001:db8::20]:40001",
+            ]),
+        );
+        let replacement_ips = ["198.51.100.20", "198.51.100.21", "2001:db8::20"];
+        wait_for_addresses(&collector, &replacement_ips).await;
+        assert_ne!(*collector.nat_test_result_time.read().unwrap(), 123);
+
+        // No third round merely because the two notifications were coalesced,
+        // and no automatic notification on another instance.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), other_requests.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(other.get_stun_info().public_ip, other_ips);
+
+        // Current-generation failures retain the last successful observations
+        // and must not advance the success timestamp.
+        *collector.nat_test_result_time.write().unwrap() = 321;
+        collector.update_stun_info();
+        let failed = next_probe_round(&mut requests).await;
+        finish_probe_round(failed, None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(collector.get_stun_info().public_ip, replacement_ips);
+        assert_eq!(*collector.nat_test_result_time.read().unwrap(), 321);
     }
 
     #[test]
